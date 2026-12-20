@@ -1,0 +1,273 @@
+import Security
+import SwiftUI
+
+// Your Tellynest address, as the Apple TV reaches it at home. Change this before building.
+let playerAddress = URL(string: "http://192.168.1.10:8799")!
+
+@main
+struct MediaBuildPlayerApp: App {
+    @State private var model = AppModel(base: playerAddress, key: Keychain.read(), saveKey: Keychain.save)
+    @Environment(\.scenePhase) private var scene
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(model)
+                .tint(Look.amber)
+                .preferredColorScheme(.dark)
+                .task { await model.start() }
+        }
+        .onChange(of: scene) { old, new in
+            if new == .active, old != .active, model.phase == .ready { Task { try? await model.reload() } }
+        }
+    }
+}
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+    @State private var stage = Stage()
+    @State private var section = Part.home
+    @Environment(\.scenePhase) private var scene
+
+    enum Part: String, CaseIterable, Identifiable {
+        case search = "Search", home = "Home", discover = "Discover", watchlist = "Watchlist", films = "Films", shows = "TV Shows", live = "Live TV", recordings = "Recordings", account = "Account"
+        var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .search: "magnifyingglass"
+            case .home: "house"
+            case .discover: "safari"
+            case .watchlist: "bookmark"
+            case .films: "film"
+            case .shows: "tv"
+            case .live: "dot.radiowaves.left.and.right"
+            case .recordings: "record.circle"
+            case .account: "person"
+            }
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Look.back.ignoresSafeArea()
+            switch model.phase {
+            case .starting: ProgressView("Opening your library…")
+            case .pairing: PairView()
+            case .failed(let why):
+                VStack(spacing: 40) {
+                    Text(why).font(.system(size: 34)).multilineTextAlignment(.center).frame(maxWidth: 1100)
+                    Button("Try again") { Task { await model.start() } }.buttonStyle(Pill(main: true))
+                }
+            case .ready: main
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let t = stage.message {
+                Text(t).font(.system(size: 28, weight: .semibold)).foregroundStyle(Look.back).padding(.horizontal, 30).padding(.vertical, 18)
+                    .background(Look.text, in: RoundedRectangle(cornerRadius: 14)).padding(.bottom, 60)
+            }
+        }
+        .foregroundStyle(Look.text)
+        .environment(stage)
+        .fullScreenCover(item: $stage.showing, onDismiss: {
+            if !stage.corner { stage.quiet() }
+            Task { try? await model.reload(); stage.closed += 1 }
+        }) { s in
+            switch s {
+            case .video(let p): PlayerScreen(playing: p, app: model)
+            case .live(let m): LiveScreen(model: m, app: model)
+            }
+        }
+        .onChange(of: section) { _, now in
+            stage.corner = now == .live
+            if now != .live { stage.quiet() }
+        }
+        .onChange(of: scene) { _, now in if now == .background { stopLive() } }         // don't hold one of the few streams
+        .onChange(of: model.phase) { _, now in if now != .ready { stopLive() } }        // signed out
+    }
+
+    private func stopLive() {
+        if case .live? = stage.showing { stage.showing = nil }
+        stage.quiet()
+    }
+
+    private var main: some View {
+        HStack(spacing: 0) {
+            menu
+            Rectangle().fill(Look.line).frame(width: 1)
+            Group {
+                switch section {
+                case .search: Pages { SearchView() }
+                case .home: Pages { HomeView(open: { section = $0 }) }
+                case .discover: Pages { DiscoverView() }
+                case .watchlist: Pages { WatchlistView() }
+                case .films: Pages { BrowseView(kind: "film") }
+                case .shows: Pages { BrowseView(kind: "show") }
+                case .live: Pages { GridView() }
+                case .recordings: Pages { RecordingsView() }
+                case .account: Pages { AccountView() }
+                }
+            }
+            .id(section)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .focusSection()
+        }
+        .ignoresSafeArea()
+    }
+
+    private var menu: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 14) {
+                Mark()
+                (Text("Telly") + Text("nest").foregroundColor(Look.amber)).font(.system(size: 34, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
+            }
+            .padding(.horizontal, 14).padding(.bottom, 26)
+            ForEach(Part.allCases.filter { offered($0) }) { item($0) }
+            Spacer()
+            item(.account)
+        }
+        .padding(.horizontal, 22).padding(.vertical, 54)
+        .frame(width: Look.menu)
+        .focusSection()
+    }
+
+    private func offered(_ p: Part) -> Bool {
+        switch p {
+        case .account: false            // it sits at the bottom
+        case .live: model.library.live
+        case .recordings: model.library.record
+        case .watchlist: model.library.watchlist != nil
+        default: true
+        }
+    }
+
+    private func item(_ p: Part) -> some View {
+        Button { section = p } label: {
+            HStack(spacing: 18) {
+                Image(systemName: p.icon).frame(width: 38).foregroundStyle(section == p ? Look.amber : Look.quiet)
+                Text(p.rawValue)
+                Spacer(minLength: 0)
+            }
+        }
+        .buttonStyle(MenuItem(on: section == p))
+    }
+}
+
+/// The little logo: a bird on a telly.
+struct Mark: View {
+    var size: CGFloat = 48
+    var body: some View { Image("Logo").resizable().scaledToFit().frame(width: size, height: size).accessibilityHidden(true) }
+}
+
+/// Shows a code and waits for someone to approve it on their phone.
+struct PairView: View {
+    @Environment(AppModel.self) private var model
+    @State private var code: String?
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(spacing: 44) {
+            Mark(size: 130)
+            Text("Sign in to Tellynest").font(.title2).bold()
+            Text("On your phone, open the player and go to Account, then Sign in a TV. Type this code:")
+                .font(.headline).foregroundStyle(.secondary)
+            Text(code ?? "· · ·").font(.system(size: 150, weight: .bold, design: .monospaced)).foregroundStyle(Look.amber)
+            Text(problem ?? "Waiting for you to approve it…").foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+        .padding(80)
+        .task { await wait() }
+    }
+
+    private func wait() async {
+        while !Task.isCancelled {
+            do {
+                let p = try await model.api.pairStart("Apple TV")
+                code = p.code
+                problem = nil
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(p.every))
+                    let r = try await model.api.pairCollect(p.secret)
+                    if r.ready, let key = r.key { await model.signedIn(key); return }
+                }
+            } catch let e as APIError where e.status == 410 {
+                continue        // this code ran out: show a new one
+            } catch {
+                if Task.isCancelled { return }
+                code = nil
+                problem = AppModel.why(error)
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+}
+
+struct AccountView: View {
+    @Environment(AppModel.self) private var model
+    @State private var asking = false
+    @Environment(Stage.self) private var stage
+
+    var body: some View {
+        Page {
+            VStack(alignment: .leading, spacing: 34) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(model.library.user).font(.system(size: 44, weight: .bold))
+                    Text("Signed in on this Apple TV").foregroundStyle(Look.quiet)
+                }
+                if let l = model.library.languages, let names = model.library.languageChoices { languages(l, names.filter { $0.count == 2 }.map { ($0[0], $0[1]) }) }
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Picture").font(Look.heading).padding(.top, 20)
+                    ForEach(Display.summary, id: \.self) { Text($0).foregroundStyle(Look.quiet) }
+                }
+                Button("Sign out") { asking = true }.buttonStyle(Pill()).focusSection()
+                Text("Film and TV information").font(Look.heading).padding(.top, 20)
+                Text("This product uses the TMDB API but is not endorsed or certified by TMDB.").foregroundStyle(Look.quiet)
+            }
+            .font(.system(size: 28))
+            .padding(.horizontal, Look.edge)
+        }
+        .confirmationDialog("Sign out of this Apple TV?", isPresented: $asking, titleVisibility: .visible) {
+            Button("Sign out", role: .destructive) { Task { await model.signOut() } }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private func languages(_ l: Languages, _ names: [(String, String)]) -> some View {
+        let modes = [("off", "Off"), ("foreign", "Only when it's in another language"), ("always", "Always on")]
+        Text("Languages").font(Look.heading).padding(.top, 20)
+        Text("What films and shows start with, for you, on all your devices.").foregroundStyle(Look.quiet)
+        VStack(alignment: .leading, spacing: 18) {
+            line("Sound", names + [("file", "Whatever the film starts with")], l.audio) { v in var n = l; n.audio = v; save(n) }
+            line("Subtitles", modes, l.subs) { v in var n = l; n.subs = v; save(n) }
+            if l.subs != "off" { line("Subtitle language", names, l.sublang) { v in var n = l; n.sublang = v; save(n) } }
+        }
+        .focusSection()
+    }
+
+    private func line(_ name: String, _ options: [(String, String)], _ now: String, _ pick: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 24) {
+            Text(name).frame(width: 290, alignment: .leading)
+            Choice(label: options.first { $0.0 == now }?.1 ?? now, value: Binding(get: { now }, set: { if $0 != now { pick($0) } }), options: options)
+        }
+    }
+
+    private func save(_ l: Languages) { Task { stage.say(await model.setLanguages(l)) } }
+}
+
+enum Keychain {
+    private static let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "com.example.tellynest", kSecAttrAccount: "key"]
+
+    static func read() -> String? {
+        var out: CFTypeRef?
+        let q = item.merging([kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne]) { a, _ in a }
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func save(_ key: String?) {
+        SecItemDelete(item as CFDictionary)
+        guard let key else { return }
+        let q = item.merging([kSecValueData: Data(key.utf8), kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]) { a, _ in a }
+        SecItemAdd(q as CFDictionary, nil)
+    }
+}

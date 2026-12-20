@@ -1,0 +1,6 @@
+.git
+tests
+dev
+tools
+**/__pycache__
+*.md

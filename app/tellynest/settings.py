@@ -1,0 +1,87 @@
+"""What the admin can change on the Settings page. Kept in the database as key -> JSON."""
+import json
+import re
+
+from . import db
+
+LIBS = {"movies": "Films", "movie4k": "Films in 4K", "tv": "TV shows", "tv4k": "TV shows in 4K"}
+DEFAULTS = {"libs": {k: {"on": True, "name": n} for k, n in LIBS.items()}, "scan_hours": 6, "backup": {"on": True, "hour": 3, "keep": 14},
+            "dvr": {"early": 1, "late": 3, "keep": 0},                      # minutes, minutes, days (0 = for good)
+            "streams": 2,                                                   # channels open at once, watching or recording
+            "previews": True,                                               # pictures for skipping, and Skip Intro
+            "hidden": [],                                                   # channels nobody is shown
+            "convert": {"most": 2, "engine": "auto", "quality": 0},         # 0 = the original picture is allowed
+            "network": {"url": ""}}                                         # "" = the address from the NAS setup
+PICK = {"dvr": {"early": (0, 1, 2, 5, 10), "late": (0, 3, 5, 10, 15, 30), "keep": (0, 7, 30, 90, 365)},
+        "convert": {"most": (1, 2, 3, 4), "engine": ("auto", "cpu"), "quality": (0, 1080, 720, 480)}}
+SCAN_HOURS = (0, 1, 3, 6, 12, 24)               # 0 = only when asked
+KEEP = (7, 14, 30)
+
+
+def clean(key, v):
+    """The value, checked, with anything missing filled in."""
+    if key == "scan_hours":
+        if v not in SCAN_HOURS or isinstance(v, bool):
+            raise ValueError("Pick how often to scan from the list.")
+        return v
+    if key == "libs":
+        if not isinstance(v, dict) or not set(v) <= set(LIBS):
+            raise ValueError("That isn't one of your libraries.")
+        out = {}
+        for k, name in LIBS.items():
+            x = v.get(k, {})
+            n = x.get("name", name) if isinstance(x, dict) else None
+            if not isinstance(n, str) or not isinstance(x.get("on", True), bool):
+                raise ValueError("That library setting isn't right.")
+            n = " ".join("".join(c if c.isprintable() else " " for c in n).split())
+            if not 1 <= len(n) <= 40:
+                raise ValueError("A library name needs 1 to 40 characters.")
+            out[k] = {"on": x.get("on", True), "name": n}
+        return out
+    if key == "backup":
+        v = DEFAULTS["backup"] | v if isinstance(v, dict) else {}
+        if set(v) != set(DEFAULTS["backup"]) or not isinstance(v["on"], bool) or type(v["hour"]) is not int or not 0 <= v["hour"] <= 23 or v["keep"] not in KEEP:
+            raise ValueError("Pick the backup settings from the lists.")
+        return v
+    if key in PICK:
+        v = DEFAULTS[key] | v if isinstance(v, dict) else {}
+        if set(v) != set(PICK[key]) or any(type(x) not in (int, str) or x not in PICK[key][k] for k, x in v.items()):
+            raise ValueError("Pick these settings from the lists.")
+        return v
+    if key == "previews":
+        if not isinstance(v, bool):
+            raise ValueError("That setting is on or off.")
+        return v
+    if key == "streams":
+        if type(v) is not int or not 1 <= v <= 4:
+            raise ValueError("Pick 1 to 4 streams.")
+        return v
+    if key == "hidden":
+        if not isinstance(v, list) or len(v) > 20000 or any(type(x) is not int or not 0 <= x < 2 ** 63 for x in v):
+            raise ValueError("That list of channels isn't right.")
+        return sorted(set(v))
+    if key == "network":
+        u = v.get("url") if isinstance(v, dict) and set(v) == {"url"} else None
+        if not isinstance(u, str) or (u := u.strip().rstrip("/").lower()) and not re.fullmatch(r"https?://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?", u):
+            raise ValueError("Type the address like https://player.example.com, with nothing after the name.")
+        return {"url": u}
+    raise ValueError("There's no such setting.")
+
+
+def get(key, c=None):
+    if c is None:
+        with db.conn() as c:
+            return get(key, c)
+    r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return clean(key, json.loads(r["value"])) if r else json.loads(json.dumps(DEFAULTS[key]))
+
+
+def save(changes):
+    changes = {k: clean(k, v) for k, v in changes.items()}          # all of them are checked before any is kept
+    with db.conn() as c:
+        for k, v in changes.items():
+            c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, json.dumps(v)))
+
+
+def libs_on(c=None):
+    return [k for k, v in get("libs", c).items() if v["on"]]

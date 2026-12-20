@@ -1,0 +1,33 @@
+# Tellynest: a home media server for your films, TV shows and live TV.
+# Build first:  docker build -t tellynest:latest .
+# Then:         docker compose up -d   and open http://<this machine>:8799
+name: tellynest
+services:
+  tellynest:
+    image: tellynest:latest
+    container_name: tellynest
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"                    # who owns ./config, ./transcode and ./recordings
+    read_only: true
+    ports:
+      - "8799:8799"                      # keep this on your home network; see "Watching away from home" in the README
+    environment:
+      - TZ=Europe/London
+      # - TELLYNEST_URL=https://tellynest.example.com   # your https address, for invite links
+      # - FORWARDED_ALLOW_IPS=172.17.0.1                # only if a reverse proxy sits in front
+    volumes:
+      - /path/to/media:/media:ro         # films in /media/movies, shows in /media/tv (4K: movie4k, tv4k)
+      - ./config:/config
+      - ./transcode:/transcode
+      - ./recordings:/recordings         # live TV recordings
+      # - "/path/to/Plex Media Server/Plug-in Support/Databases:/plex:ro"   # optional: bring over Plex watch history
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits: {memory: 2g}
+    # NVIDIA card for faster conversion (optional; needs the NVIDIA container toolkit):
+    # runtime: nvidia
+    # environment: [NVIDIA_VISIBLE_DEVICES=all]
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}

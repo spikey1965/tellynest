@@ -1,0 +1,300 @@
+"""Live TV from a Tunerkit output: channel list, guide and streams.
+
+Tunerkit opens the provider once per channel, shares it between viewers, and refuses when every connection is in use.
+Settings: <data>/livetv.json  {"playlist": "http://tunerkit:8795/o/<token>/playlist.m3u"}   (private: it holds the token)
+Every channel is converted: broadcasts are often interlaced or damaged, which browsers can't show as they are."""
+import gzip
+import http.client
+import json
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+from defusedxml.ElementTree import iterparse
+
+from . import auth, db, media, settings
+
+log = logging.getLogger("tellynest.live")
+REFRESH = 3600
+GUIDE_AHEAD = 7 * 24 * 3600
+WAIT_FOR_SLOT = 9               # Tunerkit keeps a channel open for 5 s after its last viewer leaves
+WINDOW = 150                    # 2-second parts kept, so about 5 minutes of pause
+state = {"last": None, "error": None}
+_lock = threading.Lock()
+
+
+def playlist_url():
+    try:
+        with open(os.path.join(db.DATA, "livetv.json")) as f:
+            return json.load(f)["playlist"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+ADDRESS = re.compile(r"(https?://[^/\s]+)/o/([^/\s]+)/playlist\.m3u8?")
+
+
+def set_playlist(url):
+    """Use another Tunerkit address, once it has been seen to work."""
+    url = url.strip()
+    if not ADDRESS.fullmatch(url):
+        raise ValueError("That isn't a Tunerkit playlist address. In Tunerkit, copy the output's M3U link. It ends in playlist.m3u.")
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            n = len(parse_m3u(r.read(20_000_000).decode("utf-8", "replace")))
+    except (OSError, ValueError, http.client.HTTPException):
+        raise ValueError("Tunerkit didn't answer at that address. Nothing was changed.")
+    if not n:
+        raise ValueError("That address has no channels in it. Nothing was changed.")
+    path = os.path.join(db.DATA, "livetv.json")
+    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:       # it's private: anyone who has it can watch
+        json.dump({"playlist": url}, f)
+    os.replace(path + ".tmp", path)
+    refresh()
+
+
+def every_channel():
+    """For the admin's list, hidden ones too"""
+    off = set(settings.get("hidden"))
+    with db.conn() as c:
+        return [{"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "on": r["id"] not in off} for r in c.execute("SELECT * FROM live_channels ORDER BY ord")]
+
+
+def stream_url(cid):
+    base, token = ADDRESS.fullmatch(playlist_url()).groups()
+    return f"{base}/s/{token}/{int(cid)}.ts"
+
+
+def clean(text):
+    """Keep the private token out of logs and messages."""
+    return re.sub(r"/([os])/[^/\s]+/", r"/\1/***/", str(text))
+
+
+def parse_m3u(text):
+    out, info = [], None
+    for line in text.splitlines():
+        if line.startswith("#EXTINF"):
+            attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', line))
+            name = re.sub(r'^#EXTINF:[^,"]*(?:[\w-]+="[^"]*"\s*)*,', "", line).strip()
+            info = (attrs.get("tvg-chno", ""), name or attrs.get("tvg-name", ""), attrs.get("group-title", "") or "Other", attrs.get("tvg-logo", ""))
+        elif info and not line.startswith("#"):
+            m = re.search(r"/s/[^/]+/(\d+)\.ts$", line.strip())
+            if m:
+                num, name, group, logo = info
+                out.append((int(m[1]), len(out), num, name, group, logo if logo.startswith(("http://", "https://")) else ""))
+            info = None
+    return out
+
+
+def parse_guide(fh, names, now):
+    """Programmes from an hour ago to a week ahead. Filler (a title that is only the channel's name) is left out."""
+    when = lambda s: int(datetime.strptime(s, "%Y%m%d%H%M%S %z").timestamp())
+    root = None
+    for event, el in iterparse(fh, events=("start", "end")):
+        if root is None:
+            root = el
+        if event == "end" and el.tag == "programme":
+            m = re.fullmatch(r"tk(\d+)", el.get("channel", ""))
+            cid = int(m[1]) if m else None
+            if cid in names:
+                a, b = when(el.get("start")), when(el.get("stop"))
+                title = (el.findtext("title") or "").strip()
+                if b > now - 3600 and a < now + GUIDE_AHEAD and title and title != names[cid]:
+                    yield cid, a, b, title, el.findtext("sub-title") or "", (el.findtext("desc") or "")[:600]
+            root.clear()
+
+
+def refresh():
+    url = playlist_url()
+    if not url:
+        return
+    with _lock:
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                chans = parse_m3u(r.read(20_000_000).decode("utf-8", "replace"))
+            if not chans:
+                raise ValueError("the channel list is empty")
+            with db.conn() as c:
+                c.execute("DELETE FROM live_channels")
+                c.executemany("INSERT OR IGNORE INTO live_channels VALUES(?,?,?,?,?,?)", chans)
+            with urllib.request.urlopen(re.sub(r"playlist\.m3u8?$", "epg.xml.gz", url), timeout=120) as r, gzip.GzipFile(fileobj=r) as g:
+                progs = list(parse_guide(g, {x[0]: x[3] for x in chans}, time.time()))
+            with db.conn() as c:
+                c.execute("DELETE FROM live_prog")
+                c.executemany("INSERT OR IGNORE INTO live_prog VALUES(?,?,?,?,?,?)", progs)
+            state.update(last=int(time.time()), error=None)
+            log.info("live TV: %s channels, %s programmes", len(chans), len(progs))
+        except Exception as e:          # keep showing the last good list
+            state["error"] = "Tunerkit can't be reached, so this list may be out of date."
+            log.warning("live TV refresh: %s: %s", type(e).__name__, clean(e))
+
+
+def refresh_forever(stopped):
+    while True:
+        refresh()
+        if stopped.wait(120 if state["error"] else REFRESH):
+            return
+
+
+def channels(user):
+    now = int(time.time())
+    with db.conn() as c:
+        favs = {r[0] for r in c.execute("SELECT channel FROM live_fav WHERE username=?", (user,))}
+        booked = {tuple(r) for r in c.execute("SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording')")}
+        guide = {}
+        for r in c.execute("SELECT * FROM live_prog WHERE stop>? AND start<? ORDER BY channel, start", (now, now + 12 * 3600)):
+            g = guide.setdefault(r["channel"], [])
+            if len(g) < 2:
+                g.append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in booked})
+        out, off = [], set(settings.get("hidden", c))
+        for r in c.execute("SELECT * FROM live_channels ORDER BY ord"):
+            if r["id"] in off:
+                continue
+            g = guide.get(r["id"], [])
+            on = g[0] if g and g[0]["start"] <= now else None
+            out.append({"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "logo": r["logo"],
+                        "fav": r["id"] in favs, "now": on, "next": (g[1] if len(g) > 1 else None) if on else (g[0] if g else None)})
+    return {"channels": out, "error": state["error"], "time": now}
+
+
+def grid(start=0):
+    """Three hours of every channel's guide, from a half hour. The channels themselves come from channels()."""
+    now = int(time.time())
+    off = set(settings.get("hidden"))
+    start = (min(max(start, now - 3 * 3600), now + 8 * 86400) if start else now) // 1800 * 1800
+    stop, rows = start + 3 * 3600, {}
+    with db.conn() as c:
+        booked = {tuple(r) for r in c.execute("SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording')")}
+        for r in c.execute("SELECT * FROM live_prog WHERE stop>? AND start<? ORDER BY channel, start", (start, stop)):
+            if r["channel"] in off:
+                continue
+            rows.setdefault(r["channel"], []).append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in booked})
+    return {"start": start, "stop": stop, "time": now, "rows": rows}
+
+
+def live_args(url, height, kbps, engine, out, track=0, ch=2):
+    a = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y", "-threads", "4"]
+    if engine == "gpu":
+        a += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    a += ["-probesize", "10M", "-analyzeduration", "6M", "-fflags", "+genpts+discardcorrupt", "-rw_timeout", "20000000", "-i", url,
+          "-map", "0:v:0", "-map", f"0:a:{track}?", "-sn", "-dn", "-map_metadata", "-1"]
+    box = f"w=-2:h='min({height},ih)'"
+    # one picture per field: interlaced sport and news stay smooth at 50 a second
+    a += ["-vf", f"yadif_cuda=mode=send_field:deint=interlaced,scale_cuda={box}:format=yuv420p" if engine == "gpu" else
+          f"yadif=mode=send_field:deint=interlaced,scale={box},format=yuv420p"]
+    a += ["-c:v", "libx264", "-preset", "veryfast"] if engine == "cpu" else ["-c:v", "h264_nvenc", "-preset", "p4", "-forced-idr", "1"]
+    return a + ["-profile:v", "high", "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k",
+                "-force_key_frames", "expr:gte(t,n_forced*2)", "-c:a", "aac", "-b:a", "448k" if ch > 2 else "160k", "-ac", str(ch), "-ar", "48000",
+                "-af", "aresample=async=1000", "-max_muxing_queue_size", "1024",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", str(WINDOW), "-hls_delete_threshold", "5",
+                "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+                "-hls_flags", "independent_segments+temp_file+delete_segments",
+                "-hls_segment_filename", os.path.join(out, "s%05d.m4s"), os.path.join(out, "index.m3u8")]
+
+
+class LiveSession(media.Session):
+    live = True
+
+    def __init__(self, user, channel, height, kbps, track=None, ch=2):
+        super().__init__(user, {"id": f"channel {channel['id']}"}, None, "live", height, kbps, None, 0)
+        self.track, self.ch, self.ear, self.heard = track or 0, ch, None, threading.Event()
+        self.channel, self.label = channel, channel["name"]
+
+    def engines(self):
+        return ["gpu", "nvenc", "cpu"]
+
+    def args(self, engine):
+        return live_args(stream_url(self.channel["id"]), self.height, self.kbps, engine, self.dir, self.track, self.ch)
+
+    def tend(self):                     # ffmpeg drops old parts itself, and a live stream must never be paused
+        pass
+
+    def launch(self):
+        # ask for the stream first: Tunerkit says why when it can't, and ffmpeg then joins the same connection
+        end = time.time() + WAIT_FOR_SLOT
+        while True:
+            try:
+                hold = urllib.request.urlopen(stream_url(self.channel["id"]), timeout=60)
+                break
+            except urllib.error.HTTPError as e:
+                why = e.read(500).decode("utf-8", "replace")
+                full = "connections in use" in why
+                if full and time.time() < end and not self.closed:
+                    time.sleep(0.5)
+                    continue
+                log.info("channel %s refused: %s", self.channel["id"], clean(why))
+                if full:
+                    raise media.Busy("All your IPTV streams are in use. Stop another channel or recording, then try again.")
+                raise media.CantPlay("This channel isn't broadcasting right now. Event channels only work during the event.")
+            except OSError as e:
+                log.warning("Tunerkit: %s", clean(e))
+                raise media.CantPlay("Tunerkit didn't answer. Check that it's running.")
+        with hold:
+            try:
+                super().launch()
+            except media.CantPlay:
+                raise media.CantPlay("Stopped." if self.closed else "No picture is coming from this channel. Try another one.")
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        """Which sound the channel sends. Read beside the picture, over the same Tunerkit connection, so tuning in takes no longer."""
+        try:
+            with media._lock:
+                if self.closed:
+                    return
+                self.ear = subprocess.Popen(["ffprobe", "-v", "error", "-probesize", "8M", "-analyzeduration", "5M", "-select_streams", "a", "-show_entries",
+                                             "stream=codec_name,channels:stream_tags=language:stream_disposition=visual_impaired", "-of", "json",
+                                             stream_url(self.channel["id"])], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            out, _ = self.ear.communicate(timeout=20)
+            tracks = [{"index": n, "codec": s.get("codec_name", ""), "ch": s.get("channels") or 2, "lang": s.get("tags", {}).get("language", ""), "default": n == 0,
+                       "title": "Audio description" if s.get("disposition", {}).get("visual_impaired") else ""} for n, s in enumerate(json.loads(out or "{}").get("streams", []))]
+            if tracks:
+                with db.conn() as c:
+                    c.execute("INSERT OR REPLACE INTO live_sound VALUES(?,?)", (self.channel["id"], json.dumps(tracks)))
+        except Exception as e:
+            log.warning("sound of channel %s: %s", self.channel["id"], type(e).__name__)
+        finally:
+            if self.ear and self.ear.poll() is None:
+                self.ear.kill()
+                self.ear.wait()
+            self.heard.set()
+
+    def close(self):
+        super().close()
+        if self.ear and self.ear.poll() is None:
+            self.ear.kill()                 # or it would hold on to the channel
+
+    def sounds(self):
+        tracks = known_sound(self.channel["id"])
+        return {"audio": self.track, "sound": "Surround 5.1" if self.ch > 2 else "Stereo", "audios": [{"index": t["index"], "name": sound_label(t)} for t in tracks]}
+
+
+def known_sound(cid):
+    with db.conn() as c:
+        r = c.execute("SELECT tracks FROM live_sound WHERE channel=?", (cid,)).fetchone()
+    return json.loads(r["tracks"]) if r else []
+
+
+def sound_label(t):
+    lang = auth.LANGS.get(media.language(t["lang"]))
+    return ", ".join(filter(None, [lang[0] if lang else f"Sound {t['index'] + 1}", t["title"], "Surround 5.1" if t["ch"] > 2 else "Stereo"]))
+
+
+def start(user, cid, quality, replaces=None, limit=0, audio=None, surround=False, lang="eng", device=""):
+    with db.conn() as c:
+        ch = c.execute("SELECT * FROM live_channels WHERE id=?", (cid,)).fetchone()
+    if not ch or not playlist_url() or cid in settings.get("hidden"):
+        raise media.CantPlay("That channel is no longer in the list.")
+    media.stop(replaces, user)
+    most = settings.get("streams")
+    t = media.pick_audio(known_sound(cid), audio, lang)         # what it sent last time; nothing the first time
+    s = LiveSession(user, dict(ch), *media.picture(quality, settings.get("convert")["quality"]), t and t["index"], 6 if surround and t and t["ch"] > 2 else 2)
+    s.device = device
+    return media.admit(s, lambda all_: f"The player can show {most} live channel{'s' if most > 1 else ''} at once, and {'they\'re all' if most > 1 else 'it\'s'} in use."
+                       if sum(x.live for x in all_) >= most else None, limit)

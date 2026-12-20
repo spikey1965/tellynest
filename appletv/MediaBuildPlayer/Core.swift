@@ -1,0 +1,659 @@
+// Talking to the player on the NAS. No screens in here, so it can also be tested on Linux.
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import Observation
+
+struct Library: Decodable, Sendable {
+    var titles: [Title]
+    var `continue`: [Resume]
+    var soon: [Soon]
+    var user: String
+    var live: Bool
+    var record: Bool
+    var watchlist: [Int]?               // missing from an older player
+    var watchlistMore: [Pick]?          // saved from Discover, not in the library yet
+    var languages: Languages?
+    var languageChoices: [[String]]?
+    static let empty = Library(titles: [], continue: [], soon: [], user: "", live: false, record: false)
+}
+
+/// What films and shows start with, for this person.
+struct Languages: Decodable, Hashable, Sendable {
+    var audio: String
+    var subs: String
+    var sublang: String
+}
+
+/// Something on the watchlist. It may still be coming soon.
+enum Saved: Identifiable, Hashable, Sendable {
+    case title(Title), soon(Soon)
+    var id: Int {
+        switch self {
+        case .title(let t): t.id
+        case .soon(let s): s.id
+        }
+    }
+}
+
+/// Not in the library yet: only a trailer.
+struct Soon: Decodable, Identifiable, Hashable, Sendable {
+    let id: Int
+    let kind: String
+    let title: String
+    let year: Int?
+    let overview: String
+    let genres: [String]
+    let cert: String
+    let runtime: Int?
+    let cinema: String?
+    let home: String?
+    let file: Int
+
+    /// What's known about the release, soonest first. Dates look like 2026-12-20, so they can be compared as text.
+    func when(today: String = day(Date())) -> [String] {
+        func nice(_ d: String) -> String { d == today ? "today" : shortDate(d, year: d.prefix(4) != today.prefix(4)) }
+        if kind == "show" { return home.map { [($0 >= today ? "Starts " : "Started ") + nice($0)] } ?? [] }
+        let atHome = home.map { $0 >= today ? "At home " + nice($0) : "Out now" }
+        let inCinema = cinema.flatMap { $0 > today ? "In cinemas " + nice($0) : atHome == "Out now" ? nil : "In cinemas now" }
+        return ((cinema ?? "") > today ? [inCinema, atHome] : [atHome, inCinema]).compactMap { $0 }
+    }
+    var facts: String { factLine(year, kind == "film" ? runtime : nil, cert, nil, genres) }
+    var asDetail: Detail {
+        Detail(id: id, kind: "film", title: title, year: year, overview: overview, rating: nil, cert: cert, runtime: runtime, genres: genres, directors: [],
+               items: [], cast: [], extras: [], similar: [], reviews: [], latest: [])
+    }
+}
+
+struct Programme: Decodable, Hashable, Sendable {
+    let start: Double
+    let stop: Double
+    let title: String
+    let descr: String
+    let rec: Bool
+    var startDate: Date { Date(timeIntervalSince1970: start) }
+    func done(_ now: Double) -> Double { stop > start ? min(1, max(0, (now - start) / (stop - start))) : 0 }
+}
+
+struct Channel: Decodable, Identifiable, Hashable, Sendable {
+    let id: Int
+    let num: String
+    let name: String
+    let group: String
+    let logo: String
+    var fav: Bool
+    let now: Programme?
+    let next: Programme?
+}
+
+struct Recording: Decodable, Identifiable, Hashable, Sendable {
+    let id: Int
+    let username: String
+    let chname: String
+    let title: String
+    let sub: String
+    let descr: String
+    let start: Double
+    let stop: Double
+    let status: String
+    let error: String
+    let size: Double
+    let dur: Double
+    let pos: Double
+    let seen: Bool
+    var removePath: String { "/api/recordings/\(id)/remove" }
+    /// The player treats it like a film. The server knows recordings by a minus number, so the two never mix.
+    var file: MediaFile { MediaFile(id: -id, label: "", uhd: 0) }
+    var asDetail: Detail {
+        Detail(id: 0, kind: "recording", title: title, year: nil, overview: descr, rating: nil, cert: "", runtime: nil, genres: [], directors: [],
+               items: [], cast: [], extras: [], similar: [], reviews: [], latest: [])
+    }
+}
+
+struct RecordingList: Decodable, Sendable {
+    struct Rule: Decodable, Identifiable, Sendable { let id: Int; let title: String; let chname: String }
+    let items: [Recording]
+    let rules: [Rule]
+    let free: Double
+    func with(_ status: String) -> [Recording] { items.filter { $0.status == status } }
+}
+
+func size(_ b: Double) -> String { b >= 1e12 ? String(format: "%.1f TB", b / 1e12) : b >= 1e9 ? String(format: "%.1f GB", b / 1e9) : "\(Int(b / 1e6)) MB" }
+func friendlyDay(_ t: Double, now: Date = Date()) -> String {
+    let d = Date(timeIntervalSince1970: t)
+    for (n, word) in [(0, "Today"), (86400, "Tomorrow"), (-86400, "Yesterday")] where day(d) == day(now.addingTimeInterval(Double(n))) { return word }
+    return formatter("EEE d MMM").string(from: d)
+}
+
+/// Every channel's programmes for a few hours.
+struct GuideGrid: Decodable, Sendable {
+    let start: Double
+    let rows: [String: [Programme]]
+
+    struct Block: Identifiable, Sendable {
+        let id: Double              // when it begins on screen
+        let programme: Programme?   // nothing: a gap in the guide
+        let share: Double           // of the width
+    }
+    /// One channel's row, cut to fit the screen and with any gaps filled.
+    static func blocks(_ list: [Programme], from: Double, to: Double) -> [Block] {
+        var out: [Block] = [], at = from
+        func add(_ p: Programme?, _ end: Double) { out.append(Block(id: at, programme: p, share: (end - at) / (to - from))); at = end }
+        for p in list.sorted(by: { $0.start < $1.start }) {
+            let a = max(p.start, at), b = min(p.stop, to)
+            if b <= a { continue }
+            if a > at { add(nil, a) }
+            add(p, b)
+        }
+        if at < to { add(nil, to) }
+        return out
+    }
+}
+
+struct PersonPage: Decodable, Sendable {
+    struct Part: Decodable, Sendable { let id: Int; let role: String }
+    let name: String
+    let photo: String
+    let titles: [Part]
+}
+
+func factLine(_ year: Int?, _ runtime: Int?, _ cert: String, _ rating: Double?, _ genres: [String]) -> String {
+    var l: [String] = []
+    if let year { l.append(String(year)) }
+    if let runtime, runtime > 0 { l.append("\(runtime) min") }
+    if !cert.isEmpty { l.append(cert) }
+    if let rating, rating > 0 { l.append("★ " + String(format: "%.1f", rating)) }
+    if !genres.isEmpty { l.append(genres.prefix(3).joined(separator: ", ")) }
+    return l.joined(separator: "  ·  ")
+}
+private func formatter(_ f: String) -> DateFormatter { let d = DateFormatter(); d.locale = Locale(identifier: "en_GB"); d.dateFormat = f; return d }
+func day(_ d: Date) -> String { formatter("yyyy-MM-dd").string(from: d) }
+func shortDate(_ s: String, year: Bool) -> String { formatter("yyyy-MM-dd").date(from: s).map { formatter(year ? "d MMM yyyy" : "d MMM").string(from: $0) } ?? s }
+func hourMinute(_ t: Double) -> String { formatter("HH:mm").string(from: Date(timeIntervalSince1970: t)) }
+
+/// The same shelves as the website, worked out the same way.
+struct Picks {
+    let titles: [Title]
+    let kind: String
+    var today = Int(Date().timeIntervalSince1970 / 86400)
+    var all: [Title] { titles.filter { $0.kind == kind } }
+    var newest: [Title] { Array(all.sorted { $0.added > $1.added }.prefix(20)) }
+    var latest: [Title] { Array(all.filter { $0.year != nil }.sorted { ($0.year ?? 0, $0.added) > ($1.year ?? 0, $1.added) }.prefix(20)) }
+    var rated: [Title] { Array(mix(all.filter { !$0.watched && ($0.rating ?? 0) >= (kind == "film" ? 7.5 : 8) }, \.id).prefix(20)) }
+    /// A different order each day.
+    func mix<T>(_ l: [T], _ id: (T) -> Int) -> [T] { l.map { ((id($0) * 9301 + today * 49297) % 233280, $0) }.sorted { $0.0 < $1.0 }.map(\.1) }
+    var genres: [(name: String, titles: [Title])] { group { $0.genres } }
+    /// Film series, or the channel a show comes from.
+    var collections: [(name: String, titles: [Title])] {
+        group { $0.collection.map { [$0] } ?? [] }.filter { $0.titles.count > 1 }.map { ($0.name, $0.titles.sorted { ($0.year ?? 0, $0.title) < ($1.year ?? 0, $1.title) }) }
+    }
+    private func group(_ of: (Title) -> [String]) -> [(name: String, titles: [Title])] {
+        var m: [String: [Title]] = [:]
+        for t in all { for g in Set(of(t)) { m[g, default: []].append(t) } }
+        return m.map { ($0.key, $0.value) }.sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
+    }
+    func genreShelves(_ n: Int) -> [(name: String, titles: [Title])] {
+        let big = Array(genres.filter { $0.titles.count > 11 }.enumerated())
+        return mix(big, { $0.offset + 1 }).prefix(n).map { ($0.element.name, Array(mix($0.element.titles.filter { !$0.watched }, \.id).prefix(20))) }
+    }
+    var collectionShelf: (name: String, titles: [Title])? { mix(Array(collections.filter { $0.titles.count > 2 }.enumerated()), { $0.offset + 1 }).first?.element }
+    static func best(_ l: [Title]) -> [Title] { l.sorted { ($0.rating ?? 0) > ($1.rating ?? 0) } }
+    static func count(_ n: Int, _ kind: String) -> String { "\(n) " + (kind == "film" ? "film" : "show") + (n == 1 ? "" : "s") }
+}
+
+struct Title: Decodable, Identifiable, Hashable, Sendable {
+    let id: Int
+    let kind: String
+    let title: String
+    let year: Int?
+    let genres: [String]
+    let rating: Double?
+    let added: Int
+    let collection: String?
+    let uhd: Int
+    let watched: Bool
+    var isShow: Bool { kind == "show" }
+}
+
+struct Resume: Decodable, Hashable, Sendable {
+    let id: Int
+    let season: Int
+    let ep: Int
+    let pos: Double
+    let dur: Double
+}
+
+struct Detail: Decodable, Sendable {
+    struct Person: Decodable, Hashable, Sendable { let name: String; let role: String; let photo: String }
+    struct Review: Decodable, Hashable, Sendable {
+        let by: String
+        let text: String
+        let source: String?
+        let good: Bool?
+        let date: String?
+        let score: Double?
+        var about: String {
+            if let source, !source.isEmpty { return source }
+            return [date.flatMap { $0.isEmpty ? nil : shortDate($0, year: true) }, score.map { "★ " + String(format: "%g", $0) + "/10" }].compactMap { $0 }.joined(separator: "  ·  ")
+        }
+    }
+    struct Extra: Decodable, Identifiable, Sendable { let id: Int; let name: String }
+    let id: Int
+    let kind: String
+    let title: String
+    let year: Int?
+    let overview: String
+    let rating: Double?
+    let cert: String
+    let runtime: Int?
+    let genres: [String]
+    let directors: [String]
+    let items: [Item]
+    let cast: [Person]
+    let extras: [Extra]
+    let similar: [Int]
+    let reviews: [Review]
+    let latest: [Review]
+    var isShow: Bool { kind == "show" }
+    var seasons: [Int] { Array(Set(items.map(\.season))).sorted { ($0 == 0 ? Int.max : $0) < ($1 == 0 ? Int.max : $1) } }
+
+    var facts: String { factLine(year, isShow ? nil : runtime, cert, rating, genres) }
+    func playLabel(_ i: Item) -> String {
+        if isShow { return (i.started ? "Resume " : "Play ") + i.number }
+        return i.started ? "Resume " + clock(i.pos) : "Play"
+    }
+
+    /// What the main Play button starts: where you left off, else the first one not watched.
+    func next(_ resume: Resume?) -> Item? {
+        if let r = resume, let i = items.first(where: { $0.season == r.season && $0.ep == r.ep }) { return i }
+        return items.first { $0.season > 0 && !$0.done } ?? items.first { $0.season > 0 } ?? items.first
+    }
+    func after(_ item: Item) -> Item? {
+        guard isShow, item.season > 0, let i = items.firstIndex(where: { $0.id == item.id }) else { return nil }
+        return items[(i + 1)...].first { $0.season >= item.season }
+    }
+}
+
+struct Item: Decodable, Identifiable, Hashable, Sendable {
+    let season: Int
+    let ep: Int
+    let epEnd: Int?
+    let title: String
+    let overview: String
+    let files: [MediaFile]
+    let pos: Double
+    let dur: Double
+    let done: Bool
+    var id: String { "\(season)-\(ep)" }
+    var number: String { "S\(season) E\(ep)" + ((epEnd ?? 0) > ep ? "–\(epEnd ?? 0)" : "") }
+    var started: Bool { !done && pos > 30 }
+}
+
+struct MediaFile: Decodable, Identifiable, Hashable, Sendable {
+    let id: Int
+    let label: String
+    let uhd: Int
+}
+
+struct PlayInfo: Decodable, Sendable {
+    struct Sub: Decodable, Identifiable, Sendable { let id: String; let name: String }
+    struct Audio: Decodable, Identifiable, Sendable { let index: Int; let name: String; var id: Int { index } }
+    let sid: String
+    let url: String
+    let offset: Double
+    let duration: Double
+    let mode: String
+    let height: Int
+    var width: Int? = nil
+    var fps: Double? = nil
+    var size: Int? = nil             // 2160, 1080 and so on, as it arrives
+    var best: Int? = nil             // and the most there is
+    var need: Double? = nil          // kbit/s for that
+    var sound: String? = nil
+    var previews: Sheets? = nil
+    var credits: [Double]? = nil
+    var intro: [Double]? = nil       // where the opening starts and stops
+    var range: String? = nil         // dv, hdr10 or hlg when the picture arrives untouched
+    let audio: Int?
+    let sub: String?            // the subtitles to start with
+    let subs: [Sub]
+    let audios: [Audio]
+}
+
+/// Small pictures of the film, many to a sheet.
+struct Sheets: Decodable, Sendable, Equatable {
+    let every: Double
+    let side: Int
+    let w: Int
+    let h: Int
+    let sheets: Int
+    let v: String
+    /// Which sheet, and where on it.
+    func spot(_ t: Double) -> (sheet: Int, x: Int, y: Int) {
+        let n = max(0, Int(t / every)), k = n % (side * side)
+        return (min(sheets - 1, n / (side * side)), k % side * w, k / side * h)
+    }
+}
+
+/// Automatic quality: a step down when the film keeps stopping to load, and back up after five good minutes. The website does the same.
+struct Pace: Sendable {
+    enum Change: Sendable { case up, down }
+    static let steps: [(name: String, kbps: Double)] = [("1080", 8000), ("720", 4000), ("480", 1500)]
+    static func below(_ size: Int) -> [(name: String, kbps: Double)] { steps.filter { Double(Int($0.name)!) < Double(size) * 0.9 } }
+
+    private var waiting: Double?
+    private var played = false
+    private var stalls: [Double] = []
+    private var clean: Double?
+    private var tried: Double?
+    private(set) var gaveUp = false
+
+    mutating func began() { waiting = nil; played = false }
+
+    /// need: kbit/s for the next step up, or nil at the top.
+    mutating func tick(_ t: Double, waiting now: Bool, speed: Double, need: Double?) -> Change? {
+        let good = clean ?? t
+        clean = good
+        if now {
+            if waiting == nil { waiting = t; clean = t; if played { stalls.append(t) } }
+            stalls.removeAll { t - $0 >= 120 }
+            if t - (waiting ?? t) < (played ? 5 : 20), stalls.count < 3 { return nil }
+            if let tried, t - tried < 180 { gaveUp = true }
+            stalls = []
+            clean = t
+            began()
+            return .down
+        }
+        waiting = nil
+        played = true
+        guard let need, !gaveUp, t - good >= 300, speed >= need * 1.8 else { return nil }
+        tried = t
+        clean = t
+        began()
+        return .up
+    }
+}
+
+struct LiveInfo: Decodable, Sendable { let sid: String; let url: String; let height: Int }
+struct LiveSound: Decodable, Sendable { let audio: Int; let sound: String; let audios: [PlayInfo.Audio] }
+struct PairCode: Decodable, Sendable { let code: String; let secret: String; let expires: Int; let every: Int }
+struct PairResult: Decodable, Sendable { let ready: Bool; let key: String?; let user: String? }
+
+struct APIError: LocalizedError, Sendable {
+    let status: Int
+    let message: String
+    var errorDescription: String? { message }
+}
+
+struct API: Sendable {
+    var base: URL
+    var key: String?
+
+    private func request(_ path: String, _ body: [String: Any]? = nil) -> URLRequest {
+        var r = URLRequest(url: URL(string: path, relativeTo: base)!.absoluteURL)
+        r.timeoutInterval = 75          // a live channel can take a while to tune in
+        if let key { r.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        if let body {
+            r.httpMethod = "POST"
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        return r
+    }
+
+    private func send(_ r: URLRequest) async throws -> (Data, Int) {
+        let (data, response) = try await URLSession.shared.data(for: r)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status >= 400 || status == 0 {
+            let detail = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            throw APIError(status: status, message: detail?["detail"] as? String ?? "Something went wrong (\(status)).")
+        }
+        return (data, status)
+    }
+
+    private func decode<T: Decodable>(_ r: URLRequest) async throws -> T {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        let (data, _) = try await send(r)
+        do { return try d.decode(T.self, from: data) } catch { throw APIError(status: 0, message: "The player sent something this app doesn't understand. It may need an update.") }
+    }
+
+    func library() async throws -> Library { try await decode(request("/api/library")) }
+    func detail(_ id: Int) async throws -> Detail { try await decode(request("/api/title/\(id)")) }
+    func pairStart(_ name: String) async throws -> PairCode { try await decode(request("/api/tv/start", ["name": name])) }
+    func pairCollect(_ secret: String) async throws -> PairResult { try await decode(request("/api/tv/collect", ["secret": secret])) }
+    func signOut() async { _ = try? await send(request("/api/logout", [:])) }
+    func stop(_ sid: String) async { _ = try? await send(request("/api/stop/\(sid)", [:])) }
+    /// Posters come from the player. Actors and channel logos come from other sites, which must never be sent the key.
+    func image(_ path: String) async throws -> Data {
+        guard path.hasPrefix("/") else {
+            guard let u = URL(string: path), u.scheme == "https" else { throw APIError(status: 404, message: "No picture.") }
+            return try await send(URLRequest(url: u, timeoutInterval: 20)).0
+        }
+        return try await send(request(path)).0
+    }
+    func person(_ name: String) async throws -> PersonPage {
+        var c = URLComponents()
+        c.path = "/api/person"
+        c.queryItems = [URLQueryItem(name: "name", value: name)]
+        return try await decode(request((c.string ?? "").replacingOccurrences(of: "+", with: "%2B")))
+    }
+    func channels() async throws -> [Channel] {
+        struct List: Decodable { let channels: [Channel] }
+        let l: List = try await decode(request("/api/live"))
+        return l.channels
+    }
+    func guide(_ channel: Int) async throws -> [Programme] {
+        struct Guide: Decodable { let programmes: [Programme] }
+        let g: Guide = try await decode(request("/api/live/\(channel)/guide"))
+        return g.programmes
+    }
+    func grid(_ start: Double) async throws -> GuideGrid { try await decode(request("/api/live/guide?start=\(Int(start))")) }
+    func recordings() async throws -> RecordingList { try await decode(request("/api/recordings")) }
+    func book(_ channel: Int, _ start: Double, series: Bool) async throws { _ = try await send(request("/api/recordings", ["channel": channel, "start": Int(start), "series": series])) }
+    func act(_ path: String) async throws { _ = try await send(request(path, [:])) }
+    func favourite(_ channel: Int, _ on: Bool) async throws { _ = try await send(request("/api/live/\(channel)/fav", ["on": on])) }
+    /// Which sound the channel sends. The answer can take a few seconds.
+    func liveSound(_ sid: String) async throws -> LiveSound { try await decode(request("/api/live/\(sid)/sound")) }
+    func watch(_ channel: Int, quality: String, audio: Int? = nil, surround: Bool = false, replaces: String?) async throws -> LiveInfo {
+        var b: [String: Any] = ["quality": quality, "surround": surround]
+        if let audio { b["audio"] = audio }
+        if let replaces { b["replaces"] = replaces }
+        return try await decode(request("/api/live/\(channel)/play", b))
+    }
+    func discover() async throws -> Discover { try await decode(request("/api/discover")) }
+    func keepPick(_ key: String, _ on: Bool) async throws { _ = try await send(request("/api/discover/watchlist", ["key": key, "on": on])) }
+    struct AskedNow: Decodable { let state: String; let said: String }
+    func ask(_ key: String) async throws -> AskedNow { try await decode(request("/api/discover/request", ["key": key])) }
+    func keep(_ id: Int, _ on: Bool) async throws { _ = try await send(request("/api/watchlist/\(id)", ["on": on])) }
+    func languages(_ l: Languages) async throws { _ = try await send(request("/api/languages", ["audio": l.audio, "subs": l.subs, "sublang": l.sublang])) }
+    func beat(_ sid: String) async throws -> Bool {
+        struct Alive: Decodable { let alive: Bool }
+        let a: Alive = try await decode(request("/api/beat/\(sid)", [:]))
+        return a.alive
+    }
+
+    func play(_ file: Int, at: Double, quality: String, audio: Int?, hevc: Bool, hdr: Bool = false, dv: Bool = false, surround: Bool = false, replaces: String?) async throws -> PlayInfo {
+        var b: [String: Any] = ["start": at, "quality": quality, "hevc": hevc, "hevc10": hevc, "hdr": hdr, "dv": dv, "surround": surround]
+        if let audio { b["audio"] = audio }
+        if let replaces { b["replaces"] = replaces }
+        return try await decode(request("/api/play/\(file)", b))
+    }
+
+    /// Saves the place, and tells the server someone is still watching. False means it has let the video go.
+    func progress(_ file: Int, pos: Double, dur: Double, sid: String?) async throws -> Bool {
+        struct Alive: Decodable { let alive: Bool }
+        var b: [String: Any] = ["pos": max(0, pos), "dur": dur]
+        if let sid { b["sid"] = sid }
+        let a: Alive = try await decode(request("/api/progress/\(file)", b))
+        return a.alive
+    }
+
+    func watched(_ id: Int, _ item: Item, _ done: Bool) async throws {
+        _ = try await send(request("/api/watched/\(id)", ["season": item.season, "ep": item.ep, "done": done]))
+    }
+    /// From Continue watching. Unwatched stays in the row, ready to start from the beginning.
+    func watched(_ r: Resume, _ done: Bool) async throws {
+        _ = try await send(request("/api/watched/\(r.id)", ["season": r.season, "ep": r.ep, "done": done, "keep": !done]))
+    }
+
+    /// Out of Continue watching until it's played again. The place is kept.
+    func dropContinue(_ id: Int) async throws { _ = try await send(request("/api/continue/\(id)/remove", [:])) }
+
+    /// Every episode of a show. With keep, unwatched goes back to the first episode and stays in Continue watching.
+    func watchedAll(_ id: Int, _ done: Bool, keep: Bool = false) async throws {
+        _ = try await send(request("/api/watched/\(id)", ["done": done, "whole": true, "keep": keep]))
+    }
+
+    /// Nil while the server is still reading them out of the video.
+    func subtitles(_ file: Int, _ sub: String) async throws -> [Cue]? {
+        do {
+            let (data, status) = try await send(request("/api/subs/\(file)/\(sub)?offset=0"))
+            return status == 202 ? nil : Cue.parse(String(decoding: data, as: UTF8.self))
+        } catch let e as APIError where e.status == 503 { return nil }
+    }
+
+    /// AVPlayer fetches the video by itself, so it gets the key as a cookie.
+    var cookie: HTTPCookie? {
+        guard let key, let host = base.host else { return nil }
+        var p: [HTTPCookiePropertyKey: Any] = [.name: "mbp_session", .value: key, .domain: host, .path: "/"]
+        if base.scheme == "https" { p[.secure] = "TRUE" }
+        return HTTPCookie(properties: p)
+    }
+}
+
+struct Cue: Sendable, Equatable {
+    let start: Double
+    let end: Double
+    let text: String
+
+    static func parse(_ vtt: String) -> [Cue] {
+        func seconds(_ s: Substring) -> Double? {
+            let p = s.split(separator: ":").map { Double($0) }
+            guard !p.isEmpty, !p.contains(where: { $0 == nil }) else { return nil }
+            return p.reduce(0) { $0 * 60 + ($1 ?? 0) }
+        }
+        var out: [Cue] = [], lines = vtt.split(separator: "\n", omittingEmptySubsequences: false)[...]
+        while let line = lines.popFirst() {
+            guard let r = line.range(of: " --> "), let a = seconds(line[..<r.lowerBound]),
+                  let b = seconds(line[r.upperBound...].prefix { $0 != " " }) else { continue }
+            var text: [String] = []
+            while let t = lines.first, !t.isEmpty { text.append(String(t)); lines.removeFirst() }
+            let plain = text.joined(separator: "\n").replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&amp;", with: "&")
+            if !plain.isEmpty { out.append(Cue(start: a, end: b, text: plain)) }
+        }
+        return out.sorted { $0.start < $1.start }
+    }
+
+    static func at(_ t: Double, in cues: [Cue]) -> String {
+        cues.lazy.filter { $0.start <= t && t < $0.end }.prefix(3).map(\.text).joined(separator: "\n")
+    }
+}
+
+func clock(_ s: Double) -> String {
+    let t = Int(max(0, s.isFinite ? s : 0)), m = (t % 3600) / 60
+    return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, m, t % 60) : String(format: "%d:%02d", m, t % 60)
+}
+
+/// Who is signed in, and what's in the library.
+@MainActor @Observable
+final class AppModel {
+    enum Phase: Equatable { case starting, pairing, ready, failed(String) }
+    var phase = Phase.starting
+    var library = Library.empty
+    var channels: [Channel] = []
+    var api: API
+    private(set) var byID: [Int: Title] = [:]
+    /// Sleep timer: off, 30, 60, 90 or end. It carries on through the next episode or a change of channel.
+    private(set) var sleep = "off"
+    private var sleepAt: Date?
+    func setSleep(_ s: String, now: Date = Date()) { sleep = s; sleepAt = Double(s).map { now.addingTimeInterval($0 * 60) } }
+    /// True once, when it's time to stop.
+    func timeToSleep(_ now: Date = Date()) -> Bool {
+        guard let at = sleepAt, now >= at else { return false }
+        setSleep("off")
+        return true
+    }
+    private let saveKey: (String?) -> Void
+
+    init(base: URL, key: String?, saveKey: @escaping (String?) -> Void) {
+        api = API(base: base, key: key)
+        self.saveKey = saveKey
+    }
+
+    func start() async {
+        guard api.key != nil else { phase = .pairing; return }
+        phase = .starting
+        do { try await reload() } catch { if phase != .pairing { phase = .failed(Self.why(error)) } }
+    }
+
+    func reload() async throws {
+        do {
+            let l = try await api.library()
+            library = l
+            byID = Dictionary(l.titles.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            phase = .ready
+        } catch let e as APIError where e.status == 401 { forget(); throw e }
+    }
+
+    func signedIn(_ key: String) async { api.key = key; saveKey(key); await start() }
+    func signOut() async { await api.signOut(); forget() }
+
+    private func forget() {
+        api.key = nil
+        saveKey(nil)
+        library = .empty
+        channels = []
+        byID = [:]
+        phase = .pairing
+    }
+
+    func loadChannels() async { if library.live, let l = try? await api.channels() { channels = l } }
+    /// Favourites if there are any, else the first channels with something on.
+    var onNow: [Channel] { let f = channels.filter(\.fav); return Array((f.isEmpty ? channels.filter { $0.now != nil } : f).prefix(20)) }
+    func toggleFavourite(_ c: Channel) async {
+        guard (try? await api.favourite(c.id, !c.fav)) != nil, let i = channels.firstIndex(where: { $0.id == c.id }) else { return }
+        channels[i].fav.toggle()
+    }
+
+    /// Books it, and says how that went.
+    func record(_ c: Channel, _ p: Programme, series: Bool) async -> String {
+        do {
+            try await api.book(c.id, p.start, series: series)
+            await loadChannels()
+            return series ? "Every new \(p.title) on \(c.name) will be recorded." : p.start <= Date().timeIntervalSince1970 ? "Recording \(p.title) until \(hourMinute(p.stop))." : "\(p.title) will be recorded."
+        } catch { return Self.why(error) }
+    }
+
+    func isSaved(_ id: Int) -> Bool { library.watchlist?.contains(id) ?? false }
+    /// Newest first, as the player sends them.
+    var saved: [Saved] {
+        let soon = Dictionary(library.soon.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return (library.watchlist ?? []).compactMap { id in byID[id].map { Saved.title($0) } ?? soon[id].map { Saved.soon($0) } }
+    }
+    /// Puts it on the watchlist or takes it off, and says how that went.
+    func toggleSaved(_ id: Int) async -> String {
+        let on = !isSaved(id)
+        do {
+            try await api.keep(id, on)
+            library.watchlist = (on ? [id] : []) + (library.watchlist ?? []).filter { $0 != id }
+            return on ? "Added to your watchlist." : "Removed from your watchlist."
+        } catch { return Self.why(error) }
+    }
+    func setLanguages(_ l: Languages) async -> String {
+        do {
+            try await api.languages(l)
+            library.languages = l
+            return "Saved."
+        } catch { return Self.why(error) }
+    }
+
+    func resume(_ id: Int) -> Resume? { library.continue.first { $0.id == id } }
+
+    static func why(_ e: Error) -> String {
+        if let a = e as? APIError { return a.message }
+        return "Can't reach the player. Check that the Apple TV is on your home network and the NAS is on."
+    }
+}
