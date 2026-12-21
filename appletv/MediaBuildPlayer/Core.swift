@@ -16,6 +16,8 @@ struct Library: Decodable, Sendable {
     var watchlistMore: [Pick]?          // saved from Discover, not in the library yet
     var languages: Languages?
     var languageChoices: [[String]]?
+    struct Menu: Decodable, Sendable { let order: [String]; let hidden: [String] }
+    var menu: Menu?                     // this person's own side menu order
     static let empty = Library(titles: [], continue: [], soon: [], user: "", live: false, record: false)
 }
 
@@ -169,6 +171,16 @@ func factLine(_ year: Int?, _ runtime: Int?, _ cert: String, _ rating: Double?, 
 }
 private func formatter(_ f: String) -> DateFormatter { let d = DateFormatter(); d.locale = Locale(identifier: "en_GB"); d.dateFormat = f; return d }
 func day(_ d: Date) -> String { formatter("yyyy-MM-dd").string(from: d) }
+/// "today at 21:00", "tomorrow", "Fri 9 Jan", from 2026-12-21 or 2026-12-21 21:00:00Z
+func niceWhen(_ s: String) -> String {
+    let iso = ISO8601DateFormatter()
+    let full = s.count > 10 ? iso.date(from: s.replacingOccurrences(of: " ", with: "T").replacingOccurrences(of: "ZZ", with: "Z")) : nil
+    guard let d = full ?? formatter("yyyy-MM-dd").date(from: String(s.prefix(10))) else { return s }
+    let cal = Calendar.current, days = cal.dateComponents([.day], from: cal.startOfDay(for: Date()), to: cal.startOfDay(for: d)).day ?? 99
+    let time = full != nil ? " at " + formatter("HH:mm").string(from: d) : ""
+    return (days == 0 ? "today" : days == 1 ? "tomorrow" : formatter("EEE d MMM").string(from: d)) + time
+}
+
 func shortDate(_ s: String, year: Bool) -> String { formatter("yyyy-MM-dd").date(from: s).map { formatter(year ? "d MMM yyyy" : "d MMM").string(from: $0) } ?? s }
 func hourMinute(_ t: Double) -> String { formatter("HH:mm").string(from: Date(timeIntervalSince1970: t)) }
 
@@ -177,7 +189,7 @@ struct Picks {
     let titles: [Title]
     let kind: String
     var today = Int(Date().timeIntervalSince1970 / 86400)
-    var all: [Title] { titles.filter { $0.kind == kind } }
+    var all: [Title] { titles.filter { $0.kind == kind && ($0.sport ?? 0) == 0 } }
     var newest: [Title] { Array(all.sorted { $0.added > $1.added }.prefix(20)) }
     var latest: [Title] { Array(all.filter { $0.year != nil }.sorted { ($0.year ?? 0, $0.added) > ($1.year ?? 0, $1.added) }.prefix(20)) }
     var rated: [Title] { Array(mix(all.filter { !$0.watched && ($0.rating ?? 0) >= (kind == "film" ? 7.5 : 8) }, \.id).prefix(20)) }
@@ -213,7 +225,19 @@ struct Title: Decodable, Identifiable, Hashable, Sendable {
     let collection: String?
     let uhd: Int
     let watched: Bool
+    var dv: Int?
+    var hdr: Int?
+    var newest: Int?
+    var sport: Int?                   // 1 = from the Sports library
     var isShow: Bool { kind == "show" }
+    /// Agregarr-style badges: new things on the left
+    var newBadge: String? {
+        let now = Int(Date().timeIntervalSince1970)
+        if added > 0 && now - added < 14 * 86400 { return "New" }
+        if isShow, let n = newest, now - n < 7 * 86400 { return "New episode" }
+        return nil
+    }
+    var rangeBadge: String? { (dv ?? 0) > 0 ? "Dolby Vision" : (hdr ?? 0) > 0 ? "HDR" : nil }
 }
 
 struct Resume: Decodable, Hashable, Sendable {
@@ -256,6 +280,29 @@ struct Detail: Decodable, Sendable {
     let reviews: [Review]
     let latest: [Review]
     var isShow: Bool { kind == "show" }
+    struct SeasonCard: Decodable, Hashable, Sendable {
+        let season: Int
+        let eps: Int
+        let watched: Int
+        let poster: String
+    }
+    var seasonCards: [SeasonCard]?
+    var scores: [String: Double]?
+    /// "IMDb 7.5   Rotten Tomatoes 52%   Metacritic 75   TMDB 77%"
+    var scoreLine: String {
+        guard let s = scores else { return "" }
+        return [("imdb", "IMDb ", ""), ("rt", "Rotten Tomatoes ", "%"), ("mc", "Metacritic ", ""), ("tmdb", "TMDB ", "%")].compactMap { k, name, end in
+            s[k].map { name + (k == "imdb" ? String(format: "%.1f", $0) : String(Int($0))) + end }
+        }.joined(separator: "     ")
+    }
+    struct Next: Decodable, Hashable, Sendable { let season: Int; let ep: Int; let title: String; let at: String }
+    var next: Next?
+    /// "New series tomorrow", "Next episode, S2 E4, Fri 9 Jan"
+    var nextLine: String {
+        guard let n = next else { return "" }
+        let when = niceWhen(n.at)
+        return n.ep == 1 ? (n.season == 1 ? "New series " : "Season \(n.season) starts ") + when : "Next episode, S\(n.season) E\(n.ep), " + when
+    }
     var seasons: [Int] { Array(Set(items.map(\.season))).sorted { ($0 == 0 ? Int.max : $0) < ($1 == 0 ? Int.max : $1) } }
 
     var facts: String { factLine(year, isShow ? nil : runtime, cert, rating, genres) }
@@ -285,6 +332,7 @@ struct Item: Decodable, Identifiable, Hashable, Sendable {
     let pos: Double
     let dur: Double
     let done: Bool
+    var still: String? = nil         // a picture from the episode
     var id: String { "\(season)-\(ep)" }
     var number: String { "S\(season) E\(ep)" + ((epEnd ?? 0) > ep ? "–\(epEnd ?? 0)" : "") }
     var started: Bool { !done && pos > 30 }
@@ -375,7 +423,12 @@ struct Pace: Sendable {
     }
 }
 
-struct LiveInfo: Decodable, Sendable { let sid: String; let url: String; let height: Int }
+struct LiveInfo: Decodable, Sendable {
+    let sid: String; let url: String; let height: Int
+    var range: String? = nil        // hdr10 or hlg when the channel's HDR comes through
+    var fps: Double? = nil
+    var width: Int? = nil
+}
 struct LiveSound: Decodable, Sendable { let audio: Int; let sound: String; let audios: [PlayInfo.Audio] }
 struct PairCode: Decodable, Sendable { let code: String; let secret: String; let expires: Int; let every: Int }
 struct PairResult: Decodable, Sendable { let ready: Bool; let key: String?; let user: String? }
@@ -456,12 +509,13 @@ struct API: Sendable {
     func favourite(_ channel: Int, _ on: Bool) async throws { _ = try await send(request("/api/live/\(channel)/fav", ["on": on])) }
     /// Which sound the channel sends. The answer can take a few seconds.
     func liveSound(_ sid: String) async throws -> LiveSound { try await decode(request("/api/live/\(sid)/sound")) }
-    func watch(_ channel: Int, quality: String, audio: Int? = nil, surround: Bool = false, replaces: String?) async throws -> LiveInfo {
-        var b: [String: Any] = ["quality": quality, "surround": surround]
+    func watch(_ channel: Int, quality: String, audio: Int? = nil, surround: Bool = false, hdr: Bool = false, replaces: String?) async throws -> LiveInfo {
+        var b: [String: Any] = ["quality": quality, "surround": surround, "hdr": hdr]
         if let audio { b["audio"] = audio }
         if let replaces { b["replaces"] = replaces }
         return try await decode(request("/api/live/\(channel)/play", b))
     }
+    func calendar() async throws -> CalendarList { try await decode(request("/api/calendar")) }
     func discover() async throws -> Discover { try await decode(request("/api/discover")) }
     func keepPick(_ key: String, _ on: Bool) async throws { _ = try await send(request("/api/discover/watchlist", ["key": key, "on": on])) }
     struct AskedNow: Decodable { let state: String; let said: String }

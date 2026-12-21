@@ -4,7 +4,7 @@ import re
 
 from . import db
 
-LIBS = {"movies": "Films", "movie4k": "Films in 4K", "tv": "TV shows", "tv4k": "TV shows in 4K"}
+LIBS = {"movies": "Films", "movie4k": "Films in 4K", "tv": "TV shows", "tv4k": "TV shows in 4K", "sports": "Sports"}
 DEFAULTS = {"libs": {k: {"on": True, "name": n} for k, n in LIBS.items()}, "scan_hours": 6, "backup": {"on": True, "hour": 3, "keep": 14},
             "dvr": {"early": 1, "late": 3, "keep": 0},                      # minutes, minutes, days (0 = for good)
             "streams": 2,                                                   # channels open at once, watching or recording

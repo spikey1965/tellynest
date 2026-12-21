@@ -99,7 +99,8 @@ def _show(key, tvdb, known):
     return {"tmdb": ident, "overview": d.get("overview") or "", "rating": round(d["vote_average"], 1) if d.get("vote_count", 0) >= 20 else None,
             "cert": next((x["rating"] for x in d["content_ratings"]["results"] if x["iso_3166_1"] == "GB"), ""),
             "cast": [[p["name"], next((r["character"] for r in p.get("roles") or [] if r.get("character")), ""), _photo(p.get("profile_path"))]
-                     for p in d["aggregate_credits"]["cast"][:20]], "latest": _reviews(key, f"tv/{ident}", d["reviews"])}
+                     for p in d["aggregate_credits"]["cast"][:20]], "latest": _reviews(key, f"tv/{ident}", d["reviews"]),
+            "seasons": [[s["season_number"], s.get("poster_path") or ""] for s in d.get("seasons") or [] if isinstance(s.get("season_number"), int)]}
 
 
 def update(out, titles):
@@ -121,7 +122,7 @@ def update(out, titles):
     for k, t in titles.items():
         old = known.get(k)
         fresh = max(t.get("cinema") or "", t.get("home") or "") >= recent
-        if not old or now - old["at"] > (.8 * DAY if fresh else (6 + hash_day(k)) * DAY):
+        if not old or now - old["at"] > (.8 * DAY if fresh else (6 + hash_day(k)) * DAY) or k.startswith("show:") and "seasons" not in old:
             due.append(k)
     failed, refused = 0, threading.Event()
 

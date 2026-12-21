@@ -1085,3 +1085,143 @@ def test_discover_requests(web, disc):
     tv, _, key = pair(web); h = {"Authorization": "Bearer " + key}
     assert tv.get("/api/discover", headers=h).status_code == 200 and tv.post("/api/discover/request", json={"key": "film:tmdb:77"}, headers=h).status_code == 403
     assert main.TV_MAY.fullmatch("/api/discover/art/m1-p.jpg") and main.TV_MAY.fullmatch("/api/discover/watchlist")
+
+
+def test_season_cards(web):
+    _, show = ids(web) if False else (None, {t["kind"]: t["id"] for t in web.get("/api/library").json()["titles"]}["show"])
+    d = web.get(f"/api/title/{show}").json()
+    assert [(s["season"], s["eps"], s["watched"]) for s in d["season_cards"]] == [(1, 2, 0)] and d["season_cards"][0]["poster"] == f"/api/art/{show}/poster"
+    key = "show:tvdb:2"; os.makedirs(f"{db.DATA}/art", exist_ok=True); open(f"{db.DATA}/art/{library.art_name(key, 's1')}", "wb").write(b"\xff\xd8\xff x")
+    web.post(f"/api/watched/{show}", json={"season": 1, "ep": 3, "done": True})
+    s = web.get(f"/api/title/{show}").json()["season_cards"][0]
+    assert s["poster"] == f"/api/art/{show}/s1" and s["watched"] == 1 and web.get(s["poster"]).content.startswith(b"\xff\xd8")
+    assert web.get(f"/api/art/{show}/s1x").status_code == 404 and web.get(f"/api/art/{show}/../x").status_code == 404
+    film = {t["kind"]: t["id"] for t in web.get("/api/library").json()["titles"]}["film"]; assert "season_cards" not in web.get(f"/api/title/{film}").json()
+
+
+def test_calendar_and_next_episode(web, disc):
+    import datetime as dt
+    soon = (dt.datetime.utcnow() + dt.timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%SZ"); old = (dt.datetime.utcnow().replace(day=1) - dt.timedelta(days=4)).strftime("%Y-%m-%d %H:%M:%SZ")
+    json.dump([["show:tvdb:2", 1, 3, "Old", old], ["show:tvdb:2", 2, 1, "Back", soon], ["show:tvdb:999", 1, 1, "Not ours", soon]], open(f"{db.DATA}/upcoming.json", "w"))
+    day = (dt.date.today() + dt.timedelta(days=5)).isoformat()
+    d = json.load(open(f"{db.DATA}/discover.json")); d["rows"].append({"slug": "soon-films", "name": "Coming to cinemas", "items": [d["rows"][0]["items"][1] | {"cinema": day}]})
+    json.dump(d, open(f"{db.DATA}/discover.json", "w"))
+    show = {t["kind"]: t["id"] for t in web.get("/api/library").json()["titles"]}["show"]
+    assert web.get(f"/api/title/{show}").json()["next"] == {"season": 2, "ep": 1, "title": "Back", "at": soon}
+    c = web.get("/api/calendar").json()["items"]
+    assert [(x["kind"], x["title"]) for x in c] == [("episode", "Show"), ("film", "Brand New")] and c[0]["first"] and c[0]["when"].endswith("Z")
+    assert c[1]["pick"]["key"] == "film:tmdb:77" and c[1]["when"] == day and main.TV_MAY.fullmatch("/api/calendar")
+    k = person("kid", "correct-horse2"); web.post("/api/people/kid", json={"role": "viewer", "libs": ["movies"], "live": False, "streams": 1})
+    assert [x["kind"] for x in k.get("/api/calendar").json()["items"]] == ["film"]                                   # only their own shows
+
+
+def test_poster_badges(web):
+    t = {x["kind"]: x for x in web.get("/api/library").json()["titles"]}
+    assert t["film"]["dv"] == 0 and t["film"]["hdr"] == 0 and t["show"]["newest"] > 0 and t["film"]["added"] > 0
+    with db.conn() as c:
+        c.execute("UPDATE files SET label='WEBDL-2160p · DV HDR10 · EAC3 Atmos 5.1' WHERE title_id=?", (t["film"]["id"],))
+        c.execute("UPDATE files SET label='DVDRip' WHERE title_id=?", (t["show"]["id"],))
+    t = {x["kind"]: x for x in web.get("/api/library").json()["titles"]}
+    assert (t["film"]["dv"], t["film"]["hdr"]) == (1, 1) and (t["show"]["dv"], t["show"]["hdr"]) == (0, 0)       # a DVD is not Dolby Vision
+
+
+def test_side_menu_order(web):
+    assert web.get("/api/library").json()["menu"] == {"order": list(main.MENU), "hidden": []}
+    r = web.post("/api/account/menu", json={"order": ["live", "home", "live"], "hidden": ["home", "calendar"]}).json()
+    assert r["order"][:2] == ["live", "home"] and len(r["order"]) == len(main.MENU) and r["hidden"] == ["calendar"]       # Home can't be hidden
+    assert web.post("/api/account/menu", json={"order": ["nope"], "hidden": []}).status_code == 400
+    k = person("kid", "correct-horse2"); assert k.get("/api/library").json()["menu"]["order"] == list(main.MENU)         # each person has their own
+    assert web.post("/api/account/menu", json={"order": [], "hidden": []}).json()["order"] == list(main.MENU)
+
+
+def test_own_poster(web):
+    import base64
+    film = {t["kind"]: t["id"] for t in web.get("/api/library").json()["titles"]}["film"]; pic = base64.b64encode(b"\xff\xd8\xff my poster").decode()
+    k = person("kid", "correct-horse2")
+    assert k.post(f"/api/art/{film}/poster", json={"picture": pic}).status_code == 403
+    assert web.post(f"/api/art/{film}/poster", json={"picture": base64.b64encode(b"GIF89a").decode()}).status_code == 400
+    assert web.post(f"/api/art/{film}/poster", json={"picture": pic}).status_code == 200
+    t = [x for x in web.get("/api/library").json()["titles"] if x["id"] == film][0]
+    assert "?v=" in t["poster"] and web.get(t["poster"]).content == b"\xff\xd8\xff my poster" and web.get(f"/api/title/{film}").json()["own_poster"]
+    open(f"{db.DATA}/art/{library.art_name('film:tmdb:1', 'poster')}", "wb").write(b"\xff\xd8\xff copied")                       # the nightly copy doesn't win
+    assert web.get(f"/api/art/{film}/poster").content == b"\xff\xd8\xff my poster"
+    assert web.post(f"/api/art/{film}/poster", json={"picture": ""}).status_code == 200 and web.get(f"/api/art/{film}/poster").content == b"\xff\xd8\xff copied"
+    assert "?v=" not in [x for x in web.get("/api/library").json()["titles"] if x["id"] == film][0]["poster"]
+
+
+def test_scores(web):
+    film = {t["kind"]: t["id"] for t in web.get("/api/library").json()["titles"]}["film"]
+    assert web.get(f"/api/title/{film}").json()["scores"] == {}
+    d = json.load(open(f"{db.DATA}/details.json")) if os.path.exists(f"{db.DATA}/details.json") else {}
+    d["film:tmdb:1"] = {"cast": [], "directors": [], "reviews": [], "similar": [], "scores": {"imdb": 7.5, "rt": 52, "mc": 75, "tmdb": 77}}
+    json.dump(d, open(f"{db.DATA}/details.json", "w")); library.load_details()
+    assert web.get(f"/api/title/{film}").json()["scores"] == {"imdb": 7.5, "rt": 52, "mc": 75, "tmdb": 77}
+
+
+def test_own_reviews(web):
+    film = {t["kind"]: t["id"] for t in web.get("/api/library").json()["titles"]}["film"]
+    assert web.get(f"/api/title/{film}").json()["own_reviews"] == []
+    assert web.post(f"/api/title/{film}/review", json={"stars": 6, "text": ""}).status_code == 422
+    assert web.post(f"/api/title/{film}/review", json={"stars": 4, "text": " Loved it "}).status_code == 200
+    k = person("kid", "correct-horse2"); web.post("/api/people/kid", json={"role": "viewer", "libs": ["movies", "tv"], "live": False, "streams": 1})
+    assert k.post(f"/api/title/{film}/review", json={"stars": 2}).status_code == 200
+    r = k.get(f"/api/title/{film}").json()["own_reviews"]
+    assert [(x["by"], x["stars"], x["mine"]) for x in r] == [("kid", 2, True), ("boss", 4, False)] and r[1]["text"] == "Loved it"
+    assert k.post(f"/api/title/{film}/review", json={"stars": 0}).status_code == 200
+    assert [x["by"] for x in web.get(f"/api/title/{film}").json()["own_reviews"]] == ["boss"]
+
+
+def test_live_keeps_hdr_for_an_apple_tv(web, tuner):
+    a = web.post("/api/live/7/play", json={"quality": "480", "hdr": True}).json(); assert a["url"].endswith("/index.m3u8") and a["range"] is None    # not known yet
+    web.get(f"/api/live/{a['sid']}/sound")
+    with db.conn() as c:
+        assert c.execute("SELECT range, h FROM live_video WHERE channel=7").fetchone()[0] == ""                                   # the test channel is SDR
+        c.execute("UPDATE live_video SET range='pq' WHERE channel=7")
+    b = web.post("/api/live/7/play", json={"quality": "480", "replaces": a["sid"]}).json(); assert b["url"].endswith("/index.m3u8")   # a browser: no HDR
+    c_ = web.post("/api/live/7/play", json={"quality": "480", "hdr": True, "replaces": b["sid"]}).json()
+    assert c_["url"].endswith("/master.m3u8") and c_["range"] == "hdr10" and c_["fps"] > 0
+    m = web.get(c_["url"]).text; assert "VIDEO-RANGE=PQ" in m and 'CODECS="hvc1.2.' in m and "index.m3u8" in m and "RESOLUTION=" in m, m
+    assert "s00000.m4s" in web.get(c_["url"].replace("master", "index")).text
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=codec_name,pix_fmt,color_transfer", "-of", "csv=p=0",
+                        media.sessions[c_["sid"]].dir + "/index.m3u8"], capture_output=True, text=True).stdout
+    assert "hevc,yuv420p10le" in r and "smpte2084" in r, r
+    web.post(f"/api/stop/{c_['sid']}"); end = time.time() + 10
+    while tuner["open"] and time.time() < end: time.sleep(.05)
+
+
+def test_calendar_whole_month(web, disc):
+    import datetime as dt
+    first = dt.date.today().replace(day=1).isoformat(); later = (dt.date.today() + dt.timedelta(days=100)).isoformat()
+    d = json.load(open(f"{db.DATA}/discover.json")); f = d["rows"][0]["items"][1]
+    d["calendar"] = [f | {"when": first, "what": "cinema"}, f | {"when": later, "what": "home"}, f | {"when": "2001-01-01", "what": "cinema"}]
+    json.dump(d, open(f"{db.DATA}/discover.json", "w"))
+    c = [x for x in web.get("/api/calendar").json()["items"] if x["kind"] == "film"]
+    assert [(x["when"], x["sub"]) for x in c] == [(first, "In cinemas"), (later, "To stream or buy")]          # from the 1st, not before
+    other = f | {"key": "film:tmdb:4242", "title": "Only On The Calendar", "when": first, "what": "cinema"}
+    d["calendar"].append(other); json.dump(d, open(f"{db.DATA}/discover.json", "w"))
+    r = web.get("/api/discover").json(); assert [x["key"] for x in r["more"]] == ["film:tmdb:4242"]                 # its page can open
+    assert web.post("/api/discover/watchlist", json={"key": "film:tmdb:4242", "on": True}).status_code == 200
+
+
+def test_episode_pictures(web):
+    show = {t["kind"]: t["id"] for t in web.get("/api/library").json()["titles"]}["show"]
+    items = web.get(f"/api/title/{show}").json()["items"]; s, e = items[0]["season"], items[0]["ep"]
+    assert "still" not in items[0]
+    os.makedirs(f"{db.DATA}/art", exist_ok=True)
+    open(f"{db.DATA}/art/{library.art_name('show:tvdb:2', f'e{s}x{e}')}", "wb").write(b"\xff\xd8\xff a picture")
+    items = web.get(f"/api/title/{show}").json()["items"]
+    assert items[0]["still"] == f"/api/art/{show}/e{s}x{e}" and web.get(items[0]["still"]).content == b"\xff\xd8\xff a picture"
+    assert web.get(f"/api/art/{show}/e1x2x3").status_code == 404
+
+
+def test_sports_library(web):
+    lg = f"{library.MEDIA}/sports/FIFA World Cup/Season 2026"; os.makedirs(f"{lg}/Plex Versions")
+    open(f"{lg}/FIFA World Cup - S2026E08 - Mexico vs England - WEBDL-1080p.mkv", "w").write("x")
+    open(f"{lg}/Plex Versions/FIFA World Cup - S2026E08 - Mexico vs England - copy.mkv", "w").write("x")      # Plex's copy: not shown
+    library.scan(); assert not library.state["error"], library.state
+    t = [x for x in web.get("/api/library").json()["titles"] if x["title"] == "FIFA World Cup"]
+    assert len(t) == 1 and t[0]["sport"] == 1 and t[0]["kind"] == "show"
+    assert [x["sport"] for x in web.get("/api/library").json()["titles"] if x["title"] == "Show"] == [0]
+    d = web.get(f"/api/title/{t[0]['id']}").json(); assert [(i["season"], i["ep"], len(i["files"])) for i in d["items"]] == [(2026, 8, 1)]
+    assert "sports" in web.get("/api/library").json()["menu"]["order"]
+    k = person("kid", "correct-horse2"); assert not [x for x in k.get("/api/library").json()["titles"] if x["title"] == "FIFA World Cup"]      # only once shared

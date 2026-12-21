@@ -35,10 +35,16 @@ function picture(t, extra) {
   img.addEventListener("error", () => img.remove());
   return h("div.pic", {}, t.title, img, extra);
 }
+// badges on a poster, like Agregarr's: what's new on the left, picture quality on the right, the score at the bottom
+function badges(t, c) {
+  const now = Date.now() / 1000, fresh = t.added && now - t.added < 14 * 86400, newEp = !fresh && t.kind === "show" && t.newest && now - t.newest < 7 * 86400;
+  const left = [fresh ? h("span.tag.acc", {}, "New") : null, newEp ? h("span.tag.acc", {}, "New episode") : null, t.watched && !c ? h("span.tag", {}, "Watched") : null].filter(Boolean);
+  const right = [t.uhd ? h("span.tag", {}, "4K") : null, t.dv ? h("span.tag.dv", {}, "Dolby Vision") : t.hdr ? h("span.tag.dv", {}, "HDR") : null].filter(Boolean);
+  return [left.length ? h("div.badges.l", {}, left) : null, right.length ? h("div.badges.r", {}, right) : null, t.rating && !c ? h("span.rate", {}, "★ " + t.rating) : null];
+}
 function tile(t, c) {
   return h("a.tile", {href: c ? `#/title/${t.id}/${c.season}/${c.ep}` : `#/title/${t.id}`},
-    picture(t, [t.uhd ? h("span.tag", {}, "4K") : null, t.watched && !c ? h("span.tag.seen", {}, "Watched") : null,
-      c && c.dur ? h("div.prog", {}, h("i", {"width%": 100 * c.pos / c.dur})) : null]),
+    picture(t, [...badges(t, c), c && c.dur ? h("div.prog", {}, h("i", {"width%": 100 * c.pos / c.dur})) : null]),
     h("div.name", {}, t.title), h("div.sub", {}, c && c.season != null && t.kind === "show" ? epName(c) : t.year || ""));
 }
 
@@ -55,8 +61,8 @@ function loginPage() {
     h("label", {}, "Username", u), h("label", {}, "Password", p), err, h("button.main", {}, "Sign in")));
   u.focus();
 }
-async function load() { LIB = await api("library"); Object.assign(LIBNAMES, LIB.names); $("#top").hidden = false; $("#livelink").hidden = !LIB.live;
-  $("#filmlink").hidden = !LIB.titles.some(t => t.kind === "film"); $("#showlink").hidden = !LIB.titles.some(t => t.kind === "show"); $("#setlink").hidden = LIB.role !== "admin"; $("#reclink").hidden = !LIB.record; topRight(); }
+async function load() { LIB = await api("library"); sideMenu(); Object.assign(LIBNAMES, LIB.names); $("#top").hidden = false; $("#livelink").hidden = !LIB.live;
+  $("#filmlink").hidden = !LIB.titles.some(t => t.kind === "film"); $("#showlink").hidden = !LIB.titles.some(t => t.kind === "show" && !t.sport); $("#sportlink").hidden = !LIB.titles.some(t => t.sport); $("#setlink").hidden = LIB.role !== "admin"; $("#reclink").hidden = !LIB.record; topRight(); }
 // your picture, or the first letter of your name
 const avatar = () => LIB.picture ? h("img", {src: "/api/account/picture?v=" + LIB.picture, alt: ""}) : h("span", {"aria-hidden": "true"}, LIB.user[0].toUpperCase());
 const meMenu = open => { const m = $("#memenu"); m.hidden = !open; $("#me").setAttribute("aria-expanded", open); };
@@ -69,6 +75,19 @@ async function signOut() { meMenu(false); closePlayer(); await api("logout", {})
 addEventListener("click", e => { if (!e.target.closest("#topright")) meMenu(false); });
 addEventListener("keydown", e => { if (e.key === "Escape" && !$("#memenu").hidden) { meMenu(false); $("#me").focus(); } });
 // made small and square here, so only a little picture is ever sent
+// a poster chosen by hand: cut to 2:3 from the middle, 600 x 900
+async function posterFrom(file) {
+  const i = await createImageBitmap(file).catch(() => { throw new Error("That picture can't be read. Try a JPG or PNG."); });
+  const w = Math.min(i.width, i.height * 2 / 3), hh = w * 3 / 2, c = h("canvas", {width: 600, height: 900});
+  c.getContext("2d").drawImage(i, (i.width - w) / 2, (i.height - hh) / 2, w, hh, 0, 0, 600, 900);
+  return c.toDataURL("image/jpeg", .88).split(",")[1];
+}
+function posterButtons(t, again) {
+  if (LIB.role !== "admin") return [];
+  const save = async data => { try { await api(`art/${t.id}/poster`, {picture: data}); await load(); again(); toast(data ? "New poster saved." : "Back to the original poster."); } catch (e) { toast(e.message); } };
+  const pick = h("input", {type: "file", accept: "image/jpeg,image/png,image/webp", hidden: true, onchange: async () => { const f = pick.files[0]; pick.value = ""; if (f) try { await save(await posterFrom(f)); } catch (e) { toast(e.message); } }});
+  return [h("button.quiet", {type: "button", onclick: () => pick.click()}, "Change poster"), t.own_poster ? h("button.quiet", {type: "button", onclick: () => save("")}, "Use the original") : null, pick];
+}
 async function shrink(file) {
   const i = await createImageBitmap(file).catch(() => { throw new Error("That picture can't be read. Try a JPG or PNG."); }), n = Math.min(i.width, i.height), c = h("canvas", {width: 192, height: 192});
   const x = c.getContext("2d"); x.fillStyle = "#1c2430"; x.fillRect(0, 0, 192, 192); x.drawImage(i, (i.width - n) / 2, (i.height - n) / 2, n, n, 0, 0, 192, 192);
@@ -189,12 +208,85 @@ function watchlistPage() {
   const l = saved();
   show(h("div.bar", {}, h("h1", {}, "Watchlist ", h("span.mut", {}, l.length || ""))), l.length ? [h("p.mut", {}, "Films leave the list once you've watched them."), h("div.grid", {}, l)] : h("p.empty", {}, "Nothing here yet. Open a film or show and press Add to watchlist."));
 }
+// "today at 9pm", "tomorrow", "Fri 9 Jan": for dates that are coming up
+// reviews written here: yours first, with stars and a few words, then everyone else's
+function ownReviews(t) {
+  const mine = t.own_reviews.find(r => r.mine), others = t.own_reviews.filter(r => !r.mine);
+  let stars = mine ? mine.stars : 0;
+  const starBtns = [1, 2, 3, 4, 5].map(n => h("button.star", {type: "button", "aria-label": plural(n, "star"), onclick: () => { stars = n; paint(); }}, "★"));
+  const paint = () => starBtns.forEach((b, i) => { b.classList.toggle("on", i < stars); b.setAttribute("aria-pressed", String(i < stars)); });
+  const words = h("textarea", {rows: 3, maxlength: 2000, placeholder: "What did you think? (optional)", "aria-label": "Your review"}); words.value = mine ? mine.text : "";
+  const send = async n => { try { await api(`title/${t.id}/review`, {stars: n, text: n ? words.value : ""}); toast(n ? "Review saved." : "Review removed."); location.hash.startsWith("#/title/") && route(); } catch (e) { toast(e.message); } };
+  paint();
+  const card = r => h("article.review", {}, h("div", {}, h("b", {}, r.by), h("div.sub", {}, new Date(r.at * 1000).toLocaleDateString("en-GB", {day: "numeric", month: "short", year: "numeric"}))),
+    h("div.ownstars", {"aria-label": plural(r.stars, "star")}, "★".repeat(r.stars) + "☆".repeat(5 - r.stars)), r.text ? h("p", {}, r.text) : null);
+  return h("section.ownrev", {}, h("h2", {}, "Reviews here"),
+    h("div.revform", {}, h("div.stars", {}, starBtns), words, h("div.acts", {}, h("button.main", {type: "button", onclick: () => stars ? send(stars) : toast("Pick 1 to 5 stars first.")}, mine ? "Update review" : "Save review"),
+      mine ? h("button.quiet", {type: "button", onclick: () => send(0)}, "Remove my review") : null)),
+    others.length ? h("div.reviews.ownlist", {}, others.map(card)) : null);
+}
+function niceWhen(s) {
+  const d = new Date(s.length > 10 ? s : s + "T12:00"), day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()), n = Math.round((day(d) - day(new Date())) / 864e5);
+  const time = s.length > 10 ? " at " + d.toLocaleTimeString("en-GB", {hour: "2-digit", minute: "2-digit"}) : "";
+  return (n === 0 ? "today" : n === 1 ? "tomorrow" : d.toLocaleDateString("en-GB", {weekday: "short", day: "numeric", month: "short"})) + time;
+}
+// Calendar: a month at a time, with what's coming each day: new episodes of your shows, films in cinemas, new series
+const CAL = {want: "all", month: null, day: null};
+async function calendarPage(want = CAL.want, month = CAL.month, day = CAL.day) {
+  const at = location.hash; let d;
+  try { d = await api("calendar"); } catch (e) { return show(h("p.empty", {}, e.message)); }
+  if (location.hash !== at) return;
+  const p2 = n => String(n).padStart(2, "0"), ymd = t => `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())}`;
+  const local = x => ymd(new Date(x.when.length > 10 ? x.when : x.when + "T12:00"));
+  const pick = x => want === "all" || (want === "eps" ? x.kind === "episode" : want === "films" ? x.kind === "film" : x.kind === "show");
+  const days = new Map();
+  for (const x of d.items.filter(pick)) { const k = local(x); days.has(k) || days.set(k, []); days.get(k).push(x); }
+  const now = new Date(), first = new Date(now.getFullYear(), now.getMonth(), 1), last = [...days.keys()].sort().pop();
+  const shown = month || first, lastMonth = last ? new Date(+last.slice(0, 4), +last.slice(5, 7) - 1, 1) : first;
+  Object.assign(CAL, {want, month: shown, day});
+  const go = (m, dd = null) => calendarPage(want, m, dd);
+  const href = x => x.kind === "episode" || x.id ? "#/title/" + x.id : "#/discover/" + enc(x.pick.key);
+  const time = x => x.when.length > 10 ? new Date(x.when).toLocaleTimeString("en-GB", {hour: "2-digit", minute: "2-digit"}) : "";
+  const card = x => h("a.tile", {href: href(x)},
+    picture({title: x.title, poster: x.poster}, x.kind === "film" ? h("span.tag", {}, x.what === "home" ? "Stream / buy" : "Cinema") : x.first ? h("span.tag", {}, x.kind === "show" ? "New series" : "New season") : null),
+    h("div.name", {}, x.title), h("div.sub", {}, [x.sub, time(x)].filter(Boolean).join("  ·  ")));
+  // the month: Monday to Sunday, from the week the 1st is in to the week the last day is in
+  const start = new Date(shown); start.setDate(1 - (shown.getDay() + 6) % 7);
+  const end = new Date(shown.getFullYear(), shown.getMonth() + 1, 0), cells = [];
+  for (const t = new Date(start); t <= end || (t.getDay() + 6) % 7; t.setDate(t.getDate() + 1)) {
+    const k = ymd(t), l = days.get(k) || [], other = t.getMonth() !== shown.getMonth();
+    const label = t.toLocaleDateString("en-GB", {weekday: "long", day: "numeric", month: "long"}) + (l.length ? ", " + plural(l.length, "thing") + " coming" : "");
+    cells.push(h("button.calcell" + (other ? ".out" : "") + (k === ymd(now) ? ".today" : "") + (k === day ? ".sel" : "") + (l.length ? ".has" : ""),
+      {type: "button", "aria-label": label, "aria-haspopup": l.length ? "dialog" : null, onclick: () => l.length && dayPopup(k, l)},
+      h("span.num", {}, t.getDate()),
+      l.slice(0, 3).map((x, i) => h("span.calent" + (i ? "" : ".lead"), {}, h("img", {src: x.poster, alt: "", loading: "lazy"}), h("span", {}, x.title))),
+      l.length > 3 ? h("span.calmore", {}, `+${l.length - 3} more`) : null));
+  }
+  const tab = (k, name) => h("button" + (want === k ? ".on" : ""), {type: "button", "aria-pressed": String(want === k), onclick: () => calendarPage(k, shown, null)}, name);
+  const prev = new Date(shown.getFullYear(), shown.getMonth() - 1, 1), next = new Date(shown.getFullYear(), shown.getMonth() + 1, 1);
+  // a popup with everything on the day picked
+  const dayPopup = (k, l) => {
+    const box = h("dialog.ask.calpop", {"aria-label": niceWhen(k)}, h("div.calpophead", {}, h("h2", {}, niceWhen(k).replace(/^./, c => c.toUpperCase())),
+      h("button.quiet", {type: "button", "aria-label": "Close", onclick: () => box.close()}, "✕")),
+      h("p.sub", {}, plural(l.length, "release")), h("div.grid", {}, l.map(card)));
+    box.addEventListener("close", () => box.remove()); box.addEventListener("click", e => { if (e.target === box || e.target.closest("a")) box.close(); });
+    document.body.append(box); box.showModal();
+  };
+  show(h("div.bar", {}, h("h1", {}, "Calendar")), h("div.tabs.caltabs", {}, tab("all", "Everything"), tab("eps", "My shows"), tab("films", "Films"), tab("series", "New series")),
+    h("div.calhead", {}, h("button.quiet", {type: "button", "aria-label": "Previous month", disabled: shown <= first, onclick: () => go(prev)}, "‹"),
+      h("h2", {}, shown.toLocaleDateString("en-GB", {month: "long", year: "numeric"})),
+      h("button.quiet", {type: "button", "aria-label": "Next month", disabled: next > lastMonth, onclick: () => go(next)}, "›")),
+    h("div.calweek", {"aria-hidden": "true"}, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(n => h("span", {}, n))),
+    h("div.calgrid", {}, cells),
+    h("p.mut.calhint", {}, days.size ? "Pick a day to see everything on it." : "Nothing coming up here in the next few weeks."));
+}
 // Discover: the latest films and series, whether they're here or not. Made every morning on the NAS.
 const DISC = {at: 0, d: null};
 async function discoverLoad(fresh) { if (fresh || !DISC.d || Date.now() - DISC.at > 300000) { DISC.d = await api("discover"); DISC.at = Date.now(); } return DISC.d; }
 function dTile(t) {
   const tag = t.id ? h("span.tag.seen", {}, "In library") : t.request ? h("span.tag", {}, t.request.state === "available" ? "Downloaded" : "Requested") : null;
-  return h("a.tile", {href: "#/discover/" + enc(t.key)}, picture(t, tag), h("div.name", {}, t.title), h("div.sub", {}, [t.year, t.kind === "show" ? "Series" : "Film"].filter(Boolean).join("  ·  ")));
+  const soon = t.kind === "film" ? t.cinema : t.started, ahead = soon && soon > new Date().toISOString().slice(0, 10);
+  return h("a.tile", {href: "#/discover/" + enc(t.key)}, picture(t, tag), h("div.name", {}, t.title), h("div.sub", {}, ahead ? (t.kind === "film" ? "In cinemas " : "Starts ") + niceWhen(soon) : [t.year, t.kind === "show" ? "Series" : "Film"].filter(Boolean).join("  ·  ")));
 }
 async function discoverHome() {
   const at = location.hash; let d;
@@ -208,10 +300,10 @@ async function discoverPage(key) {
   const at = location.hash; let d;
   try { d = await discoverLoad(); } catch (e) { return show(h("p.empty", {}, e.message)); }
   if (location.hash !== at) return;
-  const t = d.rows.flatMap(r => r.items).find(x => x.key === key);
+  const t = [...d.rows.flatMap(r => r.items), ...(d.more || [])].find(x => x.key === key);
   if (!t) return show(h("p.empty", {}, "That one has dropped out of Discover."));
   const day = s => s ? new Date(s + "T12:00").toLocaleDateString("en-GB", {day: "numeric", month: "short", year: "numeric"}) : "";
-  const facts = [t.year, t.cert, t.kind === "film" && t.runtime ? t.runtime + " min" : null, t.kind === "show" && t.seasons ? plural(t.seasons, "season") : null, t.rating ? "★ " + t.rating : null, t.genres.join(", ")].filter(Boolean).join("  ·  ");
+  const facts = [t.year, t.cert, t.kind === "film" && t.runtime ? t.runtime + " min" : null, t.kind === "show" && t.seasons ? plural(t.seasons, "season") : null, t.rating && !Object.keys(t.scores || {}).length ? "★ " + t.rating : null, t.genres.join(", ")].filter(Boolean).join("  ·  ");
   const when = (t.kind === "film" ? [t.cinema ? "In cinemas " + day(t.cinema) : "", t.home ? "To stream or buy " + day(t.home) : ""] : [t.network, t.latest ? "Latest: " + t.latest.replace(/(\d{4}-\d\d-\d\d)/, (_, x) => day(x)) : ""]).filter(Boolean).join("  ·  ");
   const said = h("p.mut", {role: "status"}, t.request ? t.request.said + (t.request.note ? ": " + t.request.note : "") : "");
   const keep = h("button", {onclick: async () => { const on = !t.saved; keep.disabled = true;
@@ -236,7 +328,7 @@ async function rescan() {
 }
 const prefs = {film: {sort: "title", genre: "", only: ""}, show: {sort: "title", genre: "", only: ""}};
 function browse(kind) {
-  const f = prefs[kind], all = LIB.titles.filter(t => t.kind === kind), grid = h("div.grid"), count = h("span.mut");
+  const f = prefs[kind], all = LIB.titles.filter(t => t.kind === kind && !t.sport), grid = h("div.grid"), count = h("span.mut");
   const genres = [...new Set(all.flatMap(t => t.genres))].sort();
   const draw = () => {
     let l = all.filter(t => (!f.genre || t.genres.includes(f.genre)) && (!f.only || (f.only === "4k" ? t.uhd : !t.watched)));
@@ -256,12 +348,13 @@ function browse(kind) {
 const WORD = {film: "films", show: "shows"}, some = (kind, n) => n + " " + (n === 1 ? kind : WORD[kind]), enc = encodeURIComponent;
 const tabs = (kind, on) => h("div.tabbar", {}, h("h1", {}, kind === "film" ? "Films" : "TV Shows"), h("nav.tabs", {"aria-label": kind === "film" ? "Films" : "TV Shows"},
   ["recommended", "library", "collections", "categories"].map(t => h("a", {href: `#/${WORD[kind]}/${t}`, "aria-current": t === on ? "page" : null}, t[0].toUpperCase() + t.slice(1)))));
-const ofKind = kind => LIB.titles.filter(t => t.kind === kind), best = l => [...l].sort((a, b) => (b.rating || 0) - (a.rating || 0)), poster = l => l.map(t => tile(t));
+const ofKind = kind => LIB.titles.filter(t => t.kind === kind && !t.sport), best = l => [...l].sort((a, b) => (b.rating || 0) - (a.rating || 0)), poster = l => l.map(t => tile(t));
 const mix = l => { const day = Math.floor(Date.now() / 864e5), k = t => (t.id * 9301 + day * 49297) % 233280; return [...l].sort((a, b) => k(a) - k(b)); };       // a different pick each day
 const contShelf = kind => { const by = new Map(LIB.titles.map(t => [t.id, t])); return slider("Continue watching", LIB.continue.filter(c => !kind || by.get(c.id).kind === kind).map(c => contCard(by.get(c.id), c)), {wide: true}); };
 const newShelf = kind => slider(kind === "film" ? "Newest films" : "Newest TV", poster(ofKind(kind).sort((a, b) => b.added - a.added).slice(0, 20)), {all: `#/${WORD[kind]}/library`, before: () => { prefs[kind] = {sort: "added", genre: "", only: ""}; }});
 const soonShelf = kind => slider("Coming soon", LIB.soon.filter(t => !kind || t.kind === kind).map(soonTile));
-function soonTile(t) { return h("a.tile", {href: "#/soon/" + t.id}, picture(t, h("span.tag.seen", {}, "Trailer")), h("div.name", {}, t.title), h("div.sub", {}, soonWhen(t)[0] || "No date yet")); }
+function soonTile(t) { const d = soonWhen(t).length && (t.kind === "film" ? t.cinema || t.home : t.home), n = d ? Math.ceil((new Date(d + "T00:00") - new Date().setHours(0, 0, 0, 0)) / 864e5) : null;
+  return h("a.tile", {href: "#/soon/" + t.id}, picture(t, [h("div.badges.l", {}, h("span.tag.acc", {}, n === 0 ? "Out today" : n === 1 ? "Tomorrow" : n > 1 && n <= 60 ? `In ${n} days` : "Coming soon")), h("div.badges.r", {}, h("span.tag", {}, "Trailer"))]), h("div.name", {}, t.title), h("div.sub", {}, soonWhen(t)[0] || "No date yet")); }
 const ratedShelf = kind => slider(kind === "film" ? "Highly rated films you haven't watched" : "Highly rated shows", poster(mix(ofKind(kind).filter(t => !t.watched && t.rating >= (kind === "film" ? 7.5 : 8))).slice(0, 20)));
 function grouped(kind, of) { const m = new Map(); for (const t of ofKind(kind)) for (const g of of(t)) m.has(g) ? m.get(g).push(t) : m.set(g, [t]); return m; }
 const genreMap = kind => grouped(kind, t => t.genres), collMap = kind => new Map([...grouped(kind, t => t.collection ? [t.collection] : [])].filter(([, l]) => l.length > 1));
@@ -326,34 +419,49 @@ async function titlePage(id, season, ep) {
     const go = pos => openPlayer(t, it, f, pos);
     return [it.pos ? h("button.main", {onclick: () => go(it.pos)}, "Resume " + clock(it.pos)) : h("button.main", {onclick: () => go(0)}, "Play"),
       it.pos && film ? h("button", {onclick: () => go(0)}, "Start again") : null, sel,
-      h("button.quiet", {onclick: () => mark(it, !it.done)}, it.done ? "Mark unwatched" : "Mark watched")];
+      h("button.watchbtn" + (it.done ? ".on" : ""), {type: "button", "aria-pressed": String(it.done), title: it.done ? "Watched. Press to mark it unwatched" : "Mark as watched",
+        onclick: () => mark(it, !it.done)}, h("span.wtick", {"aria-hidden": "true"}, "✓"), it.done ? " Watched" : " Mark watched")];
   };
   const body = [];
   const extra = x => { const f = {id: x.id}, it = {season: 0, ep: 0, files: [f]}; openPlayer({title: t.title, year: x.name, kind: "film", items: [it]}, it, f, 0); };
   const trailer = t.extras.find(x => x.name === "Trailer"), tb = trailer ? h("button", {onclick: () => extra(trailer)}, "Trailer") : null;
-  if (film) { const b = buttons(t.items[0]).filter(Boolean); b.splice(1, 0, tb, listButton(t.id)); body.push(h("div.acts", {}, b)); } else {
+  const again = () => titlePage(id, season, ep);
+  if (film) { const b = buttons(t.items[0]).filter(Boolean); b.splice(1, 0, tb, listButton(t.id)); b.push(...posterButtons(t, again)); body.push(h("div.acts", {}, b)); } else {
     const all = async done => { try { await api("watched/" + t.id, {done, whole: true}); await load(); titlePage(id, season, ep); toast(`The whole show is marked as ${done ? "watched" : "unwatched"}.`); } catch (e) { toast(e.message); } };
     body.push(h("div.acts", {}, tb, listButton(t.id), t.items.some(i => !i.done) ? h("button.quiet", {onclick: () => all(true)}, "Mark whole show watched") : null,
-      t.items.some(i => i.done || i.pos) ? sure("Mark whole show unwatched", "Press again to mark it all unwatched", () => all(false)) : null)); }
+      t.items.some(i => i.done || i.pos) ? sure("Mark whole show unwatched", "Press again to mark it all unwatched", () => all(false)) : null, ...posterButtons(t, again))); }
   const by = new Map(LIB.titles.map(x => [x.id, x]));
   const more = [
     slider(film ? "Actors" : "Cast", t.cast.map(p => h("a.actor", {href: "#/person/" + enc(p.name)}, face(p), h("div.name", {}, p.name), h("div.sub", {}, p.role)))),
+    ownReviews(t),
     slider("Latest reviews", t.latest.map(r => h("article.review", {}, h("div", {}, h("b", {}, r.by), h("div.sub", {}, [r.date ? new Date(r.date + "T12:00").toLocaleDateString("en-GB", {day: "numeric", month: "short", year: "numeric"}) : null, r.score ? `★ ${r.score}/10` : null].filter(Boolean).join("  ·  "))), h("p.clamp", {}, r.text),
       /^https:\/\//.test(r.link) ? h("a.quietlink", {href: r.link, target: "_blank", rel: "noopener noreferrer", "aria-label": `Read the full review by ${r.by}`}, "Full review on TMDB ↗") : null)), {cls: "reviews"}),
     slider("Critics' reviews", t.reviews.map(r => h("article.review", {}, h("div", {}, h("b", {}, r.by), h("div.sub", {}, r.source)), r.good == null ? null : h("div.verdict" + (r.good ? ".good" : ".bad"), {}, r.good ? "Positive" : "Negative"), h("p", {}, r.text),
       /^https?:\/\//.test(r.link) ? h("a.quietlink", {href: r.link, target: "_blank", rel: "noopener noreferrer", "aria-label": `Read the full review by ${r.by}`}, "Full review ↗") : null)), {cls: "reviews"}),
     slider("Extras", t.extras.map(x => wideCard(`Play ${x.name}: ${t.title}`, h("img", {src: `/api/art/${t.id}/wide`, alt: "", loading: "lazy"}), t.title, x.name, t.title, null, () => extra(x))), {wide: true}),
     slider(film ? "Similar films" : "Similar shows", poster(t.similar.map(i => by.get(i)).filter(Boolean)))];
-  const hero = h("section.hero", {}, picture(t), h("div", {}, h("h1", {}, t.title), h("div.mut", {}, facts)), h("div.long", {}, h("p", {}, t.overview || "No description yet."), t.directors.length ? h("p.mut", {}, "Directed by " + t.directors.join(", ")) : null, body));
+  const nx = t.next, nextLine = nx ? h("div.next", {}, (nx.ep === 1 ? (nx.season === 1 ? "New series " : `Season ${nx.season} starts `) : `Next episode, S${nx.season} E${nx.ep}, `) + niceWhen(nx.at)) : null;
+  const sc = t.scores || {}, chip = (cls, name, val) => val ? h("span.score." + cls, {title: name}, h("b", {}, name), " " + val) : null;
+  const scoreRow = Object.keys(sc).length ? h("div.scores", {}, chip("imdb", "IMDb", sc.imdb && sc.imdb.toFixed(1)), chip("rt", "Rotten Tomatoes", sc.rt && sc.rt + "%"),
+    chip("mc", "Metacritic", sc.mc), chip("tmdb", "TMDB", sc.tmdb && sc.tmdb + "%")) : null;
+  const hero = h("section.hero", {}, picture(t), h("div", {}, h("h1", {}, t.title), h("div.mut", {}, facts), scoreRow, nextLine), h("div.long", {}, h("p", {}, t.overview || "No description yet."), t.directors.length ? h("p.mut", {}, "Directed by " + t.directors.join(", ")) : null, body));
   if (innerWidth > 700) { const l = hero.lastChild; hero.children[1].append(...l.childNodes); l.remove(); }
   if (film) return show(hero, more);
   const seasons = [...new Set(t.items.map(i => i.season))].sort((a, b) => (a || 999) - (b || 999));
   const next = t.items.find(i => i.pos) || t.items.find(i => i.season && !i.done) || t.items[0];
-  const list = h("ol.eps"), want = season != null ? +season : next.season;
+  const sport = LIB.titles.find(x => x.id === t.id)?.sport;              // sports open on the newest year
+  const list = h("ol.eps"), want = season != null ? +season : sport && seasons.length ? Math.max(...seasons) : next.season;
   const draw = s => list.replaceChildren(...t.items.filter(i => i.season === s).map(i => h("li", {id: `e${i.season}-${i.ep}`}, h("span.n", {}, i.ep + (i.ep_end > i.ep ? "–" + i.ep_end : "")),
-    h("div", {}, h("b", {}, i.title || "Episode " + i.ep, i.done ? h("span.sub", {}, "  Watched") : null), i.overview ? h("p", {}, i.overview) : null,
+    h("img.still", {src: i.still || `/api/art/${t.id}/wide`, alt: "", loading: "lazy", onerror: e => { e.target.onerror = null; e.target.src = t.poster; }}),
+    h("div.about", {}, h("b", {}, i.title || "Episode " + i.ep, i.done ? h("span.sub", {}, "  Watched") : null), i.overview ? h("p", {}, i.overview) : null,
       i.pos && i.dur ? h("div.prog", {}, h("i", {"width%": 100 * i.pos / i.dur})) : null), h("div.acts", {}, buttons(i)))));
-  show(hero, h("div.bar", {}, h("select", {"aria-label": "Season", onchange: e => draw(+e.target.value)}, seasons.map(s => h("option", {value: s, selected: s === want}, s ? "Season " + s : "Specials")))), list, more);
+  const sname = s => s ? (sport ? String(s) : "Season " + s) : "Specials", head = h("h2.seasonhead", {}, sname(want));
+  const cards = (t.season_cards || seasons.map(s => ({season: s, eps: t.items.filter(i => i.season === s).length, watched: 0, poster: t.poster}))).map(x =>
+    h("button.tile.season" + (x.season === want ? ".on" : ""), {type: "button", "aria-pressed": String(x.season === want), onclick: e => {
+      draw(x.season); head.textContent = sname(x.season); e.currentTarget.parentNode.querySelectorAll(".season").forEach(b => { const on = b === e.currentTarget; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }); }},
+      picture({title: sname(x.season), poster: x.poster}, x.watched && x.watched === x.eps ? h("span.tag.seen", {}, "Watched") : null),
+      h("div.name", {}, sname(x.season)), h("div.sub", {}, plural(x.eps, "episode") + (x.watched && x.watched < x.eps ? `  ·  ${x.watched} watched` : ""))));
+  show(hero, seasons.length > 1 ? slider("Seasons", cards) : null, head, list, more);
   draw(want);
   if (ep != null) document.getElementById(`e${season}-${ep}`)?.scrollIntoView({block: "center"});
 }
@@ -786,11 +894,34 @@ function languagesPart() {
 function accountPage(code) {
   const cur = secret("current-password"), p = secret("new-password"), p2 = secret("new-password");
   show(...picturePart(), h("button", {onclick: signOut}, "Sign out"),
-    ...languagesPart(), tvPart(code), phoneHelp(), h("h2", {}, "Change password"), form([h("input", {type: "text", autocomplete: "username", value: LIB.user, hidden: true}), field("Current password", cur), field("New password (10 or more characters)", p), field("New password again", p2)], "Change password", async () => {
+    ...languagesPart(), ...menuPart(), tvPart(code), phoneHelp(), h("h2", {}, "Change password"), form([h("input", {type: "text", autocomplete: "username", value: LIB.user, hidden: true}), field("Current password", cur), field("New password (10 or more characters)", p), field("New password again", p2)], "Change password", async () => {
       if (p.value !== p2.value) throw new Error("The two new passwords don't match.");
       await api("account/password", {current: cur.value, new: p.value}); cur.value = p.value = p2.value = ""; toast("Password changed. Your other devices and TVs have been signed out."); accountPage();
     }),
     h("h2", {}, "Film and TV information"), h("a.credit", {href: "https://www.themoviedb.org/", target: "_blank", rel: "noopener noreferrer"}, h("img", {src: "/static/tmdb.svg", alt: "TMDB", height: 20})), h("p.mut", {}, "This product uses the TMDB API but is not endorsed or certified by TMDB."));
+}
+// the side menu in this person's own order, without what they've hidden
+const MENUNAMES = {home: "Home", discover: "Discover", calendar: "Calendar", watchlist: "Watchlist", films: "Films", shows: "TV Shows", sports: "Sports", live: "Live TV", recordings: "Recordings"};
+// Sports: Sportarr's leagues, each like a show, with the newest events first
+function sportsPage() {
+  const all = LIB.titles.filter(t => t.sport).sort((a, b) => (b.newest || 0) - (a.newest || 0));
+  show(h("div.bar", {}, h("h1", {}, "Sports")), all.length ? h("div.grid", {}, all.map(t => tile(t))) : h("p.empty", {}, "No sport here yet. Sportarr puts what it gets in the sports folder."));
+}
+function sideMenu() {
+  const nav = $("#top nav"), m = LIB.menu; if (!nav || !m) return;
+  for (const k of m.order) { const a = nav.querySelector(`[data-m="${k}"]`); if (a) { nav.append(a); a.classList.toggle("off", m.hidden.includes(k)); } }
+}
+function menuPart() {
+  const list = h("ol.menuorder"), save = async (order, hidden) => { try { LIB.menu = await api("account/menu", {order, hidden}); sideMenu(); draw(); } catch (e) { toast(e.message); } };
+  const draw = () => { const {order, hidden} = LIB.menu;
+    list.replaceChildren(...order.map((k, i) => { const box = h("input", {type: "checkbox", disabled: k === "home", "aria-label": "Show " + MENUNAMES[k]}); box.checked = !hidden.includes(k);
+      box.onchange = () => save(order, box.checked ? hidden.filter(x => x !== k) : [...hidden, k]);
+      const move = d => { const o = [...order]; [o[i], o[i + d]] = [o[i + d], o[i]]; save(o, hidden); };
+      return h("li", {}, h("label.tick", {}, box, MENUNAMES[k]), h("span.moves", {}, h("button.quiet", {type: "button", disabled: i === 0, "aria-label": "Move " + MENUNAMES[k] + " up", onclick: () => move(-1)}, "↑"),
+        h("button.quiet", {type: "button", disabled: i === order.length - 1, "aria-label": "Move " + MENUNAMES[k] + " down", onclick: () => move(1)}, "↓"))); })); };
+  draw();
+  return [h("h2", {}, "Side menu"), h("p.mut", {}, "Move things up or down, and untick what you don't use. Your Apple TV follows the same order."), list,
+    h("button.quiet", {type: "button", onclick: () => save([], [])}, "Back to the usual order")];
 }
 function accessFields(x) {       // the choices shared by "invite" and "edit": returns [elements, read()]
   const tick = (label, on) => { const i = h("input", {type: "checkbox"}); i.checked = on; return [h("label.tick", {}, i, label), i]; };
@@ -972,6 +1103,8 @@ function route() {
   if (a === "films") section("film", b, c); else if (a === "shows") section("show", b, c); else if (a === "live" && LIB.live) { live.q = ""; gridPage(); } else if (a === "tvguide") return location.replace("#/live"); else if (a === "guide" && LIB.live) guidePage(b); else if (a === "recordings" && LIB.record) recordingsPage(); else if (a === "watchlist") watchlistPage(); else if (a === "account") accountPage(); else if (a === "tv") accountPage(b); else if (a === "settings" && LIB.role === "admin") settingsPage(b); else if (a === "people") return location.replace("#/settings/users");
   else if (a === "title") titlePage(b, c, d);
   else if (a === "discover") b ? discoverPage(decodeURIComponent(b)) : discoverHome();
+  else if (a === "calendar") calendarPage();
+  else if (a === "sports") sportsPage();
   else if (a === "soon") soonPage(b); else if (a === "person" && b) personPage(b);
   else if (a === "search" && b) search(decodeURIComponent(b)); else home();
 }

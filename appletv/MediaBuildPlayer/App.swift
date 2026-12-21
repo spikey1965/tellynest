@@ -30,16 +30,18 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scene
 
     enum Part: String, CaseIterable, Identifiable {
-        case search = "Search", home = "Home", discover = "Discover", watchlist = "Watchlist", films = "Films", shows = "TV Shows", live = "Live TV", recordings = "Recordings", account = "Account"
+        case search = "Search", home = "Home", discover = "Discover", calendar = "Calendar", watchlist = "Watchlist", films = "Films", shows = "TV Shows", sports = "Sports", live = "Live TV", recordings = "Recordings", account = "Account"
         var id: String { rawValue }
         var icon: String {
             switch self {
             case .search: "magnifyingglass"
             case .home: "house"
             case .discover: "safari"
+            case .calendar: "calendar"
             case .watchlist: "bookmark"
             case .films: "film"
             case .shows: "tv"
+            case .sports: "sportscourt"
             case .live: "dot.radiowaves.left.and.right"
             case .recordings: "record.circle"
             case .account: "person"
@@ -100,9 +102,11 @@ struct RootView: View {
                 case .search: Pages { SearchView() }
                 case .home: Pages { HomeView(open: { section = $0 }) }
                 case .discover: Pages { DiscoverView() }
+                case .calendar: Pages { CalendarView() }
                 case .watchlist: Pages { WatchlistView() }
                 case .films: Pages { BrowseView(kind: "film") }
                 case .shows: Pages { BrowseView(kind: "show") }
+                case .sports: Pages { SportsView() }
                 case .live: Pages { GridView() }
                 case .recordings: Pages { RecordingsView() }
                 case .account: Pages { AccountView() }
@@ -122,7 +126,7 @@ struct RootView: View {
                 (Text("Telly") + Text("nest").foregroundColor(Look.amber)).font(.system(size: 34, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
             }
             .padding(.horizontal, 14).padding(.bottom, 26)
-            ForEach(Part.allCases.filter { offered($0) }) { item($0) }
+            ForEach(ordered.filter { offered($0) }) { item($0) }
             Spacer()
             item(.account)
         }
@@ -131,12 +135,21 @@ struct RootView: View {
         .focusSection()
     }
 
+    /// The order chosen in Account on the website; Search stays at the top.
+    private var ordered: [Part] {
+        guard let m = model.library.menu else { return Part.allCases }
+        let names: [String: Part] = ["home": .home, "discover": .discover, "calendar": .calendar, "watchlist": .watchlist, "films": .films, "shows": .shows, "sports": .sports, "live": .live, "recordings": .recordings]
+        let mine = m.order.compactMap { names[$0] }.filter { p in !m.hidden.contains(where: { names[$0] == p }) }
+        return [.search] + mine + [.account]
+    }
+
     private func offered(_ p: Part) -> Bool {
         switch p {
         case .account: false            // it sits at the bottom
         case .live: model.library.live
         case .recordings: model.library.record
         case .watchlist: model.library.watchlist != nil
+        case .sports: model.library.titles.contains { ($0.sport ?? 0) > 0 }
         default: true
         }
     }

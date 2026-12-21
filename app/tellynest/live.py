@@ -178,7 +178,7 @@ def grid(start=0):
     return {"start": start, "stop": stop, "time": now, "rows": rows}
 
 
-def live_args(url, height, kbps, engine, out, track=0, ch=2):
+def live_args(url, height, kbps, engine, out, track=0, ch=2, hdr=""):
     a = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y", "-threads", "4"]
     if engine == "gpu":
         a += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
@@ -186,10 +186,17 @@ def live_args(url, height, kbps, engine, out, track=0, ch=2):
           "-map", "0:v:0", "-map", f"0:a:{track}?", "-sn", "-dn", "-map_metadata", "-1"]
     box = f"w=-2:h='min({height},ih)'"
     # one picture per field: interlaced sport and news stay smooth at 50 a second
-    a += ["-vf", f"yadif_cuda=mode=send_field:deint=interlaced,scale_cuda={box}:format=yuv420p" if engine == "gpu" else
-          f"yadif=mode=send_field:deint=interlaced,scale={box},format=yuv420p"]
-    a += ["-c:v", "libx264", "-preset", "veryfast"] if engine == "cpu" else ["-c:v", "h264_nvenc", "-preset", "p4", "-forced-idr", "1"]
-    return a + ["-profile:v", "high", "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k",
+    if hdr:         # HDR stays HDR: 10-bit HEVC with the colour named, for an Apple TV that shows it
+        a += ["-vf", f"scale_cuda={box}:format=p010le" if engine == "gpu" else f"scale={box},format=" + ("p010le" if engine == "nvenc" else "yuv420p10le")]
+        a += (["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:colorprim=bt2020:colormatrix=bt2020nc:transfer=" + ("smpte2084" if hdr == "pq" else "arib-std-b67")] if engine == "cpu" else
+              ["-c:v", "hevc_nvenc", "-preset", "p4", "-forced-idr", "1", "-profile:v", "main10"])
+        a += ["-tag:v", "hvc1", "-color_primaries", "bt2020", "-color_trc", "smpte2084" if hdr == "pq" else "arib-std-b67", "-colorspace", "bt2020nc"]
+    else:
+        a += ["-vf", f"yadif_cuda=mode=send_field:deint=interlaced,scale_cuda={box}:format=yuv420p" if engine == "gpu" else
+              f"yadif=mode=send_field:deint=interlaced,scale={box},format=yuv420p"]
+        a += ["-c:v", "libx264", "-preset", "veryfast"] if engine == "cpu" else ["-c:v", "h264_nvenc", "-preset", "p4", "-forced-idr", "1"]
+        a += ["-profile:v", "high"]
+    return a + ["-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k",
                 "-force_key_frames", "expr:gte(t,n_forced*2)", "-c:a", "aac", "-b:a", "448k" if ch > 2 else "160k", "-ac", str(ch), "-ar", "48000",
                 "-af", "aresample=async=1000", "-max_muxing_queue_size", "1024",
                 "-f", "hls", "-hls_time", "2", "-hls_list_size", str(WINDOW), "-hls_delete_threshold", "5",
@@ -201,16 +208,16 @@ def live_args(url, height, kbps, engine, out, track=0, ch=2):
 class LiveSession(media.Session):
     live = True
 
-    def __init__(self, user, channel, height, kbps, track=None, ch=2):
+    def __init__(self, user, channel, height, kbps, track=None, ch=2, hdr=""):
         super().__init__(user, {"id": f"channel {channel['id']}"}, None, "live", height, kbps, None, 0)
         self.track, self.ch, self.ear, self.heard = track or 0, ch, None, threading.Event()
-        self.channel, self.label = channel, channel["name"]
+        self.channel, self.label, self.range = channel, channel["name"], hdr
 
     def engines(self):
         return ["gpu", "nvenc", "cpu"]
 
     def args(self, engine):
-        return live_args(stream_url(self.channel["id"]), self.height, self.kbps, engine, self.dir, self.track, self.ch)
+        return live_args(stream_url(self.channel["id"]), self.height, self.kbps, engine, self.dir, self.track, self.ch, self.range)
 
     def tend(self):                     # ffmpeg drops old parts itself, and a live stream must never be paused
         pass
@@ -248,12 +255,18 @@ class LiveSession(media.Session):
             with media._lock:
                 if self.closed:
                     return
-                self.ear = subprocess.Popen(["ffprobe", "-v", "error", "-probesize", "8M", "-analyzeduration", "5M", "-select_streams", "a", "-show_entries",
-                                             "stream=codec_name,channels:stream_tags=language:stream_disposition=visual_impaired", "-of", "json",
+                self.ear = subprocess.Popen(["ffprobe", "-v", "error", "-probesize", "8M", "-analyzeduration", "5M", "-show_entries",
+                                             "stream=codec_type,codec_name,channels,width,height,color_transfer,avg_frame_rate:stream_tags=language:stream_disposition=visual_impaired", "-of", "json",
                                              stream_url(self.channel["id"])], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             out, _ = self.ear.communicate(timeout=20)
+            got = json.loads(out or "{}").get("streams", [])
+            pic = next((s for s in got if s.get("codec_type") == "video" and s.get("width")), None)
+            if pic:
+                with db.conn() as c:
+                    c.execute("INSERT OR REPLACE INTO live_video VALUES(?,?,?,?,?)", (self.channel["id"], {"smpte2084": "pq", "arib-std-b67": "hlg"}.get(pic.get("color_transfer"), ""),
+                                                                                     pic["width"], pic["height"], media.rate(pic.get("avg_frame_rate")) or 0))
             tracks = [{"index": n, "codec": s.get("codec_name", ""), "ch": s.get("channels") or 2, "lang": s.get("tags", {}).get("language", ""), "default": n == 0,
-                       "title": "Audio description" if s.get("disposition", {}).get("visual_impaired") else ""} for n, s in enumerate(json.loads(out or "{}").get("streams", []))]
+                       "title": "Audio description" if s.get("disposition", {}).get("visual_impaired") else ""} for n, s in enumerate(x for x in got if x.get("codec_type") == "audio")]
             if tracks:
                 with db.conn() as c:
                     c.execute("INSERT OR REPLACE INTO live_sound VALUES(?,?)", (self.channel["id"], json.dumps(tracks)))
@@ -275,6 +288,26 @@ class LiveSession(media.Session):
         return {"audio": self.track, "sound": "Surround 5.1" if self.ch > 2 else "Stereo", "audios": [{"index": t["index"], "name": sound_label(t)} for t in tracks]}
 
 
+def known_video(cid):
+    with db.conn() as c:
+        r = c.execute("SELECT * FROM live_video WHERE channel=?", (cid,)).fetchone()
+    return dict(r) if r else None
+
+
+def master(s):
+    """The front page an Apple TV needs before it shows HDR: it names the picture coming."""
+    v = known_video(s.channel["id"]) or {"w": 1920, "h": 1080, "fps": 50}
+    try:
+        with open(os.path.join(s.dir, "init.mp4"), "rb") as f:
+            name = media.codec_names(f.read(200_000))[0]
+    except OSError:
+        name = ""
+    h = min(s.height, v["h"]); w = round(v["w"] * h / v["h"] / 2) * 2
+    line = [f"BANDWIDTH={s.kbps * 2000}", f"AVERAGE-BANDWIDTH={s.kbps * 1000}", f'CODECS="{name or "hvc1.2.4.L123.B0"},mp4a.40.2"', f"RESOLUTION={w}x{h}"]
+    line += ([f"FRAME-RATE={v['fps']:.3f}"] if v["fps"] else []) + ["VIDEO-RANGE=" + s.range.upper()]
+    return "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:" + ",".join(line) + "\nindex.m3u8\n"
+
+
 def known_sound(cid):
     with db.conn() as c:
         r = c.execute("SELECT tracks FROM live_sound WHERE channel=?", (cid,)).fetchone()
@@ -286,7 +319,7 @@ def sound_label(t):
     return ", ".join(filter(None, [lang[0] if lang else f"Sound {t['index'] + 1}", t["title"], "Surround 5.1" if t["ch"] > 2 else "Stereo"]))
 
 
-def start(user, cid, quality, replaces=None, limit=0, audio=None, surround=False, lang="eng", device=""):
+def start(user, cid, quality, replaces=None, limit=0, audio=None, surround=False, lang="eng", device="", hdr=False):
     with db.conn() as c:
         ch = c.execute("SELECT * FROM live_channels WHERE id=?", (cid,)).fetchone()
     if not ch or not playlist_url() or cid in settings.get("hidden"):
@@ -294,7 +327,8 @@ def start(user, cid, quality, replaces=None, limit=0, audio=None, surround=False
     media.stop(replaces, user)
     most = settings.get("streams")
     t = media.pick_audio(known_sound(cid), audio, lang)         # what it sent last time; nothing the first time
-    s = LiveSession(user, dict(ch), *media.picture(quality, settings.get("convert")["quality"]), t and t["index"], 6 if surround and t and t["ch"] > 2 else 2)
+    s = LiveSession(user, dict(ch), *media.picture(quality, settings.get("convert")["quality"]), t and t["index"], 6 if surround and t and t["ch"] > 2 else 2,
+                    (v := known_video(cid)) and hdr and v["range"] or "")
     s.device = device
     return media.admit(s, lambda all_: f"The player can show {most} live channel{'s' if most > 1 else ''} at once, and {'they\'re all' if most > 1 else 'it\'s'} in use."
                        if sum(x.live for x in all_) >= most else None, limit)

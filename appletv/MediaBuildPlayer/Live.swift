@@ -108,7 +108,9 @@ final class LiveModel {
         player.pause()
         player.replaceCurrentItem(with: nil)
         do {
-            let d = try await app.api.watch(channel.id, quality: quality == "auto" ? level ?? "auto" : quality, audio: audio, surround: surround, replaces: old)
+            let d = try await app.api.watch(channel.id, quality: quality == "auto" ? level ?? "auto" : quality, audio: audio, surround: surround, hdr: AVPlayer.eligibleForHDRPlayback, replaces: old)
+            guard mine == run, !closed else { await app.api.stop(d.sid); return }
+            if let r = d.range { await Display.match(range: r, fps: d.fps ?? 50, width: d.width ?? 1920, height: d.height) } else { Display.back() }
             guard mine == run, !closed else { await app.api.stop(d.sid); return }
             sid = d.sid
             since = Date()
@@ -161,6 +163,7 @@ final class LiveModel {
         closed = true
         run += 1
         zap?.cancel()
+        Display.back()
         player.pause()
         player.replaceCurrentItem(with: nil)
         if let s = sid { await app.api.stop(s) }

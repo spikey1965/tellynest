@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS people_in(
   key TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL, photo TEXT NOT NULL, PRIMARY KEY(key, ord));
 CREATE INDEX IF NOT EXISTS people_name ON people_in(name);
 CREATE TABLE IF NOT EXISTS details(key TEXT PRIMARY KEY, directors TEXT NOT NULL, reviews TEXT NOT NULL, similar TEXT NOT NULL);
+-- reviews people here write themselves: 1 to 5 stars and a few words
+CREATE TABLE IF NOT EXISTS own_reviews(key TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE, stars INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, PRIMARY KEY(key, username));
+-- each person's own side menu order
+CREATE TABLE IF NOT EXISTS menus(username TEXT PRIMARY KEY COLLATE NOCASE, value TEXT NOT NULL);
 -- Discover requests, queued for the job on the NAS that hands them to Seerr
 CREATE TABLE IF NOT EXISTS requests(key TEXT PRIMARY KEY, kind TEXT NOT NULL, tmdb INTEGER NOT NULL, tvdb INTEGER, title TEXT NOT NULL,
   username TEXT NOT NULL COLLATE NOCASE, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
@@ -54,6 +58,8 @@ CREATE TABLE IF NOT EXISTS live_prog(
   channel INTEGER NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL, title TEXT NOT NULL, sub TEXT NOT NULL, descr TEXT NOT NULL,
   PRIMARY KEY(channel, start));
 CREATE TABLE IF NOT EXISTS live_sound(channel INTEGER PRIMARY KEY, tracks TEXT NOT NULL);
+-- the picture a channel sent last time: pq or hlg when it's HDR
+CREATE TABLE IF NOT EXISTS live_video(channel INTEGER PRIMARY KEY, range TEXT NOT NULL, w INTEGER NOT NULL, h INTEGER NOT NULL, fps REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS made(
   name TEXT PRIMARY KEY, sheets TEXT, print BLOB, intro TEXT, seen INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS live_fav(
@@ -92,7 +98,7 @@ def init():
                                ("made", (("tail", "BLOB"), ("tail_at", "REAL NOT NULL DEFAULT 0"), ("credits", "TEXT"), ("tail_seen", "INTEGER NOT NULL DEFAULT 0"))), ("titles", TITLE_COLUMNS),
                                ("sessions", (("name", "TEXT NOT NULL DEFAULT ''"), ("created", "INTEGER NOT NULL DEFAULT 0"),     # a name = a TV
                                              ("device", "TEXT NOT NULL DEFAULT ''"), ("seen", "INTEGER NOT NULL DEFAULT 0"))),
-                               ("details", (("latest", "TEXT NOT NULL DEFAULT '[]'"),))):
+                               ("details", (("latest", "TEXT NOT NULL DEFAULT '[]'"), ("scores", "TEXT NOT NULL DEFAULT '{}'")))):
             have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns:
                 if name not in have:

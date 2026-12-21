@@ -23,8 +23,9 @@ EACH = 20
 def lists(key):
     today = datetime.date.today()
     ago = lambda d: (today - datetime.timedelta(days=d)).isoformat()
-    def g(path, _kind=None, **q):
-        return [x | {"_k": _kind or x.get("media_type")} for x in (tmdb._get(key, path, language="en-GB", **q) or {}).get("results") or []]
+    ahead = lambda d: (today + datetime.timedelta(days=d)).isoformat()
+    def g(path, _kind=None, pages=1, **q):
+        return [x | {"_k": _kind or x.get("media_type")} for n in range(1, pages + 1) for x in (tmdb._get(key, path, language="en-GB", page=n, **q) or {}).get("results") or []]
     tv = lambda x: not SKIP_TV & set(x.get("genre_ids") or [])
     new_tv = [x for x in g("discover/tv", _kind="tv", sort_by="popularity.desc", with_original_language="en",
                            **{"first_air_date.gte": ago(60), "first_air_date.lte": today.isoformat(), "vote_count.gte": 3}) if tv(x)]
@@ -37,8 +38,28 @@ def lists(key):
         ("seasons", "New seasons", [x for x in g("discover/tv", _kind="tv", sort_by="popularity.desc", with_original_language="en",
                                                  **{"air_date.gte": ago(14), "air_date.lte": today.isoformat(), "first_air_date.lte": ago(120), "vote_count.gte": 20})
                                     if x["id"] not in seen and tv(x)]),
+        ("soon-films", "Coming to cinemas", sorted((x for x in g("discover/movie", _kind="movie", region="GB", sort_by="popularity.desc", with_release_type="2|3", with_original_language="en",
+                                                       **{"release_date.gte": ahead(1), "release_date.lte": ahead(90)})), key=lambda x: -x.get("popularity", 0))),
+        ("soon-series", "New series coming", [x for x in g("discover/tv", _kind="tv", sort_by="popularity.desc", with_original_language="en",
+                                                          **{"first_air_date.gte": ahead(1), "first_air_date.lte": ahead(90)}) if tv(x)]),
         ("trending", "Trending this week", [x for x in g("trending/all/week") if x["_k"] in ("movie", "tv")]),
     ]
+
+
+def month_lists(key):
+    """For the calendar: what comes out from the 1st of this month to the end of the 4th month ahead (out already or still to come)."""
+    today = datetime.date.today()
+    start = today.replace(day=1)
+    y, m = divmod(start.month - 1 + 5, 12)
+    end = (datetime.date(start.year + y, m + 1, 1) - datetime.timedelta(days=1)).isoformat()
+    g = lambda path, kind, pages, **q: [x | {"_k": kind} for n in range(1, pages + 1) for x in (tmdb._get(key, path, language="en-GB", page=n, **q) or {}).get("results") or []]
+    span = {"release_date.gte": start.isoformat(), "release_date.lte": end}
+    return [
+        ("cinema", g("discover/movie", "movie", 4, region="GB", sort_by="popularity.desc", with_release_type="2|3", with_original_language="en", **span)),
+        ("home", g("discover/movie", "movie", 2, region="GB", sort_by="popularity.desc", with_release_type="4|5", with_original_language="en", **span, **{"vote_count.gte": 3})),
+        ("series", [x for x in g("discover/tv", "tv", 3, sort_by="popularity.desc", with_original_language="en",
+                                 **{"first_air_date.gte": start.isoformat(), "first_air_date.lte": end}) if not SKIP_TV & set(x.get("genre_ids") or [])]),
+    ], start.isoformat(), end
 
 
 def details(key, kind, ident):
@@ -93,7 +114,8 @@ def main():
     with open(tmdb.TOKEN) as f:
         key = f.read().strip()
     found = lists(key)
-    want = {(x["_k"], x["id"]) for _, _, l in found for x in l[:EACH]}
+    month, start, end = month_lists(key)
+    want = {(x["_k"], x["id"]) for _, _, l in found for x in l[:EACH]} | {(x["_k"], x["id"]) for _, l in month for x in l}
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         got = dict(zip(want, pool.map(lambda w: details(key, *w), want)))
     os.makedirs(ART, exist_ok=True)
@@ -115,13 +137,31 @@ def main():
             items.append(d)
         if items:
             rows.append({"slug": slug, "name": name, "items": items})
+    calendar, had = [], set()
+    for what, l in month:                   # each with the date it comes out, the kind of release, and a poster
+        for x in l:
+            d = got.get((x["_k"], x["id"]))
+            if not d or not d["poster_path"]:
+                continue
+            when = (d.get("cinema") if what == "cinema" else d.get("home") if what == "home" else d.get("started")) or ""
+            if not start <= when[:10] <= end or (d["key"], what) in had:
+                continue
+            base = ("m" if d["kind"] == "film" else "t") + str(d["tmdb"])
+            if not fetch("w342" + d["poster_path"], f"{ART}/{base}-p.jpg"):
+                continue
+            keep.add(f"{base}-p.jpg")
+            if os.path.exists(f"{ART}/{base}-b.jpg"):
+                keep.add(f"{base}-b.jpg")
+            had.add((d["key"], what))
+            calendar.append({k: v for k, v in d.items() if not k.endswith("_path")} | {"poster": f"{base}-p.jpg", "when": when[:10], "what": what}
+                            | ({"backdrop": f"{base}-b.jpg"} if f"{base}-b.jpg" in keep else {}))
     if sum(len(r["items"]) for r in rows) < 20:
         raise SystemExit("Discover: TMDB gave too little back; the old lists are kept")
     for p in glob.glob(f"{ART}/*.jpg"):
         if os.path.basename(p) not in keep:
             os.remove(p)
     with open(f"{OUT}/discover.json.part", "w") as f:
-        json.dump({"made": int(datetime.datetime.now().timestamp()), "rows": rows}, f)
+        json.dump({"made": int(datetime.datetime.now().timestamp()), "rows": rows, "calendar": calendar}, f)
     os.chown(f"{OUT}/discover.json.part", 568, 568)
     os.replace(f"{OUT}/discover.json.part", f"{OUT}/discover.json")
     print(f"Discover: {len(rows)} rows, {sum(len(r['items']) for r in rows)} cards, {len(keep) // 2} titles")

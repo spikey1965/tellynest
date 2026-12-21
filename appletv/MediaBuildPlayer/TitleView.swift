@@ -61,7 +61,7 @@ struct TitleView: View {
     var body: some View {
         Page {
             if let d = detail {
-                Hero(id: d.id, title: d.title, facts: d.facts, overview: d.overview, extra: d.directors.isEmpty ? "" : "Directed by " + d.directors.joined(separator: ", ")) {
+                Hero(id: d.id, title: d.title, facts: d.facts, overview: d.overview, extra: [d.scoreLine, d.nextLine, d.directors.isEmpty ? "" : "Directed by " + d.directors.joined(separator: ", ")].filter { !$0.isEmpty }.joined(separator: "\n")) {
                     if let i = d.next(model.resume(d.id)) { buttons(d, i) }
                 }
                 if d.isShow { episodes(d) }
@@ -99,10 +99,12 @@ struct TitleView: View {
 
     @ViewBuilder private func buttons(_ d: Detail, _ i: Item) -> some View {
         VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 22) { watching(d, i) }
+            HStack(spacing: 22) {
+                watching(d, i)
+                if !d.isShow { markButton(d, i) }
+            }
             HStack(spacing: 22) {
                 SaveButton(id: d.id)
-                if !d.isShow { Button(i.done ? "Mark unwatched" : "Mark watched") { mark(d, i) }.buttonStyle(Pill()) }
                 if d.isShow {
                     Menu("Whole show") {
                         Button("Mark watched") { markAll(d, true) }
@@ -126,6 +128,13 @@ struct TitleView: View {
         }
     }
 
+    /// "✓ Mark watched", or "✓ Watched" in amber once it is: press again to undo
+    private func markButton(_ d: Detail, _ i: Item) -> some View {
+        Button { mark(d, i) } label: { Label(i.done ? "Watched" : "Mark watched", systemImage: i.done ? "checkmark.circle.fill" : "checkmark") }
+            .buttonStyle(Pill(main: i.done))
+            .accessibilityHint(i.done ? "Marks it unwatched" : "Marks it watched")
+    }
+
     private func markAll(_ d: Detail, _ done: Bool) {
         Task {
             do { try await model.api.watchedAll(d.id, done); try await model.reload(); await load() } catch { stage.say(AppModel.why(error)) }
@@ -136,18 +145,27 @@ struct TitleView: View {
     }
 
     @ViewBuilder private func episodes(_ d: Detail) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(d.seasons, id: \.self) { s in Button(s == 0 ? "Specials" : "Season \(s)") { season = s }.buttonStyle(TabLook(on: season == s)) }
+        if d.seasons.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 26) {
+                    ForEach(d.seasonCards ?? d.seasons.map { Detail.SeasonCard(season: $0, eps: d.items.filter { i in i.season == $0 }.count, watched: 0, poster: "/api/art/\(d.id)/poster") }, id: \.season) { c in
+                        SeasonPoster(card: c, on: season == c.season) { season = c.season }
+                    }
+                }
+                .padding(.horizontal, Look.edge).padding(.vertical, 20)
             }
-            .padding(.horizontal, Look.edge).padding(.vertical, 8)
+            .focusSection()
         }
-        .focusSection()
+        Text(season == 0 ? "Specials" : "Season \(season ?? 1)").font(.system(size: 34, weight: .bold)).padding(.horizontal, Look.edge).padding(.top, 10)
         LazyVStack(spacing: 14) {
             ForEach(d.items.filter { $0.season == season }) { i in
-                Button { play(d, i) } label: { row(i) }
-                    .buttonStyle(RowLook())
-                    .contextMenu { Button(i.done ? "Mark unwatched" : "Mark watched") { mark(d, i) } }
+                HStack(alignment: .center, spacing: 24) {
+                    Button { play(d, i) } label: { row(i) }
+                        .buttonStyle(RowLook())
+                        .contextMenu { Button(i.done ? "Mark unwatched" : "Mark watched") { mark(d, i) } }
+                    markButton(d, i)
+                }
+                .focusSection()
             }
         }
         .padding(.horizontal, Look.edge).padding(.top, 14).padding(.bottom, 44)
@@ -156,7 +174,8 @@ struct TitleView: View {
 
     private func row(_ i: Item) -> some View {
         HStack(alignment: .top, spacing: 24) {
-            Text("\(i.ep)" + ((i.epEnd ?? 0) > i.ep ? "–\(i.epEnd ?? 0)" : "")).font(.system(size: 30, weight: .bold)).foregroundStyle(Look.quiet).frame(width: 90, alignment: .leading)
+            Text("\(i.ep)" + ((i.epEnd ?? 0) > i.ep ? "–\(i.epEnd ?? 0)" : "")).font(.system(size: 30, weight: .bold)).foregroundStyle(Look.quiet).frame(width: 70, alignment: .leading)
+            Art(path: i.still ?? "", name: i.title).frame(width: 300, height: 169).clipShape(RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 16) {
                     Text(i.title.isEmpty ? "Episode \(i.ep)" : i.title).font(.system(size: 27, weight: .semibold))
@@ -263,5 +282,26 @@ struct SoonView: View {
                 SaveButton(id: soon.id)
             }
         }
+    }
+}
+
+/// One season of a show, with its own poster when there is one.
+struct SeasonPoster: View {
+    let card: Detail.SeasonCard
+    let on: Bool
+    let pick: () -> Void
+    private var name: String { card.season == 0 ? "Specials" : "Season \(card.season)" }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Button(action: pick) {
+                Art(path: card.poster, name: name).frame(width: 180, height: 270)
+                    .overlay { if on { RoundedRectangle(cornerRadius: 12).stroke(Look.amber, lineWidth: 5) } }
+                    .overlay(alignment: .topLeading) { if card.watched > 0 && card.watched == card.eps { Tag(text: "Watched") } }
+            }
+            .buttonStyle(Ring())
+            .accessibilityLabel(name)
+            Under(name: name, sub: card.eps == 1 ? "1 episode" : "\(card.eps) episodes")
+        }
+        .frame(width: 180)
     }
 }

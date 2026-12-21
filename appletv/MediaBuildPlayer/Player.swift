@@ -322,12 +322,17 @@ enum Display {
     }
 
     static func match(_ i: PlayInfo) async {
+        await match(range: i.mode == "copy" ? (i.range ?? "") : nil, fps: i.fps ?? 0, width: i.width ?? 3840, height: i.height)
+    }
+
+    /// range nil = a converted picture, so the TV goes back to how it was
+    static func match(range: String?, fps: Double, width: Int, height: Int) async {
         guard broke == nil else { return }
         step("finding the screen")
         defer { step(nil) }
         guard let manager else { return }
-        guard i.mode == "copy", let fps = i.fps, fps > 0 else { back(); return }
-        let range = i.range ?? "", key = "\(range) \(fps)"
+        guard let range, fps > 0 else { back(); return }
+        let key = "\(range) \(fps)"
         guard key != now else { return }                    // jumping about in the same film
         let wide = !range.isEmpty
         let colour: [CFString: Any] = [
@@ -339,7 +344,7 @@ enum Display {
         step("describing the picture")
         var about: CMFormatDescription?
         CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault, codecType: range == "dv" ? kCMVideoCodecType_DolbyVisionHEVC : kCMVideoCodecType_HEVC,
-                                       width: Int32(i.width ?? 3840), height: Int32(i.height), extensions: colour as CFDictionary, formatDescriptionOut: &about)
+                                       width: Int32(width), height: Int32(height), extensions: colour as CFDictionary, formatDescriptionOut: &about)
         guard let about else { return }
         now = key
         step("asking the TV to switch")

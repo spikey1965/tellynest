@@ -193,9 +193,11 @@ struct Shelf<Content: View>: View {
 
 struct Tag: View {
     let text: String
+    var bright = false
     var body: some View {
         Text(text).font(.system(size: 18, weight: .semibold)).padding(.horizontal, 10).padding(.vertical, 3)
-            .background(Look.back.opacity(0.88), in: RoundedRectangle(cornerRadius: 7)).padding(9)
+            .foregroundStyle(bright ? Color.black : Look.text)
+            .background(bright ? Look.amber : Look.back.opacity(0.88), in: RoundedRectangle(cornerRadius: 7)).padding(9)
     }
 }
 
@@ -220,8 +222,19 @@ struct Poster: View {
             NavigationLink(value: Route.title(title)) {
                 Art(path: "/api/art/\(title.id)/poster", name: title.title)
                     .frame(width: Self.width, height: Self.width * 1.5)
-                    .overlay(alignment: .topTrailing) { if title.uhd > 0 { Tag(text: "4K") } }
-                    .overlay(alignment: .topLeading) { if title.watched { Tag(text: "Watched") } }
+                    .overlay(alignment: .topTrailing) {
+                        VStack(alignment: .trailing, spacing: -6) {
+                            if title.uhd > 0 { Tag(text: "4K") }
+                            if let r = title.rangeBadge { Tag(text: r) }
+                        }
+                    }
+                    .overlay(alignment: .topLeading) {
+                        VStack(alignment: .leading, spacing: -6) {
+                            if let n = title.newBadge { Tag(text: n, bright: true) }
+                            if title.watched { Tag(text: "Watched") }
+                        }
+                    }
+                    .overlay(alignment: .bottomLeading) { if let r = title.rating, sub == nil { Tag(text: "★ " + String(format: "%.1f", r)) } }
             }
             .buttonStyle(Ring())
             .accessibilityLabel(title.title)

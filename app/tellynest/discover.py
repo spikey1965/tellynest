@@ -29,8 +29,25 @@ def data():
     return _cache["data"]
 
 
+_coming = {"at": None, "rows": []}
+
+
+def upcoming():
+    """[key, season, ep, title, air time UTC] for the next 60 days, written each morning from Sonarr (tools/import_metadata.py)."""
+    p = os.path.join(db.DATA, "upcoming.json")
+    try:
+        at = os.stat(p).st_mtime
+        if at != _coming["at"]:
+            with open(p) as f:
+                rows = json.load(f)
+            _coming.update(at=at, rows=[r for r in rows if isinstance(r, list) and len(r) == 5])
+    except (OSError, ValueError):
+        pass
+    return _coming["rows"]
+
+
 def items():
-    return {i["key"]: i for r in data()["rows"] for i in r["items"]}
+    return {i["key"]: i for i in data().get("calendar", [])} | {i["key"]: i for r in data()["rows"] for i in r["items"]}
 
 
 def art_path(name):

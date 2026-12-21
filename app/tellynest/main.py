@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, backup, db, discover, library, live, media, plex, previews, recorder, settings
 
-VERSION = "0.27.0"
+VERSION = "0.31.0"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 HERE = os.path.dirname(__file__)
@@ -82,7 +82,7 @@ async def lifespan(_):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 OPEN = {"/", "/health", "/api/login", "/api/invite/check", "/api/invite/accept", "/sw.js", "/api/tv/start", "/api/tv/collect"}
 # What a TV's key is good for: browsing and playing. Never accounts, invites, passwords or approving another TV.
-TV_MAY = re.compile(r"/hls/.+|/api/(library|person|logout|live|recordings|languages|discover)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover)/.+")
+TV_MAY = re.compile(r"/hls/.+|/api/(library|person|logout|live|recordings|languages|discover|calendar)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover)/.+")
 
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off
@@ -193,7 +193,8 @@ def lib(request: Request):
     roots = json.dumps(request.state.acct["libs"])
     with db.conn() as c:
         titles = [dict(r) | {"genres": json.loads(r["genres"])} for r in c.execute(
-            """SELECT t.id, t.key, t.kind, t.title, t.year, t.genres, t.rating, t.added, t.collection, MAX(f.uhd) uhd, MIN(f.uhd) only_uhd
+            """SELECT t.id, t.key, t.kind, t.title, t.year, t.genres, t.rating, t.added, t.collection, MAX(f.uhd) uhd, MIN(f.uhd) only_uhd,
+               MAX(' ' || replace(replace(f.label, '·', ' '), '-', ' ') || ' ' LIKE '% DV %' OR f.label LIKE '%DoVi%') dv, MAX(f.label LIKE '%HDR%') hdr, MAX(f.mtime) newest, MAX(f.root='sports') sport
                FROM titles t JOIN files f ON f.title_id=t.id AND f.root IN (SELECT value FROM json_each(?))
                GROUP BY t.id ORDER BY t.title COLLATE NOCASE""", (roots,))]
         prog = [dict(r) for r in c.execute("""SELECT * FROM progress WHERE username=?
@@ -230,10 +231,12 @@ def lib(request: Request):
         saved = [ids[k]["id"] for k in keys if k in ids]
         found = discover.items()
         more = [discover.card(found[k]) for k in keys if k not in ids and k in found]      # saved from Discover, not in the library yet
+    mine = _own_posters()
     for t in titles:
-        t["watched"] = t.pop("key") in done_films
-        t["poster"] = f"/api/art/{t['id']}/poster"
-    return {"titles": titles, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
+        k = t.pop("key")
+        t["watched"] = k in done_films
+        t["poster"] = f"/api/art/{t['id']}/poster" + (f"?v={mine[k]}" if k in mine else "")
+    return {"titles": titles, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "menu": _menu(request.state.user), "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
             "scan": library.state if request.state.role == "admin" else {"running": library.state["running"]}, "user": request.state.user, "picture": auth.picture_mark(auth.picture(request.state.user)),
             "names": {k: v["name"] for k, v in settings.get("libs").items()}, "role": request.state.role, "version": VERSION, "url": settings.get("network")["url"] or URL, "most": highest(request),
             "live": request.state.acct["live"] and bool(live.playlist_url()),
@@ -273,7 +276,11 @@ def title(tid: int, request: Request):
         have = {r["key"]: r["id"] for r in c.execute("""SELECT key, id FROM titles WHERE key IN (SELECT value FROM json_each(?)) AND id<>? AND EXISTS(
                 SELECT 1 FROM files WHERE title_id=titles.id AND root IN (SELECT value FROM json_each(?)))""", (json.dumps(like), tid, libs))}
     more = {"cast": cast, "extras": [{"id": i, "name": n} for n, i in reversed(extras.items())], "similar": [have[k] for k in like if k in have][:16],
-            "directors": json.loads(d["directors"]) if d else [], "reviews": json.loads(d["reviews"]) if d else [], "latest": json.loads(d["latest"]) if d else []}
+            "directors": json.loads(d["directors"]) if d else [], "reviews": json.loads(d["reviews"]) if d else [], "latest": json.loads(d["latest"]) if d else [],
+            "scores": json.loads(d["scores"]) if d else {}}
+    with db.conn() as c:
+        more["own_reviews"] = [dict(r) | {"mine": r["by"].lower() == request.state.user.lower()} for r in c.execute(
+            "SELECT username AS by, stars, text, at FROM own_reviews WHERE key=? ORDER BY username=? COLLATE NOCASE DESC, at DESC", (t["key"], request.state.user))]
     items = {}
     for f in files:
         k = (f["season"] or 0, f["ep"] or 0)
@@ -282,9 +289,26 @@ def title(tid: int, request: Request):
             items[k] = {"season": k[0], "ep": k[1], "ep_end": f["ep_end"], "title": (m and m["title"]) or f["ep_title"],
                         "overview": m["overview"] if m else "", "files": [],
                         "pos": p["pos"] if p else 0, "dur": p["dur"] if p else 0, "done": bool(p and p["done"])}
+            if t["kind"] == "show" and os.path.exists(os.path.join(db.DATA, "art", library.art_name(t["key"], f"e{k[0]}x{k[1]}"))):
+                items[k]["still"] = f"/api/art/{tid}/e{k[0]}x{k[1]}"
         items[k]["files"].append({"id": f["id"], "label": f["label"], "uhd": f["uhd"], "size": f["size"]})
     out = {k: t[k] for k in ("id", "kind", "title", "year", "overview", "rating", "cert", "runtime")}
-    return out | more | {"genres": json.loads(t["genres"]), "items": list(items.values()), "poster": f"/api/art/{tid}/poster", "fanart": f"/api/art/{tid}/fanart"}
+    if t["kind"] == "show":
+        seasons = {}
+        for i in items.values():
+            s = seasons.setdefault(i["season"], {"season": i["season"], "eps": 0, "watched": 0})
+            s["eps"] += 1
+            s["watched"] += i["done"]
+        for s in seasons.values():
+            own = os.path.exists(os.path.join(db.DATA, "art", library.art_name(t["key"], f"s{s['season']}")))
+            s["poster"] = f"/api/art/{tid}/s{s['season']}" if own else f"/api/art/{tid}/poster"
+        more["season_cards"] = sorted(seasons.values(), key=lambda s: s["season"] or 10 ** 6)
+        soon = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 3 * 3600))
+        nxt = next((u for u in discover.upcoming() if u[0] == t["key"] and u[4] >= soon), None)
+        more["next"] = {"season": nxt[1], "ep": nxt[2], "title": nxt[3], "at": nxt[4]} if nxt else None
+    ver = _own_posters().get(t["key"])
+    return out | more | {"genres": json.loads(t["genres"]), "items": list(items.values()), "poster": f"/api/art/{tid}/poster" + (f"?v={ver}" if ver else ""),
+                         "fanart": f"/api/art/{tid}/fanart", "own_poster": bool(ver)}
 
 
 @app.get("/api/person")
@@ -305,13 +329,59 @@ def _title(c, tid, request, soon=False):
                      (tid, json.dumps(roots + ["soon:" + r for r in roots] if soon else roots))).fetchone()
 
 
+# Posters an admin chose by hand. They live apart from the copied ones, so the nightly job never overwrites them.
+def _own_poster(key):
+    return os.path.join(db.DATA, "art", "custom", library.art_name(key, "poster"))
+
+
+def _own_posters():
+    """key: when it was chosen, for every hand-picked poster (the time makes browsers fetch the new one)."""
+    d = os.path.join(db.DATA, "art", "custom")
+    try:
+        names = {e.name: int(e.stat().st_mtime) for e in os.scandir(d) if e.name.endswith("-poster.jpg")}
+    except OSError:
+        return {}
+    if not names:
+        return {}
+    with db.conn() as c:
+        return {r["key"]: names[n] for r in c.execute("SELECT key FROM titles") if (n := library.art_name(r["key"], "poster")) in names}
+
+
+@app.post("/api/art/{tid}/poster")
+def own_poster(tid: int, request: Request, picture: str = Body(embed=True, max_length=1_400_000)):
+    """Admins: a poster of their own choosing, or "" to go back to the original."""
+    admin(request)
+    with db.conn() as c:
+        t = _title(c, tid, request, soon=True)
+    if not t:
+        raise HTTPException(404, "Not in the library.")
+    p = _own_poster(t["key"])
+    if not picture:
+        if os.path.exists(p):
+            os.remove(p)
+        return {"ok": True}
+    try:
+        raw = base64.b64decode(picture, validate=True)
+    except ValueError:
+        raw = b""
+    if not raw.startswith(b"\xff\xd8\xff") or len(raw) > 1_000_000:
+        raise HTTPException(400, "That picture can't be used. Try another one.")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".part", "wb") as f:
+        f.write(raw)
+    os.replace(p + ".part", p)
+    return {"ok": True}
+
+
 @app.get("/api/art/{tid}/{what}")
 def art(tid: int, what: str, request: Request):
-    if what not in ("poster", "fanart", "wide"):
+    if what not in ("poster", "fanart", "wide") and not re.fullmatch(r"s\d{1,4}|e\d{1,4}x\d{1,4}", what):          # s1, s2: a season's own poster
         raise HTTPException(404)
     with db.conn() as c:
         t = _title(c, tid, request, soon=True)
     p = t and os.path.join(db.DATA, "art", library.art_name(t["key"], what))
+    if t and what == "poster" and os.path.exists(own := _own_poster(t["key"])):
+        p = own
     if not p or not os.path.exists(p):
         raise HTTPException(404)
     return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
@@ -428,6 +498,8 @@ def hls(sid: str, name: str, request: Request):
         s.want = int(m[1])
     try:
         if name == "master.m3u8":
+            if s.live and getattr(s, "range", ""):
+                return Response(live.master(s), media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
             if s.live or s.mode != "copy" or s.p["video"]["codec"] != "hevc":
                 raise HTTPException(404)
             return Response(media.master(s), media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
@@ -527,15 +599,17 @@ def rule_remove(rid: int, request: Request):
 
 @app.post("/api/live/{cid}/play")
 def live_play(cid: int, request: Request, quality: str = Body("auto"), replaces: str | None = Body(None),
-              audio: int | None = Body(None), surround: bool = Body(False)):
+              audio: int | None = Body(None), surround: bool = Body(False), hdr: bool = Body(False)):
     live_allowed(request)
     try:
-        s = live.start(request.state.user, cid, quality, replaces, request.state.acct["streams"], audio, surround, request.state.acct["languages"]["audio"], this_device(request))
+        s = live.start(request.state.user, cid, quality, replaces, request.state.acct["streams"], audio, surround, request.state.acct["languages"]["audio"], this_device(request), hdr)
     except media.CantPlay as e:
         raise HTTPException(415, str(e))
     except media.Busy as e:
         raise HTTPException(503, str(e))
-    return {"sid": s.id, "url": f"/hls/{s.id}/index.m3u8", "height": s.height, "engine": s.engine} | s.sounds()
+    v = live.known_video(cid) or {}
+    return {"sid": s.id, "url": f"/hls/{s.id}/{'master' if s.range else 'index'}.m3u8", "height": s.height, "engine": s.engine,
+            "range": {"pq": "hdr10", "hlg": "hlg"}.get(s.range), "fps": v.get("fps") or 0, "width": v.get("w") or 0} | s.sounds()
 
 
 @app.get("/api/live/{sid}/sound")
@@ -622,7 +696,9 @@ def languages(request: Request, audio: str = Body(), subs: str = Body(), sublang
 def discover_page(request: Request):
     """The latest films and series. Each card says whether it's in this person's library, on their watchlist, or requested."""
     found = discover.data()
-    keys = list({i["key"] for r in found["rows"] for i in r["items"]})
+    inrows = {i["key"] for r in found["rows"] for i in r["items"]}
+    extra = list({i["key"]: i for i in found.get("calendar", []) if i["key"] not in inrows}.values())      # films and series only on the Calendar
+    keys = list(inrows | {i["key"] for i in extra})
     with db.conn() as c:
         have = {r["key"]: r["id"] for r in c.execute("""SELECT id, key FROM titles t WHERE key IN (SELECT value FROM json_each(?))
                    AND EXISTS(SELECT 1 FROM files WHERE title_id=t.id AND root IN (SELECT value FROM json_each(?)))""", (json.dumps(keys), json.dumps(request.state.acct["libs"])))}
@@ -633,7 +709,51 @@ def discover_page(request: Request):
         r = asked.get(i["key"]) if may else None
         return discover.card(i) | {"id": have.get(i["key"]), "saved": i["key"] in saved,
                                    "request": {"state": r["state"], "said": discover.STATES[r["state"]], "note": r["note"]} if r else None}
-    return {"rows": [{"name": r["name"], "items": [one(i) for i in r["items"]]} for r in found["rows"]], "made": found.get("made", 0), "may_request": may}
+    return {"rows": [{"name": r["name"], "items": [one(i) for i in r["items"]]} for r in found["rows"]], "more": [one(i) for i in extra],
+            "made": found.get("made", 0), "may_request": may}
+
+
+@app.post("/api/title/{tid}/review")
+def own_review(tid: int, request: Request, stars: int = Body(ge=0, le=5), text: str = Body("", max_length=2000)):
+    """Your own review: 1 to 5 stars and a few words. 0 stars takes it away."""
+    with db.conn() as c:
+        t = _title(c, tid, request)
+        if not t:
+            raise HTTPException(404, "Not in your library.")
+        if stars:
+            c.execute("INSERT OR REPLACE INTO own_reviews VALUES(?,?,?,?,?)", (t["key"], request.state.user, stars, text.strip(), int(time.time())))
+        else:
+            c.execute("DELETE FROM own_reviews WHERE key=? AND username=?", (t["key"], request.state.user))
+    return {"ok": True}
+
+
+@app.get("/api/calendar")
+def calendar(request: Request):
+    """What's coming: new episodes of shows in this person's library (from Sonarr), and films and new series from Discover."""
+    libs = json.dumps(request.state.acct["libs"])
+    with db.conn() as c:
+        have = {r["key"]: dict(r) for r in c.execute("""SELECT id, key, title FROM titles t WHERE EXISTS(
+                SELECT 1 FROM files WHERE title_id=t.id AND root IN (SELECT value FROM json_each(?)))""", (libs,))}
+    since = time.strftime("%Y-%m-01 00:00:00")              # from the 1st of this month
+    out = [{"when": u[4].replace(" ", "T").rstrip("Z") + "Z", "kind": "episode", "id": have[u[0]]["id"], "title": have[u[0]]["title"],
+            "sub": f"S{u[1]} E{u[2]}" + (f"  ·  {u[3]}" if u[3] and u[3] != "TBA" else ""), "first": u[2] == 1,
+            "poster": f"/api/art/{have[u[0]]['id']}/poster", "pick": None}
+           for u in discover.upcoming() if u[0] in have and u[4] >= since]
+    first = since[:10]
+    seen = set()
+    names = {"cinema": "In cinemas", "home": "To stream or buy", "series": "New series"}
+    found = [(i, i["what"], i["when"]) for i in discover.data().get("calendar", [])]
+    for r in discover.data()["rows"]:                   # before the nightly job makes the calendar list
+        if r.get("slug") in ("soon-films", "soon-series"):
+            found += [(i, "cinema" if i["kind"] == "film" else "series", i.get("cinema") if i["kind"] == "film" else i.get("started")) for i in r["items"]]
+    for i, what, when in found:
+        if not when or when[:10] < first or (i["key"], what) in seen:
+            continue
+        seen.add((i["key"], what))
+        card = discover.card(i) | {"id": have.get(i["key"], {}).get("id")}
+        out.append({"when": when[:10], "kind": i["kind"], "id": card["id"], "title": i["title"], "sub": names.get(what, ""), "what": what,
+                    "first": i["kind"] == "show", "poster": card["poster"], "pick": card})
+    return {"items": sorted(out, key=lambda x: x["when"])}
 
 
 @app.get("/api/discover/art/{name}")
@@ -779,6 +899,30 @@ def own_picture(request: Request):
     if not data:
         raise HTTPException(404, "There's no picture yet.")
     return Response(base64.b64decode(data), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+MENU = ("home", "discover", "calendar", "watchlist", "films", "shows", "sports", "live", "recordings")
+
+
+def _menu(user):
+    """This person's side menu: the order and what's hidden. Home can be moved but not hidden."""
+    with db.conn() as c:
+        r = c.execute("SELECT value FROM menus WHERE username=?", (user,)).fetchone()
+    try:
+        m = json.loads(r["value"]) if r else {}
+    except ValueError:
+        m = {}
+    order = [x for x in m.get("order", []) if x in MENU]
+    return {"order": order + [x for x in MENU if x not in order], "hidden": [x for x in m.get("hidden", []) if x in MENU and x != "home"]}
+
+
+@app.post("/api/account/menu")
+def own_menu(request: Request, order: list[str] = Body(max_length=20), hidden: list[str] = Body(max_length=20)):
+    if any(x not in MENU for x in order + hidden):
+        raise HTTPException(400, "Unknown menu item.")
+    with db.conn() as c:
+        c.execute("INSERT OR REPLACE INTO menus VALUES(?,?)", (request.state.user, json.dumps({"order": list(dict.fromkeys(order)), "hidden": sorted(set(hidden) - {"home"})})))
+    return _menu(request.state.user)
 
 
 @app.post("/api/account/picture")

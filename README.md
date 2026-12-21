@@ -12,7 +12,11 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 - **Automatic quality** that drops down when the connection is slow, with a choice of 1080p, 720p and 480p.
 - **Live TV and a TV guide** from an M3U playlist and an XMLTV guide, including a picture-in-the-corner guide. You can record a programme or a whole series.
 - **Accounts for the family**, each with their own libraries, watch history, watchlist and number of screens. You invite people with a link.
-- **Continue watching**, with Mark watched and Remove.
+- **Continue watching**, with Mark watched and Remove, and a Mark watched button next to Play.
+- **Seasons and episodes with pictures**: a poster card for each season and a picture for each episode.
+- **Calendar**: a month at a time with new episodes of your shows, films in cinemas or out to stream, and new series. Click a day to see everything on it.
+- **Badges and scores**: New, 4K, Dolby Vision or HDR on posters; IMDb, Rotten Tomatoes, Metacritic and TMDB scores; your own reviews with stars.
+- **Sports** from Sportarr: each league opens like a show, each event like an episode.
 - **Discover**: new films and series, with an "In library" tag and a Request button that sends things to Seerr.
 - **Brings over your Plex watch history** (read-only; Plex is not changed).
 - **Watching away from home**, through a small entrance that only lets in what it should (see below).
@@ -44,7 +48,7 @@ The scripts in `tools/` run on the server itself, not in the container, so their
 
 - `discover.py`: makes the Discover lists from TMDB once a day. Needs a TMDB key in `/root/.config/tmdb-token`.
 - `seerr_requests.py`: hands Discover requests to Seerr. Run it every minute from cron.
-- `import_metadata.py`: copies descriptions and posters from Radarr and Sonarr.
+- `import_metadata.py`: copies descriptions, posters, scores and episode pictures from Radarr and Sonarr, and leagues and events from Sportarr. It also lists upcoming episodes for the Calendar.
 
 All three are optional.
 

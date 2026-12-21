@@ -30,7 +30,7 @@ LANGS = {"eng": ("English", "en"), "ara": ("Arabic", "ar"), "ben": ("Bengali", "
          "kor": ("Korean", "ko"), "nor": ("Norwegian", "no", "nb", "nob", "nno"), "pol": ("Polish", "pl"), "por": ("Portuguese", "pt", "pob"), "pan": ("Punjabi", "pa"),
          "rum": ("Romanian", "ro", "ron"), "rus": ("Russian", "ru"), "spa": ("Spanish", "es"), "swe": ("Swedish", "sv"), "tur": ("Turkish", "tr"), "ukr": ("Ukrainian", "uk"),
          "urd": ("Urdu", "ur"), "wel": ("Welsh", "cy", "cym")}
-LIBS = ("movies", "movie4k", "tv", "tv4k")
+LIBS = tuple(settings.LIBS)          # the one list, kept in settings
 NAME_RE = re.compile(r"^[A-Za-z0-9._@-]{3,40}$")
 
 
@@ -208,7 +208,7 @@ def delete(username):
     with db.conn() as c:
         _keep_an_admin(c, username)
         _drop_bookings(c, username)
-        for t in ("sessions", "progress", "live_fav", "watchlist", "cont_off", "requests", "users"):      # recordings stay, for the admins
+        for t in ("sessions", "progress", "live_fav", "watchlist", "cont_off", "requests", "menus", "own_reviews", "users"):      # recordings stay, for the admins
             c.execute(f"DELETE FROM {t} WHERE username=? COLLATE NOCASE", (username,))
 
 

@@ -14,7 +14,7 @@ import zlib
 from . import auth, db, settings
 
 log = logging.getLogger(__name__)
-TABLES = ("users", "progress", "live_fav", "watchlist", "rec_rules", "settings", "cont_off", "requests")
+TABLES = ("users", "progress", "live_fav", "watchlist", "rec_rules", "settings", "cont_off", "requests", "menus", "own_reviews")
 NAME = re.compile(r"(auto|manual|before-restore)-\d{8}-\d{6}(-\d)?\.json\.gz")
 KEEP_OTHERS = 10                # the ones made by hand, and those made just before restoring
 MAX_FILE, MAX_OPEN = 20_000_000, 200_000_000

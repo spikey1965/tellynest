@@ -10,11 +10,12 @@ from . import db, settings
 
 log = logging.getLogger("tellynest.library")
 MEDIA = os.environ.get("TELLYNEST_MEDIA", "/media")
-ROOTS = (("movies", "film"), ("movie4k", "film"), ("tv", "show"), ("tv4k", "show"))
+ROOTS = (("movies", "film"), ("movie4k", "film"), ("tv", "show"), ("tv4k", "show"), ("sports", "show"))       # sports: Sportarr's folder, a league is a show
 VIDEO = (".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".webm")
 FOLDER = re.compile(r"^(?P<title>.+?)(?:\s+\((?P<year>\d{4})\))?(?:\s*\{(?P<src>tmdb|tvdb|imdb)-(?P<id>\w+)\})?\s*$")
 EPISODE = re.compile(r"S(\d{1,4})E(\d{1,4})(?:-?E(\d{1,4})|-(\d{2,3})(?!\d))?", re.I)
 EXTRA_KINDS = {"trailer": "Trailer", "featurette": "Featurette", "behindthescenes": "Behind the scenes", "deleted": "Deleted scene", "interview": "Interview"}
+SKIP_DIRS = {"plex versions"}          # Plex's own copies
 EXTRA_DIRS = {"trailers", "extras", "featurettes", "behind the scenes", "deleted scenes", "interviews", "samples", "sample"}
 _lock = threading.Lock()
 state = {"running": False, "last": None, "error": None, "files": 0, "titles": 0}
@@ -69,8 +70,7 @@ def _walk(root, kind, episodes=True, extras=None):
             continue
         key, title, year = parse_folder(d, kind)
         for dp, dirs, names in os.walk(top):
-            if extras is None:
-                dirs[:] = [x for x in dirs if x.lower() not in EXTRA_DIRS]
+            dirs[:] = [x for x in dirs if x.lower() not in SKIP_DIRS and (extras is not None or x.lower() not in EXTRA_DIRS)]
             for n in names:
                 path = os.path.join(dp, n)
                 if not n.lower().endswith(VIDEO) or n.startswith("."):
@@ -217,8 +217,8 @@ def load_details():
         c.execute("DELETE FROM details")
         for key, d in data.items():
             c.executemany("INSERT INTO people_in VALUES(?,?,?,?,?)", [(key, i, *x) for i, x in enumerate(d["cast"])])
-            c.execute("INSERT INTO details(key, directors, reviews, similar, latest) VALUES(?,?,?,?,?)",
-                      (key, *(json.dumps(d.get(k, [])) for k in ("directors", "reviews", "similar", "latest"))))
+            c.execute("INSERT INTO details(key, directors, reviews, similar, latest, scores) VALUES(?,?,?,?,?,?)",
+                      (key, *(json.dumps(d.get(k, [])) for k in ("directors", "reviews", "similar", "latest")), json.dumps(d.get("scores") or {})))
 
 
 def art_name(key, what):
