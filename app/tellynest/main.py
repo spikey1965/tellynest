@@ -1,5 +1,6 @@
 """Tellynest: the web server and its JSON API. Everything except the login page needs an account."""
 import base64
+import datetime
 import hashlib
 import asyncio
 import json
@@ -7,6 +8,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -16,16 +18,20 @@ import urllib.request
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, backup, db, discover, library, live, media, plex, previews, recorder, settings
+from . import alerts, arrs, auth, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, nights, recorder, reports, screen, settings, setup
+from . import seasons as seasonal
 
-VERSION = "0.31.0"
+VERSION = "0.53.0"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
+# What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
+CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
+CAST_SRC = f" {CAST_URL}" if CAST_URL else ""          # an AirPlay address is given to the page's video as a second source
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 HERE = os.path.dirname(__file__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -34,17 +40,31 @@ STARTED = int(time.time())
 problems = deque(maxlen=30)
 
 
+# the Live TV add-on: the built-in tuner, when it's installed (a separate, paid part)
+try:
+    from tnlive import addon as tuner
+except ImportError:
+    tuner = None
+
+
 class Problems(logging.Handler):
     """Keeps the latest warnings for the dashboard, without addresses: those can hold passwords."""
     def emit(self, r):
         try:
-            text = re.sub(r"\w+://\S+", "(address)", r.getMessage())
-            problems.append({"at": int(r.created), "what": " ".join(text.split())[:300], "bad": r.levelno >= logging.ERROR})
+            text = re.sub(r"\w+://\S+", "(address)", tuner.scrub(r.getMessage()) if tuner else r.getMessage())
+            what = " ".join(text.split())[:300]
+            problems.append({"at": int(r.created), "what": what, "bad": r.levelno >= logging.ERROR})
+            if alerts.worth(r):
+                alerts.maybe(what, r.levelno >= logging.ERROR)
         except Exception:
             pass
 
 
 logging.getLogger("tellynest").addHandler(Problems(logging.WARNING))
+if downloads.check not in library.AFTER:
+    library.AFTER.append(downloads.check)          # 0.49: after each scan, "Ready to watch" for what someone was waiting for
+if reports.after_scan not in library.AFTER:
+    library.AFTER.append(reports.after_scan)       # 0.50: a new file where a reported one was = fixed, and the reporter is told
 
 
 def _scan_loop():
@@ -64,35 +84,57 @@ def _scan_loop():
 @asynccontextmanager
 async def lifespan(_):
     db.init()
+    setup.start()                           # 0.53: a brand-new install prints its setup code in the log
+    try:
+        downloads.seed()                    # 0.49: what was asked for before, so arrivals get a notice
+    except Exception:
+        logging.getLogger("tellynest").exception("wants seed")
     media.sweep()
+    if tuner:
+        try:
+            await tuner.start()
+        except Exception:
+            logging.getLogger("tellynest").exception("live TV add-on didn't start")
     threading.Thread(target=media.tend_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=_scan_loop, daemon=True).start()
     threading.Thread(target=live.refresh_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=backup.run_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=recorder.run_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=previews.run_forever, args=(_stop,), daemon=True).start()
+    threading.Thread(target=plex.run_forever, args=(_stop,), daemon=True).start()
+    threading.Thread(target=downloads.watch_forever, args=(_stop,), daemon=True).start()
+    threading.Thread(target=screen.tick_forever, args=(_stop,), daemon=True).start()       # 0.52
+    threading.Thread(target=arrs.run_forever, args=(_stop,), daemon=True).start()          # 0.53: only with /config/arrs.json, never with host-jobs
     if os.environ.get("CUDA_CACHE_PATH"):
         threading.Thread(target=media.warm, daemon=True).start()
     yield
     _stop.set()
+    if tuner:
+        await tuner.stop()
     recorder.shutdown()
     media.stop_all()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-OPEN = {"/", "/health", "/api/login", "/api/invite/check", "/api/invite/accept", "/sw.js", "/api/tv/start", "/api/tv/collect"}
+if tuner:
+    from tnlive import admin as tuner_admin
+    app.include_router(tuner.router)
+    app.include_router(tuner_admin.make_router(lambda request: admin(request)))
+OPEN = {"/", "/health", "/api/setup", "/api/setup/admin", "/api/login", "/api/invite/check", "/api/invite/accept", "/sw.js", "/api/tv/start", "/api/tv/collect"}
 # What a TV's key is good for: browsing and playing. Never accounts, invites, passwords or approving another TV.
-TV_MAY = re.compile(r"/hls/.+|/api/(library|person|logout|live|recordings|languages|discover|calendar)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover)/.+")
+TV_MAY = re.compile(r"/hls/.+|/api/(screen|report|library|person|logout|live|recordings|languages|discover|calendar|profiles|profiles/switch|lists|home/because|home/season)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover|lists)/.+")
 
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off
-HOME_ONLY = re.compile(r"/health|/api/tv/(start|collect)")
+HOME_ONLY = re.compile(r"/health|/api/tv/(start|collect)|/api/setup(/admin)?")
+HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?")          # 0.52: Movie night is for the people at home (checked after the sign-in)
 
 
 def highest(request):
-    """The best quality this visitor may have: 0 is no limit. Away from home it's 1080p, so 4K doesn't fill the broadband."""
+    """The best quality this visitor may have: 0 is no limit. Away from home it's 1080p, so 4K doesn't fill the broadband.
+    A Chromecast gets 1080p too: it comes in from outside, and most of them can't show more."""
     q = settings.get("convert")["quality"]
-    return min(q or 1080, 1080) if request.state.outside else q
+    return min(q or 1080, 1080) if request.state.outside or getattr(request.state, "cast", False) else q
 
 
 def this_device(request):
@@ -100,13 +142,25 @@ def this_device(request):
     return hashlib.sha256((request.state.token or "").encode()).hexdigest()[:16]
 
 
+CORS = {"Access-Control-Allow-Origin": "*"}        # the Chromecast's player page is on Google's site. The key is in the address, no cookies
+
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
     path = request.url.path
+    if path.startswith("/cast/"):       # a Chromecast: no account, only the key in the address, which the route checks
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=CORS | {"Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "*", "Access-Control-Max-Age": "86400"})
+        r = await call_next(request)
+        r.headers.update(CORS)
+        r.headers["X-Content-Type-Options"] = "nosniff"
+        return r
     if request.method not in ("GET", "HEAD"):
         origin = request.headers.get("origin")
         if origin and urlparse(origin).netloc != request.headers.get("host"):
             return PlainTextResponse("Cross-site request refused", status_code=403)
+    if tuner and path.startswith(("/o/", "/s/")):       # the built-in tuner's addresses: this machine only, checked there
+        return await call_next(request)
     request.state.user = None
     out = request.state.outside = OUTSIDE in request.headers
     if out and HOME_ONLY.fullmatch(path):
@@ -121,12 +175,14 @@ async def guard(request: Request, call_next):
             return JSONResponse({"detail": "Do this on your phone or computer."}, status_code=403)
         if out:                         # nobody is an admin from outside, whatever their account says
             acct["role"] = "viewer"
+            if HOME_SIGNED.fullmatch(path):
+                return JSONResponse({"detail": "This only works at home."}, status_code=404)
         request.state.user, request.state.role, request.state.acct = acct["username"], acct["role"], acct
     r = await call_next(request)
     r.headers.setdefault("X-Content-Type-Options", "nosniff")
     r.headers.setdefault("Referrer-Policy", "same-origin")
     r.headers.setdefault("X-Frame-Options", "DENY")
-    r.headers.setdefault("Content-Security-Policy", "default-src 'self'; img-src 'self' data: http: https:; media-src 'self' blob:; "
+    r.headers.setdefault("Content-Security-Policy", f"default-src 'self'; script-src 'self' https://www.gstatic.com; img-src 'self' data: http: https:; media-src 'self' blob:{CAST_SRC}; "
                          "worker-src 'self' blob:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'")
     if path.startswith("/api/"):
         r.headers.setdefault("Cache-Control", "no-store")
@@ -164,9 +220,11 @@ def health():
 
 
 @app.post("/api/login")
-def login(request: Request, username: str = Body(max_length=40), password: str = Body(max_length=200)):
+def login(request: Request, username: str = Body(max_length=40), password: str = Body(max_length=200), code: str | None = Body(None, max_length=20)):
     try:
-        token = auth.login(username, password, request.client.host if request.client else "", auth.device(request.headers.get("user-agent", "")), request.state.outside)
+        token = auth.login(username, password, request.client.host if request.client else "", auth.device(request.headers.get("user-agent", "")), request.state.outside, code)
+    except auth.NeedCode as e:
+        return JSONResponse({"detail": str(e), "code": True}, status_code=401)
     except ValueError as e:
         raise HTTPException(401, str(e))
     return signed_in(request, token)
@@ -204,6 +262,10 @@ def lib(request: Request):
                FROM titles t JOIN files f ON f.title_id=t.id AND f.root IN (SELECT 'soon:' || value FROM json_each(?))
                WHERE NOT EXISTS(SELECT 1 FROM files x WHERE x.title_id=t.id AND x.root IN (SELECT value FROM json_each(?)))
                GROUP BY t.id ORDER BY COALESCE(t.home, t.cinema, '9'), t.title COLLATE NOCASE""", (roots, roots))]
+        hide = _hidden(c, request)
+        if hide:
+            titles = [t for t in titles if t["id"] not in hide]
+            soon = [t for t in soon if t["id"] not in hide]
         by_key = {t["key"]: t for t in titles}
         done_films = {p["key"] for p in prog if p["done"] and p["key"].startswith("film:")}
         off = {r["key"]: r["at"] for r in c.execute("SELECT key, at FROM cont_off WHERE username=?", (request.state.user,))}
@@ -229,18 +291,22 @@ def lib(request: Request):
         ids = by_key | {r["key"]: r for r in c.execute("SELECT id, key FROM titles WHERE id IN (SELECT value FROM json_each(?))", (json.dumps([x["id"] for x in soon]),))}
         keys = [r["key"] for r in c.execute("SELECT key FROM watchlist WHERE username=? ORDER BY added DESC, rowid DESC", (request.state.user,))]
         saved = [ids[k]["id"] for k in keys if k in ids]
-        found = discover.items()
+        found = {} if request.state.acct.get("maxage") is not None else discover.items()
         more = [discover.card(found[k]) for k in keys if k not in ids and k in found]      # saved from Discover, not in the library yet
+        n_profiles = c.execute("SELECT count(*) FROM users WHERE parent=?", (request.state.acct["home"],)).fetchone()[0]
+        own_lists = _lists(c, request)
     mine = _own_posters()
     for t in titles:
         k = t.pop("key")
         t["watched"] = k in done_films
         t["poster"] = f"/api/art/{t['id']}/poster" + (f"?v={mine[k]}" if k in mine else "")
-    return {"titles": titles, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "menu": _menu(request.state.user), "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
+    return {"titles": titles, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "lists": own_lists, "menu": _menu(request.state.user), "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
             "scan": library.state if request.state.role == "admin" else {"running": library.state["running"]}, "user": request.state.user, "picture": auth.picture_mark(auth.picture(request.state.user)),
             "names": {k: v["name"] for k, v in settings.get("libs").items()}, "role": request.state.role, "version": VERSION, "url": settings.get("network")["url"] or URL, "most": highest(request),
             "live": request.state.acct["live"] and bool(live.playlist_url()),
-            "record": request.state.acct["record"] and recorder.enabled()}
+            "record": request.state.acct["record"] and recorder.enabled(),
+            "profile": {"name": request.state.acct["profile"], "limit": request.state.acct.get("maxage"), "main": request.state.user.lower() == request.state.acct["home"].lower(),
+                        "others": n_profiles}}
 
 
 def _file(c, fid, request):
@@ -249,8 +315,8 @@ def _file(c, fid, request):
         if not r:
             raise HTTPException(404, "That recording is no longer there.")
         return r
-    f = c.execute("SELECT f.*, t.key, t.title, t.kind FROM files f JOIN titles t ON t.id=f.title_id WHERE f.id=?", (fid,)).fetchone()
-    if not f or f["root"].split(":")[-1] not in request.state.acct["libs"]:        # the same answer either way
+    f = c.execute("SELECT f.*, t.key, t.title, t.kind, t.cert FROM files f JOIN titles t ON t.id=f.title_id WHERE f.id=?", (fid,)).fetchone()
+    if not f or f["root"].split(":")[-1] not in request.state.acct["libs"] or not _age_ok(request, f["cert"]):        # the same answer either way
         raise HTTPException(404, "That file is no longer in the library.")
     if ":" in f["root"]:             # a trailer or another extra
         return dict(f) | {"key": "trailer:" + f["key"], "title": f"{f['title']} ({f['label'].lower()})", "kind": "trailer"}
@@ -263,8 +329,9 @@ def title(tid: int, request: Request):
         t = c.execute("SELECT * FROM titles WHERE id=?", (tid,)).fetchone()
         files = [f for f in c.execute("SELECT * FROM files WHERE title_id=? ORDER BY season, ep, uhd, size DESC", (tid,))
                  if f["root"] in request.state.acct["libs"]]
-        if not t or not files:
+        if not t or not files or not _age_ok(request, t["cert"]):
             raise HTTPException(404, "Not in the library.")
+        hide = _hidden(c, request)
         prog = {(r["season"], r["ep"]): r for r in c.execute("SELECT * FROM progress WHERE username=? AND key=?", (request.state.user, t["key"]))}
         meta = {(r["season"], r["ep"]): r for r in c.execute("SELECT * FROM episodes WHERE key=?", (t["key"],))}
         libs = json.dumps(request.state.acct["libs"])
@@ -275,7 +342,7 @@ def title(tid: int, request: Request):
         like = json.loads(d["similar"]) if d else []
         have = {r["key"]: r["id"] for r in c.execute("""SELECT key, id FROM titles WHERE key IN (SELECT value FROM json_each(?)) AND id<>? AND EXISTS(
                 SELECT 1 FROM files WHERE title_id=titles.id AND root IN (SELECT value FROM json_each(?)))""", (json.dumps(like), tid, libs))}
-    more = {"cast": cast, "extras": [{"id": i, "name": n} for n, i in reversed(extras.items())], "similar": [have[k] for k in like if k in have][:16],
+    more = {"cast": cast, "extras": [{"id": i, "name": n} for n, i in reversed(extras.items())], "similar": [have[k] for k in like if k in have and have[k] not in hide][:16],
             "directors": json.loads(d["directors"]) if d else [], "reviews": json.loads(d["reviews"]) if d else [], "latest": json.loads(d["latest"]) if d else [],
             "scores": json.loads(d["scores"]) if d else {}}
     with db.conn() as c:
@@ -293,6 +360,9 @@ def title(tid: int, request: Request):
                 items[k]["still"] = f"/api/art/{tid}/e{k[0]}x{k[1]}"
         items[k]["files"].append({"id": f["id"], "label": f["label"], "uhd": f["uhd"], "size": f["size"]})
     out = {k: t[k] for k in ("id", "kind", "title", "year", "overview", "rating", "cert", "runtime")}
+    if request.state.role == "admin" and not request.state.acct["tv"]:          # the seasonal rows it's in, to change by hand
+        with db.conn() as c:
+            out["seasons"] = seasonal.of_title(c, t)
     if t["kind"] == "show":
         seasons = {}
         for i in items.values():
@@ -308,7 +378,8 @@ def title(tid: int, request: Request):
         more["next"] = {"season": nxt[1], "ep": nxt[2], "title": nxt[3], "at": nxt[4]} if nxt else None
     ver = _own_posters().get(t["key"])
     return out | more | {"genres": json.loads(t["genres"]), "items": list(items.values()), "poster": f"/api/art/{tid}/poster" + (f"?v={ver}" if ver else ""),
-                         "fanart": f"/api/art/{tid}/fanart", "own_poster": bool(ver)}
+                         "fanart": f"/api/art/{tid}/fanart", "own_poster": bool(ver),
+                         "logo": f"/api/art/{tid}/logo" if os.path.exists(os.path.join(db.DATA, "art", library.art_name(t["key"], "logo")[:-4] + ".png")) else None}
 
 
 @app.get("/api/person")
@@ -318,6 +389,8 @@ def person_page(name: str, request: Request):
         rows = [dict(r) for r in c.execute("""SELECT t.id, p.name, p.role, p.photo FROM people_in p JOIN titles t ON t.key=p.key WHERE p.name=? AND EXISTS(
                 SELECT 1 FROM files WHERE title_id=t.id AND root IN (SELECT value FROM json_each(?))) GROUP BY t.id ORDER BY t.year DESC""",
                                             (name, json.dumps(request.state.acct["libs"])))]
+        hide = _hidden(c, request)
+    rows = [r for r in rows if r["id"] not in hide]
     if not rows:
         raise HTTPException(404, "Nothing with that person in your library.")
     return {"name": rows[0]["name"], "photo": next((r["photo"] for r in rows if r["photo"]), ""), "titles": [{"id": r["id"], "role": r["role"]} for r in rows]}
@@ -325,8 +398,33 @@ def person_page(name: str, request: Request):
 
 def _title(c, tid, request, soon=False):
     roots = request.state.acct["libs"]
-    return c.execute("SELECT key FROM titles WHERE id=? AND EXISTS(SELECT 1 FROM files WHERE title_id=titles.id AND root IN (SELECT value FROM json_each(?)))",
-                     (tid, json.dumps(roots + ["soon:" + r for r in roots] if soon else roots))).fetchone()
+    t = c.execute("SELECT key, cert FROM titles WHERE id=? AND EXISTS(SELECT 1 FROM files WHERE title_id=titles.id AND root IN (SELECT value FROM json_each(?)))",
+                  (tid, json.dumps(roots + ["soon:" + r for r in roots] if soon else roots))).fetchone()
+    return t if t and _age_ok(request, t["cert"]) else None
+
+
+def _age_ok(request, cert):
+    a = request.state.acct
+    return auth.age_ok(cert, a.get("maxage"), a.get("unrated", True))
+
+
+def _hidden(c, request):
+    """Titles above this profile's age limit: left out of everything it sees, and refused if asked for"""
+    if request.state.acct.get("maxage") is None:
+        return set()
+    return {r["id"] for r in c.execute("SELECT id, cert FROM titles") if not _age_ok(request, r["cert"])}
+
+
+def grown_up(request):
+    """Discover, the Calendar and requests show things without an age rating, so a profile with an age limit doesn't get them"""
+    if request.state.acct.get("maxage") is not None:
+        raise HTTPException(403, "That isn't on this profile.")
+
+
+def main_profile(request):
+    """Things that belong to the account: only from its own profile"""
+    if request.state.user.lower() != request.state.acct.get("home", request.state.user).lower():
+        raise HTTPException(403, "Switch to the account's own profile to do that.")
 
 
 # Posters an admin chose by hand. They live apart from the copied ones, so the nightly job never overwrites them.
@@ -375,6 +473,13 @@ def own_poster(tid: int, request: Request, picture: str = Body(embed=True, max_l
 
 @app.get("/api/art/{tid}/{what}")
 def art(tid: int, what: str, request: Request):
+    if what == "logo":
+        with db.conn() as c:
+            t = _title(c, tid, request, soon=True)
+        p = t and os.path.join(db.DATA, "art", library.art_name(t["key"], "logo")[:-4] + ".png")
+        if not p or not os.path.exists(p):
+            raise HTTPException(404)
+        return FileResponse(p, media_type="image/png", headers={"Cache-Control": "private, max-age=86400"})
     if what not in ("poster", "fanart", "wide") and not re.fullmatch(r"s\d{1,4}|e\d{1,4}x\d{1,4}", what):          # s1, s2: a season's own poster
         raise HTTPException(404)
     with db.conn() as c:
@@ -437,7 +542,15 @@ def _best_copy(f, p, quality, caps, track, asked, lang, request):
 
 @app.post("/api/play/{fid}")
 def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str = Body("auto"), audio: int | None = Body(None),
-         hevc: bool = Body(False), hevc10: bool = Body(False), hdr: bool | None = Body(None), dv: bool = Body(False), surround: bool = Body(False), replaces: str | None = Body(None)):
+         hevc: bool = Body(False), hevc10: bool = Body(False), hdr: bool | None = Body(None), dv: bool = Body(False), surround: bool = Body(False), replaces: str | None = Body(None), cast: bool = Body(False), airplay: bool = Body(False), burn: int | None = Body(None, ge=0, le=999)):
+    if why := screen.blocked(request.state.user):          # 0.52: screen time; 403, never 401, so nobody is signed out
+        raise HTTPException(403, why)
+    if not settings.get("audio")["surround"]:       # switched off in Settings > Audio: stereo everywhere
+        surround = False
+    if cast:                    # what every Chromecast can show: H.264 up to 1080p, no HDR, stereo
+        hevc = hevc10 = dv = surround = False
+        hdr = False
+        request.state.cast = True
     with db.conn() as c:
         f = _file(c, fid, request)
     if not os.path.exists(f["path"]):
@@ -446,10 +559,20 @@ def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str 
         mine, p0 = f, media.probe(f)
         caps, lang = {"hevc": hevc, "hevc10": hevc10, "hdr": hdr is not False, "dv": dv, "surround": surround}, request.state.acct["languages"]["audio"]
         track = media.pick_audio(p0["audio"], audio, lang)
-        f, p, quality, use = _best_copy(mine, p0, quality, caps, track, audio is not None, lang, request)
-        s = media.start(request.state.user, f, p, quality, caps, use, start, replaces, request.state.acct["streams"], lang, highest(request), this_device(request))
+        media.chapters(mine, p0)                    # notes picture subtitles too, for files read before they were
+        if burn is not None and burn not in {x["index"] for x in p0["pics"]}:
+            burn = None
+        if burn is None:
+            f, p, quality, use = _best_copy(mine, p0, quality, caps, track, audio is not None, lang, request)
+        else:                                       # the subtitle belongs to this file, so this file it is
+            f, p, use = mine, p0, track["index"] if track else None
+        s = media.start(request.state.user, f, p, quality, caps, use, start, replaces, request.state.acct["streams"], lang, highest(request), this_device(request), burn)
         f = mine            # the place, the subtitles and the sound list all belong to the file that was asked for
         s.label = f["title"] + (f" S{f['season']} E{f['ep']}" if f["kind"] == "show" else "")
+        g = dict(f)          # a recording has no title
+        _played(request, s.label, g.get("title_id"), g.get("season"), g.get("ep"), False, s)
+        if cast or airplay:         # AirPlay: the same video, at an address the Apple TV can fetch itself
+            s.asked, s.cast = mine, secrets.token_urlsafe(24)
     except media.CantPlay as e:
         raise HTTPException(415, str(e))
     except media.Busy as e:
@@ -462,6 +585,10 @@ def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str 
              for x in p0["subs"]]
     want = request.state.acct["languages"]
     first = None if f["kind"] == "trailer" else media.pick_subs(subs, track["lang"] if track else "", want["subs"], want["sublang"])
+    subs += [{"id": f"p{x['index']}", "lang": x["lang"], "forced": x["forced"], "deaf": False, "pic": True,
+              "name": " ".join(filter(None, [x["lang"], x["title"], "(forced)" if x["forced"] else "", "(burned in)"]))} for x in p0.get("pics", [])]
+    if s.burn is not None:
+        first = f"p{s.burn}"
     v = p["video"]
     sheets, intro, credits = previews.known(mine)
     # a device that says whether it shows HDR gets the front page that names the kind of picture
@@ -470,10 +597,40 @@ def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str 
     return {"sid": s.id, "url": f"/hls/{s.id}/{'master' if front else 'index'}.m3u8", "range": kind, "fps": v.get("fps") or 0, "width": v["w"] if s.mode == "copy" else 0, "offset": s.start, "sub": first,
             "size": media.size_of(v) if s.mode == "copy" else min(s.height, media.size_of(v)), "need": media.pace(mine, p0),
             "best": min(media.size_of(p0["video"]), highest(request) or 9999), "sound": media.sound_name(s.audio, s.surround),
-            "previews": sheets, "intro": intro, "credits": credits,
+            "previews": sheets, "intro": intro, "credits": credits, "chapters": media.chapters(mine, p0) if fid > 0 else [],
             "duration": p["duration"], "mode": s.mode,
             "engine": s.engine, "height": s.height, "audio": track["index"] if track else None, "subs": subs,
-            "audios": [{"index": a["index"], "name": " ".join(filter(None, [a["lang"], a["title"], f"{a['ch']} ch"]))} for a in p0["audio"]]}
+            "audios": [{"index": a["index"], "name": " ".join(filter(None, [a["lang"], a["title"], f"{a['ch']} ch"]))} for a in p0["audio"]],
+            "cast": cast_links(s, request) if cast else None, "airplay": airplay_link(s, request) if airplay else None}
+
+
+def airplay_link(s, request):
+    hevc = not s.live and s.mode == "copy" and s.p["video"]["codec"] == "hevc"
+    return f"{cast_links(s, request)['url'][:-len('index.m3u8')]}{'master' if hevc or s.live and s.range else 'index'}.m3u8"
+
+
+def cast_links(s, request):
+    """Where the Chromecast finds this video. Only this one session: it stops working when the video stops."""
+    base = f"{CAST_URL or str(request.base_url).rstrip('/')}/cast/{s.id}/{s.cast}"
+    return {"url": f"{base}/index.m3u8", "subs": f"{base}/subs/", "poster": f"{base}/poster.jpg" if _cast_poster(s) else None}
+
+
+def _cast_poster(s):
+    with db.conn() as c:
+        t = c.execute("SELECT key FROM titles WHERE id=?", (s.asked.get("title_id") or 0,)).fetchone()
+    if not t:
+        return None
+    own = _own_poster(t["key"])
+    p = own if os.path.exists(own) else os.path.join(db.DATA, "art", library.art_name(t["key"], "poster"))
+    return p if os.path.exists(p) else None
+
+
+def _cast_session(sid, key):
+    s = media.sessions.get(sid)
+    if not s or not getattr(s, "cast", None) or not secrets.compare_digest(s.cast, key):
+        raise HTTPException(404)
+    s.remote = True                 # a TV has it now: when it's paused, nothing asks for more for a while
+    return s
 
 
 @app.get("/api/play/{fid}/sheet/{n}")
@@ -488,7 +645,28 @@ def preview_sheet(fid: int, n: int, request: Request):
 
 @app.get("/hls/{sid}/{name}")
 def hls(sid: str, name: str, request: Request):
-    s = media.get(sid, request.state.user)
+    return _hls(media.get(sid, request.state.user), name, request.state.acct["tv"])
+
+
+@app.get("/cast/{sid}/{key}/{name}")
+def cast_hls(sid: str, key: str, name: str):
+    s = _cast_session(sid, key)
+    if name == "poster.jpg":
+        if not (p := _cast_poster(s)):
+            raise HTTPException(404)
+        return FileResponse(p, media_type="image/jpeg")
+    return _hls(s, name, True)
+
+
+@app.get("/cast/{sid}/{key}/subs/{sub}.vtt")
+def cast_subs(sid: str, key: str, sub: str, offset: float = 0):
+    s = _cast_session(sid, key)
+    s.touched = time.time()
+    return _subs(s.asked, sub, offset)
+
+
+def _hls(s, name, steady):
+    """steady: a TV or Chromecast, which wants the longest piece of a copied picture to stay the same"""
     m = re.fullmatch(r"(?:index|master)\.m3u8|init\.mp4|s(\d{5})\.m4s", name)
     if not s or not m:
         raise HTTPException(404)
@@ -496,6 +674,7 @@ def hls(sid: str, name: str, request: Request):
     path = os.path.join(s.dir, name)
     if m[1]:
         s.want = int(m[1])
+        s.fed = time.time()             # 0.52: being watched, for screen time
     try:
         if name == "master.m3u8":
             if s.live and getattr(s, "range", ""):
@@ -508,7 +687,7 @@ def hls(sid: str, name: str, request: Request):
                 with open(path) as f:
                     return f.read()
             text = read()
-            if request.state.acct["tv"] and s.mode == "copy":
+            if steady and s.mode == "copy":
                 # Apple TV wants one longest-piece value that never changes, but in a copied picture it can grow. Say 20
                 # from the start, with plenty listed the first time, because it also sets how often the list is read again.
                 end = time.time() + 5
@@ -534,6 +713,13 @@ def live_allowed(request):
 def live_list(request: Request):
     live_allowed(request)
     return live.channels(request.state.user)
+
+
+@app.get("/api/live/sport")
+def live_sport(request: Request):
+    """0.51: live sport from the guide, for the Sports page and the home page's Live sport today row"""
+    live_allowed(request)
+    return live.sport(request.state.user, request.state.role == "admin")
 
 
 @app.get("/api/live/guide")
@@ -599,17 +785,24 @@ def rule_remove(rid: int, request: Request):
 
 @app.post("/api/live/{cid}/play")
 def live_play(cid: int, request: Request, quality: str = Body("auto"), replaces: str | None = Body(None),
-              audio: int | None = Body(None), surround: bool = Body(False), hdr: bool = Body(False)):
+              audio: int | None = Body(None), surround: bool = Body(False), hdr: bool = Body(False), airplay: bool = Body(False)):
     live_allowed(request)
+    if why := screen.blocked(request.state.user):
+        raise HTTPException(403, why)
+    surround = surround and settings.get("audio")["surround"]
     try:
         s = live.start(request.state.user, cid, quality, replaces, request.state.acct["streams"], audio, surround, request.state.acct["languages"]["audio"], this_device(request), hdr)
+        _played(request, getattr(s, "label", "") or "Live TV", None, None, cid, True, s)
+        if airplay:
+            s.asked, s.cast = {}, secrets.token_urlsafe(24)
     except media.CantPlay as e:
         raise HTTPException(415, str(e))
     except media.Busy as e:
         raise HTTPException(503, str(e))
     v = live.known_video(cid) or {}
     return {"sid": s.id, "url": f"/hls/{s.id}/{'master' if s.range else 'index'}.m3u8", "height": s.height, "engine": s.engine,
-            "range": {"pq": "hdr10", "hlg": "hlg"}.get(s.range), "fps": v.get("fps") or 0, "width": v.get("w") or 0} | s.sounds()
+            "range": {"pq": "hdr10", "hlg": "hlg"}.get(s.range), "fps": v.get("fps") or 0, "width": v.get("w") or 0,
+            "airplay": airplay_link(s, request) if airplay else None} | s.sounds()
 
 
 @app.get("/api/live/{sid}/sound")
@@ -638,7 +831,8 @@ def beat(sid: str, request: Request):
     s = media.get(sid, request.state.user)
     if s:
         s.touched = time.time()
-    return {"alive": bool(s)}
+    st = screen.state(request.state.user)
+    return {"alive": bool(s)} | ({"left": st["left"], "reason": st["reason"]} if st["limited"] else {})
 
 
 @app.post("/api/stop/{sid}")
@@ -670,6 +864,77 @@ def progress(fid: int, request: Request, pos: float = Body(ge=0), dur: float = B
 def _seen(c, request, key):
     """A film that's been watched is done with, so it leaves the watchlist. A show stays until it's taken off."""
     c.execute("DELETE FROM watchlist WHERE username=? AND key=?", (request.state.user, key))
+    downloads.unwant(c, request.state.user, key)
+
+
+def _lists(c, request):
+    """This person's lists, each with the titles in it they can still see"""
+    roots = request.state.acct["libs"]
+    ids = {r["key"]: r["id"] for r in c.execute("SELECT key, id FROM titles WHERE EXISTS(SELECT 1 FROM files WHERE title_id=titles.id AND root IN (SELECT value FROM json_each(?)))", (json.dumps(roots),))}
+    return [{"id": r["id"], "name": r["name"], "items": [ids[k] for k in json.loads(r["keys"]) if k in ids]}
+            for r in c.execute("SELECT * FROM lists WHERE username=? ORDER BY created", (request.state.user,))]
+
+
+def _list(c, request, lid):
+    r = c.execute("SELECT * FROM lists WHERE id=? AND username=?", (lid, request.state.user)).fetchone()
+    if not r:
+        raise HTTPException(404, "That list has gone.")
+    return r
+
+
+@app.get("/api/lists")
+def lists_read(request: Request):
+    with db.conn() as c:
+        return _lists(c, request)
+
+
+@app.post("/api/lists")
+def list_make(request: Request, name: str = Body(embed=True, min_length=1, max_length=60), add: int | None = Body(None, embed=True)):
+    name = " ".join(name.split())
+    with db.conn() as c:
+        if not name:
+            raise HTTPException(400, "Give the list a name.")
+        same = c.execute("SELECT id FROM lists WHERE username=? AND name=? COLLATE NOCASE", (request.state.user, name)).fetchone()
+        if same:                # the same name again: it's that list
+            if add is not None:
+                list_change(same["id"], request, None, add, None, None, False)
+            return {"id": same["id"], "lists": _lists(c, request)}
+        if c.execute("SELECT COUNT(*) FROM lists WHERE username=?", (request.state.user,)).fetchone()[0] >= 50:
+            raise HTTPException(400, "That's 50 lists already. Remove one first.")
+        keys = []
+        if add is not None:
+            t = _title(c, add, request)
+            keys = [t["key"]] if t else []
+        lid = c.execute("INSERT INTO lists(username, name, keys, created) VALUES(?,?,?,?)", (request.state.user, name, json.dumps(keys), time.time_ns() // 1000)).lastrowid
+        return {"id": lid, "lists": _lists(c, request)}
+
+
+@app.post("/api/lists/{lid}")
+def list_change(lid: int, request: Request, name: str | None = Body(None, max_length=60), add: int | None = Body(None), drop: int | None = Body(None),
+                order: list[int] | None = Body(None, max_length=2000), remove: bool = Body(False)):
+    with db.conn() as c:
+        r = _list(c, request, lid)
+        if remove:
+            c.execute("DELETE FROM lists WHERE id=?", (lid,))
+            return {"lists": _lists(c, request)}
+        keys = json.loads(r["keys"])
+        if name is not None and " ".join(name.split()):
+            c.execute("UPDATE lists SET name=? WHERE id=?", (" ".join(name.split()), lid))
+        for tid, on in ((add, True), (drop, False)):
+            if tid is None:
+                continue
+            k = c.execute("SELECT key FROM titles WHERE id=?", (tid,)).fetchone()
+            if on and (t := _title(c, tid, request)) and t["key"] not in keys:
+                keys.insert(0, t["key"])
+            if not on and k and k["key"] in keys:
+                keys.remove(k["key"])
+        if order is not None:           # the titles shown, in their new order; ones that can't be seen keep their place at the end
+            want = [r2["key"] for tid in order if (r2 := c.execute("SELECT key FROM titles WHERE id=?", (tid,)).fetchone()) and r2["key"] in keys]
+            keys = list(dict.fromkeys(want + keys))
+        if len(keys) > 2000:
+            raise HTTPException(400, "A list can hold 2,000 titles.")
+        c.execute("UPDATE lists SET keys=? WHERE id=?", (json.dumps(keys), lid))
+        return {"lists": _lists(c, request)}
 
 
 @app.post("/api/watchlist/{tid}")
@@ -680,6 +945,7 @@ def watchlist(tid: int, request: Request, on: bool = Body(embed=True)):
             raise HTTPException(404, "That's no longer in the library.")
         if on:
             c.execute("INSERT OR IGNORE INTO watchlist VALUES(?,?,?)", (request.state.user, t["key"], int(time.time())))
+            downloads.want(c, request.state.user, t["key"])
         else:
             _seen(c, request, t["key"])
     return {"ok": True}
@@ -695,6 +961,7 @@ def languages(request: Request, audio: str = Body(), subs: str = Body(), sublang
 @app.get("/api/discover")
 def discover_page(request: Request):
     """The latest films and series. Each card says whether it's in this person's library, on their watchlist, or requested."""
+    grown_up(request)
     found = discover.data()
     inrows = {i["key"] for r in found["rows"] for i in r["items"]}
     extra = list({i["key"]: i for i in found.get("calendar", []) if i["key"] not in inrows}.values())      # films and series only on the Calendar
@@ -730,6 +997,7 @@ def own_review(tid: int, request: Request, stars: int = Body(ge=0, le=5), text: 
 @app.get("/api/calendar")
 def calendar(request: Request):
     """What's coming: new episodes of shows in this person's library (from Sonarr), and films and new series from Discover."""
+    grown_up(request)
     libs = json.dumps(request.state.acct["libs"])
     with db.conn() as c:
         have = {r["key"]: dict(r) for r in c.execute("""SELECT id, key, title FROM titles t WHERE EXISTS(
@@ -756,8 +1024,101 @@ def calendar(request: Request):
     return {"items": sorted(out, key=lambda x: x["when"])}
 
 
+@app.get("/api/downloads")
+def downloads_now(request: Request):
+    """What's downloading for the titles this person can see (0.49). by_id for titles here or coming soon, by_key also for
+    things only in Discover, and those only for grown-ups. Empty when the NAS job isn't running (or on a fresh install)."""
+    libs = request.state.acct["libs"]
+    roots = json.dumps(libs)
+    with db.conn() as c:
+        rows = c.execute("""SELECT t.id, t.key, MAX(f.root IN (SELECT value FROM json_each(?))) here FROM titles t JOIN files f ON f.title_id=t.id
+                            AND (f.root IN (SELECT value FROM json_each(?)) OR f.root IN (SELECT 'soon:' || value FROM json_each(?))) GROUP BY t.id""",
+                         (roots, roots, roots)).fetchall()
+        hide = _hidden(c, request)
+    seen = {r["key"]: r for r in rows if r["id"] not in hide}
+    found = downloads.badges(libs, {k for k, r in seen.items() if r["here"]})
+    grown = request.state.acct.get("maxage") is None
+    return {"by_id": {seen[k]["id"]: b for k, b in found.items() if k in seen},
+            "by_key": {k: b for k, b in found.items() if k in seen or grown}, "made": downloads.data()["made"]}
+
+
+@app.get("/api/notices")
+def notices(request: Request):
+    with db.conn() as c:
+        return downloads.notices(c, request.state.user)
+
+
+@app.post("/api/notices/seen")
+def notices_seen(request: Request):
+    with db.conn() as c:
+        downloads.seen(c, request.state.user)
+    return {"ok": True}
+
+
+# ---------- 0.50: "Something's wrong" ----------
+@app.post("/api/report")
+def report_problem(request: Request, file: int = Body(), reason: str = Body(max_length=20), note: str = Body("", max_length=600)):
+    """Anyone, anywhere, kids profiles and TV keys too"""
+    with db.conn() as c:
+        f = _file(c, file, request) if file > 0 else None
+        if not f or f.get("kind") == "trailer" or ":" in f["root"]:
+            raise HTTPException(400, "Only films and episodes in the library can be reported.")
+        u = c.execute("SELECT display FROM users WHERE username=?", (request.state.user,)).fetchone()
+        who = (u and u["display"]) or request.state.user
+        try:
+            rid, first = reports.make(c, request.state.user, who, f, reason, note)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        if first and reason == "noplay":
+            reports.queue_check(c, f["path"])           # "won't play": check the file straight away, for the admin
+    if first:
+        threading.Thread(target=reports.tell_admin, args=(reports.name_of(f["title"], f["season"], f["ep"]), who, reason, note.strip()[:300]), daemon=True).start()
+    return {"ok": True, "id": rid}
+
+
+@app.get("/api/reports/mine/{tid}")
+def my_reports(tid: int, request: Request):
+    with db.conn() as c:
+        t = _title(c, tid, request)
+        return {"items": [r | {"reason": reports.REASONS.get(r["reason"], r["reason"])} for r in reports.mine(c, request.state.user, t["key"])] if t else []}
+
+
+@app.get("/api/settings/reports")
+def reports_list(request: Request):
+    admin(request)
+    with db.conn() as c:
+        return reports.listing(c)
+
+
+@app.post("/api/reports/{rid}/check")
+def reports_check(rid: int, request: Request):
+    admin(request)
+    with db.conn() as c:
+        r = c.execute("SELECT path FROM reports WHERE id=? AND state IN ('open','fixing')", (rid,)).fetchone()
+        if not r:
+            raise HTTPException(404, "That report has already been dealt with.")
+        if not os.path.exists(r["path"]):
+            raise HTTPException(400, "That file isn't there any more.")
+        reports.queue_check(c, r["path"])
+    return {"ok": True}
+
+
+@app.post("/api/reports/{rid}/act")
+def reports_act(rid: int, request: Request, what: str = Body(max_length=10), reply: str = Body("", max_length=600)):
+    admin(request)
+    with db.conn() as c:
+        try:
+            reports.act(c, rid, what, reply)
+        except LookupError:
+            raise HTTPException(404, "That report isn't there any more.") from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+    return {"ok": True}
+
+
 @app.get("/api/discover/art/{name}")
-def discover_art(name: str):
+def discover_art(name: str, request: Request):
+    grown_up(request)
     p = discover.art_path(name)
     if not p or not os.path.isfile(p):
         raise HTTPException(404)
@@ -766,13 +1127,16 @@ def discover_art(name: str):
 
 @app.post("/api/discover/watchlist")
 def discover_watchlist(request: Request, key: str = Body(max_length=40), on: bool = Body()):
+    grown_up(request)
     if key not in discover.items():
         raise HTTPException(404, "That's no longer in Discover.")
     with db.conn() as c:
         if on:
             c.execute("INSERT OR IGNORE INTO watchlist VALUES(?,?,?)", (request.state.user, key, int(time.time())))
+            downloads.want(c, request.state.user, key, discover.items()[key]["title"])
         else:
             c.execute("DELETE FROM watchlist WHERE username=? AND key=?", (request.state.user, key))
+            downloads.unwant(c, request.state.user, key)
     return {"ok": True}
 
 
@@ -785,6 +1149,7 @@ def discover_request(request: Request, key: str = Body(embed=True, max_length=40
         raise HTTPException(404, "That's no longer in Discover.")
     with db.conn() as c:
         r = discover.request(c, request.state.user, i)
+        downloads.want(c, request.state.user, i["key"], i["title"])
     return {"state": r["state"], "said": discover.STATES[r["state"]]}
 
 
@@ -843,6 +1208,13 @@ def subs(fid: int, sub: str, request: Request, offset: float = 0):
         raise HTTPException(404)
     with db.conn() as c:
         f = _file(c, fid, request)
+    return _subs(f, sub, offset)
+
+
+def _subs(f, sub, offset):
+    m = re.fullmatch(r"([fe])(\d{1,4})", sub)
+    if not m:
+        raise HTTPException(404)
     n = int(m[2])
     if m[1] == "f":
         found = media.sidecars(f["path"])
@@ -862,12 +1234,288 @@ def subs(fid: int, sub: str, request: Request, offset: float = 0):
     return Response(media.to_vtt(text, offset), media_type="text/vtt")
 
 
+# ---- My profile: your watch history, your reviews and some totals ----
+@app.get("/api/me")
+def my_profile(request: Request):
+    me, roots = request.state.user, json.dumps(request.state.acct["libs"])
+    with db.conn() as c:
+        hide = _hidden(c, request)
+        mine = {r["key"]: dict(r) for r in c.execute("""SELECT t.id, t.key, t.kind, t.title, t.year, t.genres, t.runtime FROM titles t WHERE EXISTS(
+                SELECT 1 FROM files f WHERE f.title_id=t.id AND f.root IN (SELECT value FROM json_each(?)))""", (roots,)) if r["id"] not in hide}
+        rows = c.execute("""SELECT p.*, e.title ep_title FROM progress p LEFT JOIN episodes e ON e.key=p.key AND e.season=p.season AND e.ep=p.ep
+                            WHERE p.username=? AND (p.done OR p.pos>=30) ORDER BY p.updated DESC""", (me,)).fetchall()
+        reviews = c.execute("SELECT * FROM own_reviews WHERE username=? ORDER BY at DESC", (me,)).fetchall()
+        since = (c.execute("SELECT created FROM users WHERE username=?", (me,)).fetchone() or {"created": 0})["created"]
+    history, films, eps, secs, genres = [], set(), 0, 0.0, {}
+    for r in rows:
+        t = mine.get(r["key"])
+        if not t:
+            continue                    # recordings, and anything not in this person's libraries any more
+        history.append({"id": t["id"], "kind": t["kind"], "title": t["title"], "year": t["year"], "season": r["season"], "ep": r["ep"],
+                        "ep_title": r["ep_title"] or "", "pos": r["pos"], "dur": r["dur"], "done": bool(r["done"]), "at": r["updated"]})
+        secs += r["dur"] if r["done"] else r["pos"]
+        if r["done"]:
+            if t["kind"] == "film":
+                films.add(t["key"])
+            else:
+                eps += 1
+            if t["key"] not in genres.get("_seen", set()):
+                genres.setdefault("_seen", set()).add(t["key"])
+                for g in json.loads(t["genres"]):
+                    genres[g] = genres.get(g, 0) + 1
+    genres.pop("_seen", None)
+    return {"since": since, "history": history,
+            "reviews": [{"id": mine[r["key"]]["id"], "title": mine[r["key"]]["title"], "year": mine[r["key"]]["year"], "kind": mine[r["key"]]["kind"],
+                         "stars": r["stars"], "text": r["text"], "at": r["at"]} for r in reviews if r["key"] in mine],
+            "stats": {"films": len(films), "episodes": eps, "hours": round(secs / 3600), "genres": [g for g, _ in sorted(genres.items(), key=lambda x: -x[1])[:3]]}}
+
+
+# ---- your own account ----
+def _plex_of(request):
+    with db.conn() as c:
+        return c.execute("SELECT plex, plex_at FROM users WHERE username=?", (request.state.user,)).fetchone()
+
+
+@app.get("/api/account/plex")
+def account_plex(request: Request):
+    """Whether this person follows a Plex user (an admin chooses which), and when it last caught up"""
+    r = _plex_of(request)
+    if r["plex"] is None or not plex.available():
+        return {"linked": None}
+    try:
+        name = plex.people().get(r["plex"], {}).get("name") or "your Plex user"
+    except ValueError:
+        name = "your Plex user"
+    return {"linked": name, "at": r["plex_at"]}
+
+
+@app.post("/api/account/plex")
+def account_plex_bring(request: Request):
+    """Only ever the Plex user an admin linked: nobody can pick someone else's history"""
+    r = _plex_of(request)
+    if r["plex"] is None:
+        raise HTTPException(400, "Your account isn't linked to Plex. Ask an admin.")
+    return {"added": _try(plex.bring, request.state.user, r["plex"], None, r["plex_at"])}
+
+
+@app.get("/api/account/devices")
+def account_devices(request: Request):
+    main_profile(request)
+    return auth.own_devices(request.state.acct["home"], request.state.token)
+
+
+@app.post("/api/account/devices/{rid}/remove")
+def account_device_remove(rid: int, request: Request):
+    main_profile(request)
+    _try(auth.own_device_remove, request.state.acct["home"], rid, request.state.token)
+    return {"ok": True}
+
+
+# ---- profiles ----
+@app.get("/api/profiles")
+def profile_list(request: Request):
+    a = request.state.acct
+    ps = auth.profiles(a["home"])
+    for p in ps:
+        if not p["main"] and (st := screen.state(p["name"]))["limited"]:
+            p["today"] = {"used": st["used"], "left": st["left"]}
+    return {"profiles": ps, "current": request.state.user, "main": request.state.user.lower() == a["home"].lower(), "ages": auth.AGES}
+
+
+@app.post("/api/profiles/switch")
+def profile_switch(request: Request, name: str = Body(max_length=80), pin: str = Body("", max_length=10)):
+    who = _try(auth.switch, request.state.token, name, pin, request.client.host if request.client else "")
+    return {"ok": True, "name": who}
+
+
+@app.post("/api/profiles")
+def profile_add(request: Request, display: str = Body(max_length=60), maxage: int | None = Body(None), unrated: bool = Body(False),
+                live: bool = Body(False), pin: str = Body("", max_length=10)):
+    main_profile(request)
+    if request.state.acct["tv"]:
+        raise HTTPException(403, "Do this on your phone or computer.")
+    return {"name": _try(auth.add_profile, request.state.acct["home"], display, maxage, unrated, live, pin)}
+
+
+@app.post("/api/profiles/{name}")
+def profile_change(name: str, request: Request, display: str | None = Body(None, max_length=60), maxage: int | None = Body(None), nolimit: bool = Body(False),
+                   unrated: bool | None = Body(None), live: bool | None = Body(None), pin: str | None = Body(None, max_length=10)):
+    main_profile(request)
+    if request.state.acct["tv"]:
+        raise HTTPException(403, "Do this on your phone or computer.")
+    _try(auth.change_profile, request.state.acct["home"], name, display, maxage, unrated, live, pin, nolimit)
+    return {"ok": True}
+
+
+# ---- 0.52: Movie night ----
+@app.get("/api/nights")
+def nights_list(request: Request):
+    with db.conn() as c:
+        genres = sorted({g for r in c.execute("SELECT genres FROM titles WHERE kind='film'") for g in json.loads(r["genres"] or "[]")})
+        return {"mine": nights.mine(c, request.state.user), "genres": genres,
+                "choices": nights.choices(c, request.state.acct.get("home") or request.state.user, request.state.role == "admin")}
+
+
+@app.post("/api/nights")
+def nights_make(request: Request, people: list[str] = Body(max_length=30), genre: str = Body("", max_length=40), most: int = Body(0, ge=0, le=600)):
+    with db.conn() as c:
+        try:
+            return {"id": nights.make(c, request.state.user, request.state.acct.get("home") or request.state.user, request.state.role == "admin", people, genre, most)}
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
+
+@app.get("/api/nights/{nid}")
+def nights_show(nid: str, request: Request):
+    with db.conn() as c:
+        try:
+            return nights.show(c, nid, request.state.user)
+        except LookupError:
+            raise HTTPException(404, "That movie night has finished, or it isn't yours.") from None
+
+
+@app.post("/api/nights/{nid}/vote")
+def nights_vote(nid: str, request: Request, title: int = Body(), yes: bool = Body()):
+    with db.conn() as c:
+        try:
+            nights.vote(c, nid, request.state.user, title, yes)
+        except LookupError:
+            raise HTTPException(404, "That movie night has finished, or it isn't yours.") from None
+    return {"ok": True}
+
+
+# ---- 0.52: screen time ----
+@app.get("/api/screen")
+def screen_now(request: Request):
+    return screen.state(request.state.user) | {"pin": bool(_home_has_pin(request.state.acct.get("home") or request.state.user))}
+
+
+def _home_has_pin(home):
+    with db.conn() as c:
+        r = c.execute("SELECT pin FROM users WHERE username=? AND parent IS NULL", (home,)).fetchone()
+    return bool(r and r["pin"])
+
+
+@app.post("/api/screen/more")
+def screen_more_pin(request: Request, pin: str = Body(max_length=10, embed=True)):
+    """On the child's own screen: a grown-up types the account's PIN for 30 more minutes"""
+    if request.state.acct["tv"]:
+        raise HTTPException(403, "Do this on your phone or computer.")
+    home = request.state.acct.get("home") or request.state.user
+    if request.state.user.lower() == home.lower():
+        raise HTTPException(400, "This profile has no screen time limit.")
+    _try(auth.home_pin_ok, home, pin)
+    screen.more(request.state.user)
+    return screen.state(request.state.user)
+
+
+@app.post("/api/profiles/{name}/screen")
+def profile_screen(name: str, request: Request, weekday: int | None = Body(None), weekend: int | None = Body(None),
+                   bed_from: str = Body("", max_length=5), bed_to: str = Body("", max_length=5)):
+    main_profile(request)
+    if request.state.acct["tv"]:
+        raise HTTPException(403, "Do this on your phone or computer.")
+    home = request.state.acct["home"]
+    with db.conn() as c:
+        r = c.execute("SELECT parent FROM users WHERE username=? AND parent=?", (name, home)).fetchone()
+        if not r:
+            raise HTTPException(400, "Screen time is for the profiles inside your account, not the account itself.")
+        if (weekday is not None or weekend is not None or bed_from) and not _home_has_pin(home):
+            raise HTTPException(400, "Give your own profile a PIN first (Who's watching), or this profile could switch to yours when its time is up.")
+        try:
+            screen.set_limits(c, name, weekday, weekend, bed_from, bed_to)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+    return {"ok": True}
+
+
+@app.post("/api/profiles/{name}/more")
+def profile_more(name: str, request: Request):
+    """The parent, signed in on their own profile: 30 more minutes today, no PIN needed"""
+    main_profile(request)
+    if request.state.acct["tv"]:
+        raise HTTPException(403, "Do this on your phone or computer.")
+    with db.conn() as c:
+        if not c.execute("SELECT 1 FROM users WHERE username=? AND parent=?", (name, request.state.acct["home"])).fetchone():
+            raise HTTPException(404, "That profile isn't there any more.")
+    screen.more(name)
+    return screen.state(name)
+
+
+@app.post("/api/profiles/{name}/delete")
+def profile_delete(name: str, request: Request):
+    main_profile(request)
+    if request.state.acct["tv"]:
+        raise HTTPException(403, "Do this on your phone or computer.")
+    _try(auth.remove_profile, request.state.acct["home"], name)
+    return {"ok": True}
+
+
 # ---- people ----
 def _try(fn, *a, code=400):
     try:
         return fn(*a)
     except ValueError as e:
         raise HTTPException(code, str(e))
+
+
+# ---------- 0.53: first-run setup (only while there are no accounts) and Radarr/Sonarr connections ----------
+@app.get("/api/setup")
+def setup_needed():
+    return {"needed": setup.needed() and bool(setup.CODE)}
+
+
+@app.post("/api/setup/admin")
+def setup_admin(request: Request, code: str = Body(max_length=20), username: str = Body(max_length=40), password: str = Body(max_length=200)):
+    try:
+        token = setup.make_admin(code, username, password)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return signed_in(request, token)
+
+
+@app.get("/api/setup/folders")
+def setup_folders(request: Request):
+    admin(request)
+    return setup.folders()
+
+
+@app.post("/api/setup/folders")
+def setup_folders_save(request: Request, pick: dict = Body(embed=True)):
+    admin(request)
+    _try(setup.use_folders, pick)
+    threading.Thread(target=library.scan, daemon=True).start()
+    return {"ok": True}
+
+
+@app.get("/api/settings/arrs")
+def arrs_get(request: Request):
+    admin(request)
+    return arrs.status()
+
+
+@app.post("/api/settings/arrs")
+def arrs_save(request: Request, change: dict = Body(embed=True)):
+    admin(request)
+    try:
+        return arrs.save(change)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/settings/arrs/test")
+def arrs_test(request: Request, kind: str = Body(max_length=10), url: str = Body(max_length=300), key: str = Body("", max_length=100)):
+    admin(request)
+    try:
+        return arrs.test(kind, url, key)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/api/invite/check")
@@ -888,8 +1536,39 @@ def invite_accept(request: Request, token: str = Body(max_length=100), username:
 
 @app.post("/api/account/password")
 def own_password(request: Request, current: str = Body(max_length=200), new: str = Body(max_length=200)):
+    main_profile(request)
     _try(auth.verify, request.state.user, current, request.client.host if request.client else "", request.state.outside)
     _try(auth.set_password, request.state.user, new, request.cookies.get(auth.COOKIE))
+    return {"ok": True}
+
+
+@app.get("/api/account/twostep")
+def own_twostep(request: Request):
+    main_profile(request)
+    return auth.twostep_state(request.state.user) | {"away": CAST_URL}
+
+
+@app.post("/api/account/twostep")
+def own_twostep_change(request: Request, current: str = Body(max_length=200), on: bool = Body(), secret: str | None = Body(None, max_length=64), code: str | None = Body(None, max_length=20)):
+    """Turning it on needs the password and a code from the app, so a mistyped key can't lock anyone out. Turning it off needs the password."""
+    main_profile(request)
+    _try(auth.verify, request.state.user, current, request.client.host if request.client else "", request.state.outside)
+    if not on:
+        auth.twostep_off(request.state.user)
+        return auth.twostep_state(request.state.user)
+    if not secret:
+        s = auth.twostep_start()
+        link = f"otpauth://totp/Tellynest:{quote(request.state.user)}?secret={s}&issuer=Tellynest"
+        return {"secret": s, "link": link, "qr": qr.qr_svg(link, scale=5)}
+    codes = _try(auth.twostep_on, request.state.user, secret, code or "")
+    return auth.twostep_state(request.state.user) | {"codes": codes}
+
+
+@app.post("/api/people/{name}/twostep-off")
+def person_twostep_off(name: str, request: Request):
+    """For someone who's lost their phone and their backup codes"""
+    admin(request)
+    auth.twostep_off(name)
     return {"ok": True}
 
 
@@ -901,7 +1580,7 @@ def own_picture(request: Request):
     return Response(base64.b64decode(data), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
-MENU = ("home", "discover", "calendar", "watchlist", "films", "shows", "sports", "live", "recordings")
+MENU = ("home", "discover", "calendar", "watchlist", "films", "shows", "sports", "live", "recordings", "night")
 
 
 def _menu(user):
@@ -913,15 +1592,126 @@ def _menu(user):
     except ValueError:
         m = {}
     order = [x for x in m.get("order", []) if x in MENU]
-    return {"order": order + [x for x in MENU if x not in order], "hidden": [x for x in m.get("hidden", []) if x in MENU and x != "home"]}
+    rows = m.get("rows") if isinstance(m.get("rows"), dict) else {}
+    rorder = [x for x in rows.get("order", []) if x in ROWS]
+    if rorder and "season" not in rorder:        # added in 0.48: for people who had already moved their rows, after Continue watching
+        rorder.insert(rorder.index("continue") + 1 if "continue" in rorder else 0, "season")
+    if rorder and "night" not in rorder:         # added in 0.52: after the seasonal row
+        rorder.insert(rorder.index("season") + 1, "night")
+    if rorder and "sport" not in rorder:         # added in 0.51: after On now
+        rorder.insert(rorder.index("onnow") + 1 if "onnow" in rorder else len(rorder), "sport")
+    return {"order": order + [x for x in MENU if x not in order], "hidden": [x for x in m.get("hidden", []) if x in MENU and x != "home"],
+            "rows": {"order": rorder + [x for x in ROWS if x not in rorder], "hidden": [x for x in rows.get("hidden", []) if x in ROWS]},
+            "look": _look(m.get("look"))}
+
+
+# how Tellynest looks for each person: the first choice of each is the usual one
+LOOK = {"theme": ("dark", "light", "black"), "accent": ("#f0a63a", "#a594ff", "#3fd0b6", "#ff8a7a", "#6cb4ff", "#ff8fc8"),
+        "posters": ("medium", "small", "large"), "text": ("normal", "large", "xlarge"), "subs": ("box", "shadow", "plain"),
+        "calm": (False, True), "icons": (True, False), "ratings": (True, False)}
+
+
+def _look(x):
+    x = x if isinstance(x, dict) else {}
+    return {k: x[k] if x.get(k) in v and type(x.get(k)) is type(v[0]) else v[0] for k, v in LOOK.items()}
+
+
+# the rows on the home page, in their usual order; each person can move and hide them
+ROWS = ("banner", "continue", "season", "night", "because", "watchlist", "onnow", "sport", "newfilms", "newtv", "soon", "rated", "genres")
+
+
+def _menu_save(user, **part):
+    with db.conn() as c:
+        r = c.execute("SELECT value FROM menus WHERE username=?", (user,)).fetchone()
+        try:
+            m = json.loads(r["value"]) if r else {}
+        except ValueError:
+            m = {}
+        c.execute("INSERT OR REPLACE INTO menus VALUES(?,?)", (user, json.dumps((m if isinstance(m, dict) else {}) | part)))
+
+
+@app.post("/api/account/home")
+def own_home_rows(request: Request, order: list[str] = Body(max_length=20), hidden: list[str] = Body(max_length=20)):
+    if any(x not in ROWS for x in order + hidden):
+        raise HTTPException(400, "Unknown row.")
+    _menu_save(request.state.user, rows={"order": list(dict.fromkeys(order)), "hidden": sorted(set(hidden))})
+    return _menu(request.state.user)
+
+
+@app.post("/api/account/look")
+def own_look(request: Request, look: dict = Body(embed=True)):
+    if len(look) > 20 or any(k not in LOOK or look[k] not in LOOK[k] or type(look[k]) is not type(LOOK[k][0]) for k in look):
+        raise HTTPException(400, "Unknown choice.")
+    _menu_save(request.state.user, look=_look(look))
+    return _menu(request.state.user)
+
+
+@app.get("/api/home/season")
+def season_rows(request: Request, day: str | None = None):
+    """The seasonal rows, when it's the season. An admin can look at another day to check what a season will show."""
+    on = None
+    if day and request.state.role == "admin":
+        try:
+            on = datetime.date.fromisoformat(day)
+        except ValueError:
+            raise HTTPException(400, "A date like 2027-04-01, please.")
+    s = seasonal.now(on)
+    if not s:
+        return {"season": None}
+    roots = json.dumps(request.state.acct["libs"])
+    with db.conn() as c:
+        hide = _hidden(c, request)
+        see = {r["id"] for r in c.execute("SELECT id FROM titles t WHERE EXISTS(SELECT 1 FROM files f WHERE f.title_id=t.id AND f.root IN (SELECT value FROM json_each(?)))", (roots,))} - hide
+        films, eps = seasonal.films(c, s, see), seasonal.episodes(c, s, see)
+    name, epname = seasonal.ROWS[s]
+    return {"season": s, "name": name, "films": films, "episodes_name": epname, "episodes": eps}
+
+
+@app.post("/api/title/{tid}/season")
+def season_pick(tid: int, request: Request, season: str = Body(), on: bool | None = Body(None)):
+    """An admin puts a title in a season or takes it out; on=None goes back to the rules"""
+    admin(request)
+    main_profile(request)
+    if season not in seasonal.ORDER:
+        raise HTTPException(400, "Unknown season.")
+    with db.conn() as c:
+        t = c.execute("SELECT * FROM titles WHERE id=?", (tid,)).fetchone()
+        if not t:
+            raise HTTPException(404, "Not in the library.")
+        if on is None:
+            c.execute("DELETE FROM season_picks WHERE key=? AND season=?", (t["key"], season))
+        else:
+            c.execute("INSERT OR REPLACE INTO season_picks VALUES(?,?,?)", (t["key"], season, int(on)))
+        return {"seasons": seasonal.of_title(c, t)}
+
+
+@app.get("/api/home/because")
+def because_you_watched(request: Request):
+    """Up to two rows of titles like the last things this person finished, that they haven't seen"""
+    me, roots = request.state.user, json.dumps(request.state.acct["libs"])
+    with db.conn() as c:
+        hide = _hidden(c, request)
+        have = {r["key"]: (r["id"], r["title"]) for r in c.execute("""SELECT id, key, title FROM titles t WHERE EXISTS(
+                SELECT 1 FROM files f WHERE f.title_id=t.id AND f.root IN (SELECT value FROM json_each(?)))""", (roots,)) if r["id"] not in hide}
+        seen = {r["key"] for r in c.execute("SELECT DISTINCT key FROM progress WHERE username=? AND (done OR pos>=30)", (me,))}
+        out = []
+        for r in c.execute("SELECT key, MAX(updated) at FROM progress WHERE username=? AND done=1 GROUP BY key ORDER BY at DESC LIMIT 15", (me,)):
+            d = c.execute("SELECT similar FROM details WHERE key=?", (r["key"],)).fetchone()
+            if r["key"] not in have or not d:
+                continue
+            like = [have[k][0] for k in dict.fromkeys(json.loads(d["similar"])) if k in have and k != r["key"] and k not in seen]
+            if len(like) >= 4:
+                out.append({"id": have[r["key"]][0], "title": have[r["key"]][1], "items": like[:20]})
+            if len(out) == 2:
+                break
+    return out
 
 
 @app.post("/api/account/menu")
 def own_menu(request: Request, order: list[str] = Body(max_length=20), hidden: list[str] = Body(max_length=20)):
     if any(x not in MENU for x in order + hidden):
         raise HTTPException(400, "Unknown menu item.")
-    with db.conn() as c:
-        c.execute("INSERT OR REPLACE INTO menus VALUES(?,?)", (request.state.user, json.dumps({"order": list(dict.fromkeys(order)), "hidden": sorted(set(hidden) - {"home"})})))
+    _menu_save(request.state.user, order=list(dict.fromkeys(order)), hidden=sorted(set(hidden) - {"home"}))
     return _menu(request.state.user)
 
 
@@ -1014,6 +1804,66 @@ def invite_delete(iid: int, request: Request):
 
 
 # ---- settings ----
+def _played(request, what, tid, season, ep, live_, s):
+    """Remember a sitting for Activity. Seeking or changing the sound starts a new stream, so the same thing within 3 hours is the same sitting."""
+    try:
+        now = int(time.time())
+        with db.conn() as c:
+            r = c.execute("""SELECT rowid FROM plays WHERE username=? AND what=? AND last>? ORDER BY last DESC LIMIT 1""", (request.state.user, what, now - 3 * 3600)).fetchone()
+            if r:
+                c.execute("UPDATE plays SET last=?, mode=?, height=? WHERE rowid=?", (now, s.mode or "", s.height or 0, r["rowid"]))
+            else:
+                c.execute("INSERT INTO plays VALUES(?,?,?,?,?,?,?,?,?,?,?)", (now, now, request.state.user, what, tid, season, ep, int(live_), auth.device_label(request.state.token), s.mode or "", s.height or 0))
+                c.execute("DELETE FROM plays WHERE at<?", (now - 90 * 86400,))
+    except Exception:
+        logging.getLogger("tellynest").exception("activity")         # never stops anything playing
+
+
+@app.get("/api/settings/activity")
+def settings_activity(request: Request):
+    admin(request)
+    with db.conn() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM plays ORDER BY last DESC, rowid DESC LIMIT 300")]
+        since = int(time.time()) - 30 * 86400
+        people = [dict(r) for r in c.execute("""SELECT username, COUNT(*) plays, SUM(last-at) secs, SUM(live) live, SUM(mode='copy') direct FROM plays WHERE at>? GROUP BY username ORDER BY plays DESC""", (since,))]
+        names = {r["username"].lower(): (f"{r['parent']} › {r['display']}" if r["parent"] else r["username"]) for r in c.execute("SELECT username, parent, display FROM users")}
+    for r in rows + people:
+        r["who"] = names.get(r["username"].lower(), r["username"])
+    return {"now": watching_now(), "plays": rows, "people": people}
+
+
+@app.get("/api/settings/health")
+def settings_health(request: Request):
+    """Gaps in seasons, the same thing more than once, and titles without a picture"""
+    admin(request)
+    gaps, dupes, nopic = [], [], []
+    with db.conn() as c:
+        titles = {r["id"]: dict(r) for r in c.execute("SELECT id, key, kind, title, year FROM titles")}
+        eps, copies = {}, {}
+        for f in c.execute("SELECT title_id, root, season, ep, ep_end, path, size, label FROM files WHERE root NOT LIKE '%:%'"):
+            t = titles.get(f["title_id"])
+            if not t:
+                continue
+            if t["kind"] == "show" and f["root"] != "sports" and f["season"] and f["ep"]:          # a league's events aren't numbered without gaps
+                eps.setdefault((t["id"], f["season"]), set()).update(range(f["ep"], max(f["ep"], f["ep_end"] or 0) + 1))
+            copies.setdefault((t["id"], f["root"], f["season"] or 0, f["ep"] or 0), []).append({"path": f["path"].rsplit("/", 1)[-1], "size": f["size"], "label": f["label"]})
+    for (tid, season), have in sorted(eps.items(), key=lambda x: (titles[x[0][0]]["title"].lower(), x[0][1])):
+        missing = sorted(set(range(min(have), max(have) + 1)) - have)          # only between ones that are here: early episodes may never have been kept
+        if missing:
+            gaps.append({"id": tid, "title": titles[tid]["title"], "season": season, "missing": missing[:40], "count": len(missing)})
+    for (tid, root, season, ep), l in copies.items():
+        if len(l) > 1:
+            dupes.append({"id": tid, "title": titles[tid]["title"], "season": season or None, "ep": ep or None, "files": l})
+    art = set(os.listdir(os.path.join(db.DATA, "art"))) if os.path.isdir(os.path.join(db.DATA, "art")) else set()
+    own = set(os.listdir(os.path.join(db.DATA, "art", "custom"))) if os.path.isdir(os.path.join(db.DATA, "art", "custom")) else set()
+    for t in titles.values():
+        n = library.art_name(t["key"], "poster")
+        if n not in art and n not in own:
+            nopic.append({"id": t["id"], "title": t["title"], "year": t["year"]})
+    dupes.sort(key=lambda d: d["title"].lower())
+    return {"gaps": gaps, "dupes": dupes, "nopic": sorted(nopic, key=lambda t: t["title"].lower())}
+
+
 def watching_now():
     return [{"sid": s.id, "user": s.user, "what": s.label, "live": s.live, "mode": s.mode, "engine": s.engine, "height": s.height, "began": int(s.began)}
             for s in list(media.sessions.values())]
@@ -1057,7 +1907,47 @@ def dashboard(request: Request):
     return {"watching": watching_now(), "gpu": graphics(), "libs": libs, "people": people, "free": shutil.disk_usage(library.MEDIA).free, "scan": library.state,
             "live": {"channels": channels, "last": live.state["last"]} if live.playlist_url() else None, "recordings": rec, "next": dict(soon) if soon else None,
             "errors": errors, "problems": list(problems)[::-1][:10], "backup": made[0] if made else None, "version": VERSION, "started": STARTED,
-            "load": round(os.getloadavg()[0] / (os.cpu_count() or 1) * 100)}
+            "load": round(os.getloadavg()[0] / (os.cpu_count() or 1) * 100), "ldoctor": ldoctor.summary()}
+
+
+@app.get("/api/settings/ldoctor")
+def settings_ldoctor(request: Request):
+    admin(request)
+    s = ldoctor.saved()
+    return {"paired": bool(s.get("token")), "url": s.get("url"), "server": s.get("server"), "summary": ldoctor.summary(fresh=True)}
+
+
+@app.post("/api/settings/ldoctor")
+def settings_ldoctor_pair(request: Request, url: str = Body(max_length=300), code: str = Body(max_length=40)):
+    admin(request)
+    return _try(ldoctor.pair, url, code)
+
+
+@app.get("/api/settings/alerts")
+def settings_alerts(request: Request):
+    admin(request)
+    s = alerts.saved()
+    return {"url": s.get("url"), "on": bool(s.get("token"))}
+
+
+@app.post("/api/settings/alerts")
+def settings_alerts_save(request: Request, url: str = Body(""), token: str = Body("", max_length=200), test: bool = Body(False), off: bool = Body(False)):
+    admin(request)
+    if off:
+        alerts.forget()
+        return {"on": False}
+    if url:
+        _try(alerts.save, url, token)
+    if test:
+        _try(alerts.send, "Tellynest", "This is a test. Problems with recordings, backups, scans and live TV will show up here.", 5)
+    return {"on": True}
+
+
+@app.post("/api/settings/ldoctor/unlink")
+def settings_ldoctor_unlink(request: Request):
+    admin(request)
+    ldoctor.unlink()
+    return {"ok": True}
 
 
 @app.get("/api/settings")
@@ -1066,7 +1956,8 @@ def settings_read(request: Request):
     with db.conn() as c:
         _, done, all_ = previews.work()
         return {"previews": {"on": settings.get("previews", c), "done": done, "all": all_, "doing": previews.state["doing"]}, "libs": lib_rows(c), "scan_hours": settings.get("scan_hours", c), "backup": settings.get("backup", c), "scan": library.state, "backups": backup.listing(),
-                "convert": settings.get("convert", c), "gpu": (graphics() or {}).get("name")}
+                "convert": settings.get("convert", c), "gpu": (graphics() or {}).get("name"), "audio": settings.get("audio", c), "plex_sync": settings.get("plex_sync", c),
+                "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()]}
 
 
 @app.get("/api/settings/plex")
@@ -1074,7 +1965,29 @@ def settings_plex(request: Request):
     admin(request)
     if not plex.available():
         return {"people": None, "accounts": []}
-    return _try(plex.listing) | {"accounts": [p["username"] for p in auth.people()], "invited": [i["plex"] for i in auth.invites() if i["plex"] is not None]}
+    with db.conn() as c:
+        links = [{"username": r["username"], "label": f"{r['parent']} › {r['display']}" if r["parent"] else r["username"], "plex": r["plex"], "at": r["plex_at"]}
+                 for r in c.execute("SELECT username, parent, display, plex, plex_at FROM users ORDER BY COALESCE(parent, username) COLLATE NOCASE, parent IS NOT NULL, display")]
+    return _try(plex.listing) | {"accounts": [p["username"] for p in auth.people()], "links": links, "sync": settings.get("plex_sync"),
+                                 "invited": [i["plex"] for i in auth.invites() if i["plex"] is not None]}
+
+
+@app.post("/api/settings/plex/link")
+def settings_plex_link(request: Request, username: str = Body(max_length=80), plex_user: int | None = Body(None)):
+    """Which Plex user an account or profile follows. Linking brings their history over straight away."""
+    admin(request)
+    _try(plex.link, username, plex_user)
+    if plex_user is None:
+        return {"added": 0}
+    backup.make()
+    return {"added": _try(plex.bring, username, plex_user)}
+
+
+@app.post("/api/settings/plex/sync")
+def settings_plex_sync(request: Request):
+    admin(request)
+    done = _try(plex.sync_all)
+    return {"people": len(done), "changed": sum(done.values())}
 
 
 @app.post("/api/settings/plex")
@@ -1090,7 +2003,7 @@ def settings_live(request: Request):
     admin(request)
     url = live.playlist_url()
     return {"address": live.clean(url) if url else None, "last": live.state["last"], "error": live.state["error"], "channels": live.every_channel() if url else [],
-            "dvr": settings.get("dvr"), "streams": settings.get("streams"), "records": recorder.enabled()}
+            "dvr": settings.get("dvr"), "streams": settings.get("streams"), "records": recorder.enabled(), "builtin": live.builtin(), "addon": tuner is not None}
 
 
 @app.post("/api/settings/tunerkit")
@@ -1112,7 +2025,7 @@ def settings_guide(request: Request):
 @app.get("/api/settings/network")
 def settings_network(request: Request):
     admin(request)
-    return {"url": settings.get("network")["url"], "usual": URL, "you": request.client.host if request.client else ""}
+    return {"url": settings.get("network")["url"], "usual": URL, "you": request.client.host if request.client else "", "away": CAST_URL}
 
 
 @app.post("/api/settings/test")

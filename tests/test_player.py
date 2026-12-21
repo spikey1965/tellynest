@@ -1,4 +1,4 @@
-import json, os, subprocess, time
+import json, os, subprocess, threading, time
 import pytest
 from fastapi.testclient import TestClient
 from tellynest import settings, auth, backup, db, library, live, main, media, plex, previews, recorder
@@ -896,6 +896,42 @@ def test_from_plex(web, tmp_path, monkeypatch):
         time.sleep(.05)
         with db.conn() as x: n = x.execute("SELECT COUNT(*) FROM progress WHERE username='pal' AND done=1").fetchone()[0]
     assert n == 1
+    # the invite's Plex user stays linked, so the nightly sync keeps following it
+    with db.conn() as x: assert x.execute("SELECT plex FROM users WHERE username='pal'").fetchone()[0] == 3
+    # people bring over their own linked history, and only that
+    assert kid.get("/api/account/plex").json() == {"linked": None} and kid.post("/api/account/plex").status_code == 400
+    assert kid.post("/api/account/plex", json={"plex_user": 1}).status_code == 400            # can't choose someone else's
+    assert web.post("/api/settings/plex/link", json={"username": "kid", "plex_user": 3}).json()["added"] >= 1
+    made = len(backup.listing())
+    assert kid.get("/api/account/plex").json()["linked"] == "Pal" and kid.post("/api/account/plex").json() == {"added": 0}
+    assert len(backup.listing()) == made            # people's own button never makes a backup (it would push real ones out)
+    assert kid.post("/api/settings/plex/link", json={"username": "kid", "plex_user": 1}).status_code == 403
+    # newer wins both ways: finished in Plex after starting here → watched; started here after Plex → left alone
+    with db.conn() as x:
+        x.execute("UPDATE progress SET done=0, pos=10, updated=? WHERE username='boss' AND key='show:tvdb:2' AND ep=1", (now - 5000,))
+        x.execute("UPDATE progress SET done=0, pos=99, updated=? WHERE username='boss' AND key='show:tvdb:2' AND ep=2", (now,))
+    web.post("/api/settings/plex/link", json={"username": "boss", "plex_user": 1})
+    with db.conn() as x: got = {r["ep"]: (r["pos"], r["done"]) for r in x.execute("SELECT * FROM progress WHERE username='boss' AND key='show:tvdb:2'")}
+    assert got[1] == (0, 1) and got[2] == (99, 0)
+    # a profile can follow its own Plex user, and the nightly sync does everyone linked with one read of Plex
+    kids = web.post("/api/profiles", json={"display": "Kids", "maxage": 18}).json()["name"]
+    assert web.post("/api/settings/plex/link", json={"username": kids, "plex_user": 3}).status_code == 200
+    links = {l["username"]: l for l in web.get("/api/settings/plex").json()["links"]}; assert links[kids]["plex"] == 3 and links[kids]["label"] == "boss › Kids"
+    r = web.post("/api/settings/plex/sync").json(); assert r["people"] == 4
+    # marked unwatched here (the row is removed): old Plex history doesn't bring it back at night, or with the own button
+    ts, film = ids(web); web.post(f"/api/watched/{ts}", json={"done": False})
+    with db.conn() as x: x.execute("DELETE FROM progress WHERE username='boss' AND key='show:tvdb:2'")
+    plex.sync_all(); kid.post("/api/account/plex")
+    with db.conn() as x: assert not x.execute("SELECT COUNT(*) FROM progress WHERE username='boss' AND key='show:tvdb:2'").fetchone()[0]
+    # ...but something watched in Plex after the last catch-up does come over
+    with db.conn() as x: x.execute("UPDATE users SET plex_at=? WHERE username='boss'", (now - 1000,))
+    plex.sync_all()
+    with db.conn() as x: assert x.execute("SELECT COUNT(*) FROM progress WHERE username='boss' AND key='show:tvdb:2'").fetchone()[0] == 2
+    # links survive a backup and restore
+    bk = backup.make(); assert web.post(f"/api/backups/{bk}/restore").status_code == 200
+    with db.conn() as x: assert x.execute("SELECT plex FROM users WHERE username=?", (kids,)).fetchone()[0] == 3
+    assert web.post("/api/settings/plex/link", json={"username": kids, "plex_user": None}).json() == {"added": 0}
+    with db.conn() as x: assert x.execute("SELECT plex FROM users WHERE username=?", (kids,)).fetchone()[0] is None
     monkeypatch.setattr(plex, "_try_copy", lambda to: False); monkeypatch.setitem(plex._got, "people", None); r = web.get("/api/settings/plex"); assert r.status_code == 400 and "busy" in r.text
     b = sqlite3.connect(src + "-2026-12-18"); c.backup(b); b.close(); assert len(web.get("/api/settings/plex").json()["people"]) == 2; c.close()
 
@@ -913,6 +949,8 @@ def test_every_address_needs_a_sign_in(env):
     c = TestClient(main.app); seen = 0
     for m, path in every_route():
         if path in main.OPEN: continue
+        if path.startswith("/cast/"):           # a Chromecast has no account: the key in the address is checked instead
+            assert c.request(m, path).status_code == 404, path; continue
         for h in ({}, {"X-Tellynest-Outside": "1"}, {"Authorization": "Bearer nope"}, {"Cookie": "mbp_session=s:abc"}):
             assert c.request(m, path, json={} if m == "POST" else None, headers=h).status_code == 401, (m, path, h)
         seen += 1
@@ -1126,7 +1164,7 @@ def test_poster_badges(web):
 
 
 def test_side_menu_order(web):
-    assert web.get("/api/library").json()["menu"] == {"order": list(main.MENU), "hidden": []}
+    m = web.get("/api/library").json()["menu"]; assert {"order": m["order"], "hidden": m["hidden"]} == {"order": list(main.MENU), "hidden": []}
     r = web.post("/api/account/menu", json={"order": ["live", "home", "live"], "hidden": ["home", "calendar"]}).json()
     assert r["order"][:2] == ["live", "home"] and len(r["order"]) == len(main.MENU) and r["hidden"] == ["calendar"]       # Home can't be hidden
     assert web.post("/api/account/menu", json={"order": ["nope"], "hidden": []}).status_code == 400
@@ -1225,3 +1263,886 @@ def test_sports_library(web):
     d = web.get(f"/api/title/{t[0]['id']}").json(); assert [(i["season"], i["ep"], len(i["files"])) for i in d["items"]] == [(2026, 8, 1)]
     assert "sports" in web.get("/api/library").json()["menu"]["order"]
     k = person("kid", "correct-horse2"); assert not [x for x in k.get("/api/library").json()["titles"] if x["title"] == "FIFA World Cup"]      # only once shared
+
+
+def test_cast_links_work_without_login_only_with_the_key(web, monkeypatch):
+    import threading
+    monkeypatch.setattr(main, "CAST_URL", "https://watch.example")
+    f = web.get("/api/title/1").json()["items"][0]["files"][0]["id"]
+    d = web.post(f"/api/play/{f}", json={"start": 20, "cast": True, "hevc": True, "hdr": True, "surround": True}).json()
+    c = d["cast"]; assert c["url"].startswith(f"https://watch.example/cast/{d['sid']}/") and c["url"].endswith("/index.m3u8") and d["sound"] == "Stereo"
+    path = c["url"][len("https://watch.example"):]
+    anon = TestClient(main.app)                 # the Chromecast: no cookie, no key header, a Google page as the origin
+    r = anon.get(path, headers={"Origin": "https://www.gstatic.com"})
+    assert r.status_code == 200 and "#EXTM3U" in r.text and r.headers["access-control-allow-origin"] == "*"
+    assert anon.get(path.replace("index.m3u8", "init.mp4")).content[4:8] == b"ftyp"
+    assert anon.options(path, headers={"Origin": "https://www.gstatic.com", "Access-Control-Request-Method": "GET"}).status_code == 204
+    wrong = path.split("/"); wrong[3] = "x" * len(wrong[3])
+    assert anon.get("/".join(wrong)).status_code == 404 and anon.get(path.replace("index.m3u8", "log")).status_code == 404
+    assert anon.get(f"/hls/{d['sid']}/index.m3u8").status_code == 401          # the normal address still needs the account
+    vtt = anon.get(c["subs"][len("https://watch.example"):] + f"f0.vtt?offset={d['offset']}")
+    assert vtt.status_code == 200 and "<i>Hello</i>" in vtt.text and vtt.headers["access-control-allow-origin"] == "*"
+    assert c["poster"] is None and anon.get(path.replace("index.m3u8", "poster.jpg")).status_code == 404       # no poster in the test library
+    assert "https://www.gstatic.com" in web.get("/").headers["content-security-policy"]
+    # paused on the TV: kept for 10 minutes, not one
+    media.sessions[d["sid"]].touched -= 61
+    ev = threading.Event(); t = threading.Thread(target=media.tend_forever, args=(ev,)); t.start(); time.sleep(1.6); ev.set(); t.join()
+    assert d["sid"] in media.sessions
+    web.post(f"/api/stop/{d['sid']}")
+    assert anon.get(path).status_code == 404                # stopping the video ends the link
+    assert web.post(f"/api/play/{f}", json={}).json()["cast"] is None
+
+
+def test_airplay_link_is_the_same_stream_and_only_a_tv_keeps_it_longer(web, monkeypatch):
+    import threading
+    monkeypatch.setattr(main, "CAST_URL", "https://watch.example"); monkeypatch.setattr(main, "CAST_SRC", " https://watch.example")
+    f = web.get("/api/title/1").json()["items"][0]["files"][0]["id"]
+    d = web.post(f"/api/play/{f}", json={"airplay": True}).json()
+    assert d["cast"] is None and d["airplay"].startswith(f"https://watch.example/cast/{d['sid']}/") and d["airplay"].endswith("/index.m3u8")
+    assert len(media.sessions) == 1 and d["mode"] == "copy"            # no second stream: the page and the TV share one
+    assert "media-src 'self' blob: https://watch.example;" in web.get("/").headers["content-security-policy"]
+    s = media.sessions[d["sid"]]; s.touched -= 61                     # nobody fetched it with the key: a normal idle stop
+    ev = threading.Event(); t = threading.Thread(target=media.tend_forever, args=(ev,)); t.start(); time.sleep(1.6); ev.set(); t.join()
+    assert not media.sessions
+    d = web.post(f"/api/play/{f}", json={"airplay": True}).json()
+    anon = TestClient(main.app); assert "#EXTM3U" in anon.get(d["airplay"][len("https://watch.example"):]).text
+    assert media.sessions[d["sid"]].remote
+    assert web.post(f"/api/play/{f}", json={}).json()["airplay"] is None
+
+
+def test_live_airplay_link(web, tuner, monkeypatch):
+    monkeypatch.setattr(main, "CAST_URL", "https://watch.example")
+    a = web.post("/api/live/7/play", json={"quality": "480", "airplay": True}).json()
+    assert a["airplay"].startswith(f"https://watch.example/cast/{a['sid']}/") and a["airplay"].endswith("/index.m3u8")
+    anon = TestClient(main.app); end = time.time() + 15
+    while time.time() < end and "s00000.m4s" not in (r := anon.get(a["airplay"][len("https://watch.example"):])).text: time.sleep(.3)
+    assert r.status_code == 200 and "s00000.m4s" in r.text
+    assert web.post("/api/live/8/play", json={"replaces": a["sid"]}).json()["airplay"] is None
+
+
+def test_age_ratings():
+    assert [auth.cert_age(x) for x in ("U", "pg", "12A", "PG-13", "TV-14", "15", "R", "TV-MA", "NC-17", "", "NR", "weird")] == [0, 8, 12, 12, 12, 15, 18, 18, 18, None, None, 18]
+    assert auth.age_ok("PG", 8, False) and not auth.age_ok("12A", 8, False) and not auth.age_ok("", 8, False) and auth.age_ok("", 8, True) and auth.age_ok("18", None, False)
+
+
+def test_kids_profile_with_pin(web):
+    with db.conn() as c:
+        c.execute("UPDATE titles SET cert='18' WHERE kind='film'"); c.execute("UPDATE titles SET cert='PG' WHERE kind='show'")
+    film, show = next((t["id"], t["kind"]) for t in web.get("/api/library").json()["titles"] if t["kind"] == "film")[0], \
+        next(t["id"] for t in web.get("/api/library").json()["titles"] if t["kind"] == "show")
+    fid = web.get(f"/api/title/{film}").json()["items"][0]["files"][0]["id"]
+    assert web.get("/api/library").json()["profile"] == {"name": "boss", "limit": None, "main": True, "others": 0}
+    assert web.post("/api/profiles", json={"display": "Kids", "maxage": 8, "pin": "12"}).status_code == 400          # a PIN is 4 numbers
+    name = web.post("/api/profiles", json={"display": "Kids", "maxage": 8}).json()["name"]; assert name == "boss~kids"
+    assert web.post("/api/profiles", json={"display": "kids", "maxage": 8}).status_code == 400                       # same name
+    assert web.post("/api/profiles/boss", json={"pin": "4321"}).status_code == 200                                   # the grown-up's own PIN
+    p = web.get("/api/profiles").json()["profiles"]; assert [(x["display"], x["main"], x["pin"], x["maxage"]) for x in p] == [("boss", True, True, None), ("Kids", False, False, 8)]
+    assert web.post("/api/login", json={"username": name, "password": "x" * 12}).status_code == 401                   # a profile never signs in by itself
+    assert name not in [x["username"] for x in auth.people()] and auth.people()[0]["profiles"] == ["Kids"]
+    # on the kids' profile
+    assert web.post("/api/profiles/switch", json={"name": name}).json()["name"] == "Kids"
+    lib = web.get("/api/library").json()
+    assert [t["kind"] for t in lib["titles"]] == ["show"] and lib["profile"]["limit"] == 8 and not lib["profile"]["main"] and lib["role"] == "viewer"
+    assert not lib["live"] and not lib["record"]
+    assert web.get(f"/api/title/{film}").status_code == 404 and web.post(f"/api/play/{fid}", json={}).status_code == 404
+    assert web.get(f"/api/art/{film}/poster").status_code == 404 and web.post(f"/api/watchlist/{film}", json={"on": True}).status_code == 404
+    assert web.get(f"/api/title/{show}").status_code == 200
+    for m, path in (("GET", "/api/discover"), ("GET", "/api/calendar"), ("GET", "/api/settings"), ("GET", "/api/people"), ("POST", "/api/profiles")):
+        assert web.request(m, path, json={"display": "X"} if m == "POST" else None).status_code == 403, path
+    assert web.post("/api/account/password", json={"current": "correct-horse", "new": "another-horse-1"}).status_code == 403
+    assert web.post("/api/profiles/boss", json={"pin": ""}).status_code == 403                                      # can't take the PIN off from here
+    # back to the grown-up: needs the PIN, and guessing locks it
+    assert web.post("/api/profiles/switch", json={"name": "boss"}).status_code == 400
+    for _ in range(4): assert web.post("/api/profiles/switch", json={"name": "boss", "pin": "0000"}).status_code == 400
+    r = web.post("/api/profiles/switch", json={"name": "boss", "pin": "4321"}); assert r.status_code == 400 and "Wait" in r.json()["detail"]
+    with db.conn() as c: c.execute("DELETE FROM login_fail")
+    assert web.post("/api/profiles/switch", json={"name": "boss", "pin": "4321"}).status_code == 200
+    assert web.get(f"/api/title/{film}").status_code == 200
+    # history is each profile's own
+    web.post(f"/api/progress/{fid}", json={"pos": 40, "dur": 60})
+    with db.conn() as c: assert c.execute("SELECT username FROM progress").fetchall()[0][0] == "boss"
+    # another account can't use this account's profiles
+    k = person("kid", "correct-horse2"); assert k.post("/api/profiles/switch", json={"name": name}).status_code == 400
+    # changing the account's password signs out devices that are on its profiles too
+    kidsdev = person("boss", "correct-horse"); kidsdev.post("/api/profiles/switch", json={"name": name})
+    assert web.post("/api/account/password", json={"current": "correct-horse", "new": "another-horse-1"}).status_code == 200
+    assert kidsdev.get("/api/library").status_code == 401
+    # removing the profile signs its devices out instead of moving them up to the grown-up
+    d2 = person("boss", "another-horse-1"); d2.post("/api/profiles/switch", json={"name": name})
+    assert web.post(f"/api/profiles/{name}/delete").status_code == 200 and d2.get("/api/library").status_code == 401
+    assert web.post("/api/profiles/boss/delete").status_code == 400
+
+
+def test_profiles_go_with_the_account_and_survive_a_backup(web):
+    name = web.post("/api/profiles", json={"display": "Teen", "maxage": 15, "live": True, "pin": "1111"}).json()["name"]
+    k = person("kid", "correct-horse2"); k.post("/api/profiles", json={"display": "Little", "maxage": 0})
+    bk = web.post("/api/backups").json()["name"]
+    b = backup.read(open(backup.path(bk), "rb").read())
+    assert {u["username"] for u in b["users"]} >= {name, "kid~little"}
+    web.post(f"/api/profiles/{name}/delete")
+    assert web.post(f"/api/backups/{bk}/restore").status_code == 200
+    assert [x["display"] for x in web.get("/api/profiles").json()["profiles"]] == ["boss", "Teen"]
+    web.post("/api/profiles/switch", json={"name": name, "pin": "1111"}); lib = web.get("/api/library").json(); assert lib["profile"]["limit"] == 15
+    web.post("/api/profiles/switch", json={"name": "boss"})
+    assert web.post("/api/people/kid/delete").status_code == 200
+    with db.conn() as c: assert not c.execute("SELECT 1 FROM users WHERE username LIKE 'kid%'").fetchone()
+
+
+
+def test_audio_settings_and_own_devices(web, tuner):
+    f = web.get("/api/title/1").json()["items"][0]["files"][0]["id"]
+    assert web.post("/api/settings", json={"audio": {"surround": True, "lang": "xxx"}}).status_code == 400
+    assert web.post("/api/settings", json={"audio": {"surround": False, "lang": "fre", "subs": "always", "sublang": "eng"}}).status_code == 200
+    with db.conn() as c: c.execute("UPDATE files SET probe=NULL")
+    d = web.post(f"/api/play/{f}", json={"surround": True}).json(); assert d["sound"] == "Stereo"            # surround off: stereo even when asked
+    web.post(f"/api/stop/{d['sid']}")
+    tok = web.post("/api/invites", json={"note": "N", "libs": ["movies"], "live": False, "streams": 1}).json()["token"]
+    TestClient(main.app).post("/api/invite/accept", json={"token": tok, "username": "newbie", "password": "long-enough-1"})
+    with db.conn() as c: assert tuple(c.execute("SELECT audio, subs, sublang FROM users WHERE username='newbie'").fetchone()) == ("fre", "always", "eng")
+    # your own devices: this account's (on any of its profiles), not other people's
+    other = person("boss", "correct-horse"); kidsdev = person("boss", "correct-horse")
+    k = web.post("/api/profiles", json={"display": "Kids", "maxage": 8}).json()["name"]; kidsdev.post("/api/profiles/switch", json={"name": k})
+    kid = person("kid", "correct-horse2")
+    mine = web.get("/api/account/devices").json(); assert len(mine) == 3 and mine[0]["this"] and {m["profile"] for m in mine} == {"boss", "Kids"}
+    theirs = kid.get("/api/account/devices").json(); assert len(theirs) == 1
+    assert web.post(f"/api/account/devices/{theirs[0]['id']}/remove").status_code == 400 and kid.get("/api/library").status_code == 200
+    assert kidsdev.get("/api/account/devices").status_code == 403                  # not from a kids' profile
+    gone = next(m for m in mine if m["profile"] == "Kids"); assert web.post(f"/api/account/devices/{gone['id']}/remove").status_code == 200
+    assert kidsdev.get("/api/library").status_code == 401 and other.get("/api/library").status_code == 200
+
+
+
+def test_my_profile(web):
+    ts, fid = ids(web); film, show = ts["film"], ts["show"]
+    d = web.get("/api/me").json(); assert d["history"] == [] and d["stats"]["films"] == 0 and d["since"] > 0
+    web.post(f"/api/progress/{fid}", json={"pos": 5, "dur": 600})                    # just a peek: not history
+    assert web.get("/api/me").json()["history"] == []
+    web.post(f"/api/watched/{show}", json={"season": 1, "ep": 1, "done": True})
+    web.post(f"/api/progress/{fid}", json={"pos": 300, "dur": 600})
+    web.post(f"/api/title/{show}/review", json={"stars": 4, "text": "Good"})
+    d = web.get("/api/me").json(); h = d["history"]
+    assert [(x["id"], x["done"]) for x in h] == [(film, False), (show, True)] and h[1]["season"] == 1 and h[1]["ep"] == 1
+    assert d["stats"]["episodes"] == 1 and d["stats"]["films"] == 0 and d["reviews"][0]["stars"] == 4 and d["reviews"][0]["text"] == "Good"
+    web.post(f"/api/watched/{film}", json={"done": True}); assert web.get("/api/me").json()["stats"]["films"] == 1
+    # removing from history
+    web.post(f"/api/watched/{show}", json={"season": 1, "ep": 1, "done": False}); assert [x["id"] for x in web.get("/api/me").json()["history"]] == [film]
+    # a kids' profile has its own, and never sees titles above its age
+    k = web.post("/api/profiles", json={"display": "Kids", "maxage": 0}).json()["name"]
+    with db.conn() as c: c.execute("UPDATE titles SET cert='18' WHERE id=?", (film,)); c.execute("INSERT OR REPLACE INTO progress VALUES(?, (SELECT key FROM titles WHERE id=?), 0, 0, 0, 1, 1, 5)", (k, film))
+    web.post("/api/profiles/switch", json={"name": k}); d = web.get("/api/me").json()
+    assert d["history"] == [] and d["reviews"] == []
+
+
+def test_title_logo(web):
+    ts, fid = ids(web); film = ts["film"]
+    assert web.get(f"/api/title/{film}").json()["logo"] is None and web.get(f"/api/art/{film}/logo").status_code == 404
+    with db.conn() as c: key = c.execute("SELECT key FROM titles WHERE id=?", (film,)).fetchone()[0]
+    os.makedirs(os.path.join(db.DATA, "art"), exist_ok=True)
+    open(os.path.join(db.DATA, "art", library.art_name(key, "logo")[:-4] + ".png"), "wb").write(b"\x89PNG\r\n\x1a\n")
+    assert web.get(f"/api/title/{film}").json()["logo"] == f"/api/art/{film}/logo"
+    r = web.get(f"/api/art/{film}/logo"); assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    assert TestClient(main.app).get(f"/api/art/{film}/logo").status_code == 401
+
+
+def test_home_rows_and_because(web):
+    m = web.get("/api/library").json()["menu"]; assert m["rows"]["order"][0] == "banner" and m["rows"]["hidden"] == []
+    r = web.post("/api/account/home", json={"order": ["continue", "banner"], "hidden": ["soon"]}).json()
+    assert r["rows"]["order"][:4] == ["continue", "season", "night", "banner"] and len(r["rows"]["order"]) == len(main.ROWS) and r["rows"]["hidden"] == ["soon"]
+    assert r["order"][0] == "home"                                              # the side menu is left as it was
+    web.post("/api/account/menu", json={"order": ["films", "home"], "hidden": []})
+    assert web.get("/api/library").json()["menu"]["rows"]["hidden"] == ["soon"]    # and the other way round
+    assert web.post("/api/account/home", json={"order": ["nope"], "hidden": []}).status_code == 400
+    # because you watched: titles like the last one finished, not already seen
+    ts, fid = ids(web); film, show = ts["film"], ts["show"]
+    assert web.get("/api/home/because").json() == []
+    with db.conn() as c:
+        fk, sk = (c.execute("SELECT key FROM titles WHERE id=?", (i,)).fetchone()[0] for i in (film, show))
+        c.execute("INSERT OR REPLACE INTO details(key, directors, reviews, similar) VALUES(?, '[]', '[]', ?)", (fk, json.dumps([sk] * 4)))
+    web.post(f"/api/watched/{film}", json={"done": True})
+    assert web.get("/api/home/because").json() == []                        # needs at least 4 different titles
+    with db.conn() as c:
+        for n in range(4):
+            c.execute("INSERT INTO titles(key, kind, title) VALUES(?, 'film', ?)", (f"film:tmdb:{900 + n}", f"Like {n}"))
+            tid = c.execute("SELECT id FROM titles WHERE key=?", (f"film:tmdb:{900 + n}",)).fetchone()[0]
+            c.execute("INSERT INTO files(title_id, root, path, size, mtime) VALUES(?, 'movies', ?, 1, 1)", (tid, f"/media/movies/like{n}.mkv"))
+        c.execute("UPDATE details SET similar=? WHERE key=?", (json.dumps([f"film:tmdb:{900 + n}" for n in range(4)]), fk))
+    b = web.get("/api/home/because").json(); assert len(b) == 1 and b[0]["id"] == film and len(b[0]["items"]) == 4
+
+
+def test_activity_and_health(web):
+    from types import SimpleNamespace as NS
+    ts, fid = ids(web); show = ts["show"]
+    req, s = NS(state=NS(user="boss", token="nobody")), NS(mode="copy", height=1080)
+    main._played(req, "A film", ts["film"], None, None, False, s)
+    main._played(req, "A film", ts["film"], None, None, False, NS(mode="hevc", height=720))     # a seek: the same sitting
+    main._played(req, "BBC One", None, None, 1, True, s)
+    d = web.get("/api/settings/activity").json()
+    assert [p["what"] for p in d["plays"]] == ["BBC One", "A film"] and d["plays"][1]["height"] == 720 and d["plays"][1]["device"] == "A browser"
+    assert d["people"][0]["who"] == "boss" and d["people"][0]["plays"] == 2 and d["people"][0]["live"] == 1
+    k = person("kid", "correct-horse2")
+    assert k.get("/api/settings/activity").status_code == 403 and k.get("/api/settings/health").status_code == 403
+    h = web.get("/api/settings/health").json()
+    assert set(h) == {"gaps", "dupes", "nopic"} and all(g["missing"] and g["id"] for g in h["gaps"])
+
+
+def test_own_lists(web):
+    ts, fid = ids(web); film, show = ts["film"], ts["show"]
+    d = web.post("/api/lists", json={"name": "  Christmas   films ", "add": film}).json()
+    lid = d["id"]; assert d["lists"] == [{"id": lid, "name": "Christmas films", "items": [film]}]
+    assert web.post(f"/api/lists/{lid}", json={"add": show}).json()["lists"][0]["items"] == [show, film]
+    assert web.post(f"/api/lists/{lid}", json={"add": show}).json()["lists"][0]["items"] == [show, film]          # once only
+    assert web.post(f"/api/lists/{lid}", json={"order": [film, show]}).json()["lists"][0]["items"] == [film, show]
+    assert web.post(f"/api/lists/{lid}", json={"drop": film, "name": "Xmas"}).json()["lists"] == [{"id": lid, "name": "Xmas", "items": [show]}]
+    assert web.get("/api/library").json()["lists"][0]["name"] == "Xmas"
+    k = person("kid", "correct-horse2")                         # someone else's list can't be seen or changed
+    assert k.get("/api/lists").json() == [] and k.post(f"/api/lists/{lid}", json={"add": film}).status_code == 404
+    assert web.post("/api/lists", json={"name": "   "}).status_code == 400
+    assert web.post("/api/lists", json={"name": "xmas", "add": film}).json() == {"id": lid, "lists": [{"id": lid, "name": "Xmas", "items": [film, show]}]}
+    web.post(f"/api/lists/{lid}", json={"drop": film})
+    bk = backup.make(); web.post(f"/api/lists/{lid}", json={"remove": True})
+    assert web.get("/api/lists").json() == []
+    assert web.post(f"/api/backups/{bk}/restore").status_code == 200
+    assert [x["name"] for x in web.get("/api/lists").json()] == ["Xmas"]
+
+
+def test_two_step_sign_in(web):
+    out = {auth_hdr: "1"} if (auth_hdr := main.OUTSIDE) else {}
+    st = web.get("/api/account/twostep").json(); assert st["on"] is False
+    assert web.post("/api/account/twostep", json={"current": "wrong", "on": True}).status_code == 400
+    first = web.post("/api/account/twostep", json={"current": "correct-horse", "on": True}).json(); s = first["secret"]
+    assert first["qr"].startswith("<svg") and "<script" not in first["qr"]
+    assert web.post("/api/account/twostep", json={"current": "correct-horse", "on": True, "secret": s, "code": "000000"}).status_code == 400   # a wrong code: nothing saved
+    assert web.get("/api/account/twostep").json()["on"] is False
+    now = int(time.time() // 30)
+    r = web.post("/api/account/twostep", json={"current": "correct-horse", "on": True, "secret": s, "code": auth._totp(s, now)}).json()
+    codes = r["codes"]; assert r["on"] and r["codes_left"] == 8 and len(set(codes)) == 8
+    home = TestClient(main.app)                                             # at home: no code asked for
+    assert home.post("/api/login", json={"username": "boss", "password": "correct-horse"}).status_code == 200
+    away = TestClient(main.app)
+    r = away.post("/api/login", json={"username": "boss", "password": "correct-horse"}, headers=out)
+    assert r.status_code == 401 and r.json()["code"] is True
+    assert away.post("/api/login", json={"username": "boss", "password": "correct-horse", "code": auth._totp(s, now)}, headers=out).status_code == 401   # used already
+    assert away.post("/api/login", json={"username": "boss", "password": "correct-horse", "code": "123456"}, headers=out).status_code == 401
+    with db.conn() as c: c.execute("DELETE FROM login_fail")
+    assert away.post("/api/login", json={"username": "boss", "password": "correct-horse", "code": auth._totp(s, now + 1)}, headers=out).status_code == 200
+    with db.conn() as c: c.execute("DELETE FROM login_fail")
+    lost = TestClient(main.app)                                             # phone lost: a backup code works, once
+    assert lost.post("/api/login", json={"username": "boss", "password": "correct-horse", "code": codes[0].upper()}, headers=out).status_code == 200
+    assert TestClient(main.app).post("/api/login", json={"username": "boss", "password": "correct-horse", "code": codes[0]}, headers=out).status_code == 401
+    assert web.get("/api/account/twostep").json()["codes_left"] == 7
+    with db.conn() as c: c.execute("DELETE FROM login_fail")
+    # guessing codes with the right password still runs into the lock-out
+    g = TestClient(main.app)
+    for _ in range(5): g.post("/api/login", json={"username": "boss", "password": "correct-horse", "code": "999999"}, headers=out)
+    assert "Too many" in g.post("/api/login", json={"username": "boss", "password": "correct-horse", "code": auth._totp(s, now + 2)}, headers=out).json()["detail"]
+    with db.conn() as c: c.execute("DELETE FROM login_fail")
+    k = person("kid", "correct-horse2"); assert k.post("/api/people/boss/twostep-off").status_code == 403
+    assert web.post("/api/people/boss/twostep-off").status_code == 200 and web.get("/api/account/twostep").json()["on"] is False
+    assert TestClient(main.app).post("/api/login", json={"username": "boss", "password": "correct-horse"}, headers=out).status_code == 200
+
+
+def test_library_doctor_card(web, monkeypatch):
+    from tellynest import ldoctor
+    import urllib.error, io
+    calls = []
+
+    def fake(url, path, token=None, body=None, timeout=15):
+        calls.append((url, path, token, body))
+        if path == "/api/devices/claim":
+            return {"ok": True, "token": "ldd_secretkey", "server": "Home"} if body["code"] == "ABCDE-12345" else {"ok": False, "error": "That code isn't right or has expired."}
+        if token != "ldd_secretkey":
+            raise urllib.error.HTTPError(url, 401, "no", {}, io.BytesIO(b""))
+        return {"name": "Home", "score": 97.6, "open": 38, "by_chk": {"quality": 20, "missing": 4, "zzz_new": 1}, "running": False,
+                "last_scan": {"finished": "2026-12-21T03:08:00", "files": 7917, "ok": 1}, "trash": {"count": 1, "size": 2_200_000_000}, "version": "0.4.13"}
+    monkeypatch.setattr(ldoctor, "_call", fake)
+    c = web
+    assert c.get("/api/dashboard").json()["ldoctor"] is None
+    assert c.post("/api/settings/ldoctor", json={"url": "ftp://x", "code": "A"}).status_code == 400
+    r = c.post("/api/settings/ldoctor", json={"url": "https://ld.test/", "code": "WRONG-00000"})
+    assert r.status_code == 400 and "expired" in r.json()["detail"]
+    assert c.post("/api/settings/ldoctor", json={"url": "https://ld.test/", "code": "ABCDE-12345"}).json() == {"server": "Home"}
+    assert oct(os.stat(os.path.join(db.DATA, "ldoctor.json")).st_mode & 0o777) == "0o600"
+    d = c.get("/api/dashboard").json()["ldoctor"]
+    assert d["ok"] and d["score"] == 97.6 and d["top"][0] == ["Picture or sound quality", 20] and d["top"][2] == ["Zzz new", 1]
+    assert "ldd_secretkey" not in c.get("/api/dashboard").text and "ldd_secretkey" not in c.get("/api/settings/ldoctor").text
+    ldoctor._save(ldoctor.saved() | {"token": "ldd_removed"}); ldoctor._cache.update(at=0)
+    assert "Pair again" in c.get("/api/dashboard").json()["ldoctor"]["error"]
+    c.post("/api/settings/ldoctor/unlink", json={})
+    assert c.get("/api/dashboard").json()["ldoctor"] is None
+
+
+def test_gotify_alerts(web, monkeypatch):
+    from tellynest import alerts
+    import logging, threading
+    sent = []
+    monkeypatch.setattr(alerts, "send", lambda title, text, priority=5: sent.append((title, text, priority)))
+    monkeypatch.setattr(alerts, "_start", lambda fn: fn())
+    alerts._sent.clear(); alerts._day.clear()
+    logging.getLogger("tellynest.recorder").warning("recording of News on BBC One failed: The stream dropped out.")
+    assert sent == []                                                       # not set up: nothing sent
+    assert web.post("/api/settings/alerts", json={"url": "ftp://x", "token": "abcdefgh12"}).status_code == 400
+    assert web.post("/api/settings/alerts", json={"url": "https://gotify.test", "token": "AbCdEf.123456"}).json() == {"on": True}
+    assert "AbCdEf" not in web.get("/api/settings/alerts").text and oct(os.stat(os.path.join(db.DATA, "gotify.json")).st_mode & 0o777) == "0o600"
+    sent.clear()
+    for _ in range(3):
+        logging.getLogger("tellynest.recorder").warning("recording of News on BBC One failed: The stream dropped out.")
+    logging.getLogger("tellynest.media").warning("a quiet warning nobody needs on their phone")
+    logging.getLogger("tellynest.media").error("something broke badly")
+    assert [t[1] for t in sent] == ["recording of News on BBC One failed: The stream dropped out.", "something broke badly"]   # once, and only what matters
+    assert sent[1][2] == 8
+    web.post("/api/settings/alerts", json={"off": True}); assert web.get("/api/settings/alerts").json()["on"] is False
+
+
+def test_chapters():
+    raw = [{"start_time": "0.000000", "tags": {"title": "Chapter 1"}}, {"start_time": "312.5", "tags": {"title": "The heist"}}, {"start_time": "900", "tags": {"title": "00:15:00.000"}}]
+    assert media._chapters(raw) == [{"t": 0.0, "title": ""}, {"t": 312.5, "title": "The heist"}, {"t": 900.0, "title": ""}]
+    assert media._chapters(raw[:1]) == [] and media._chapters(None) == []
+
+
+def test_chapters_from_file(env, tmp_path):
+    src = tmp_path / "meta.txt"
+    src.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=20000\ntitle=Opening\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=20000\nEND=60000\ntitle=Middle\n")
+    film = f"{library.MEDIA}/movies/Test Film (2020) {{tmdb-1}}/Test Film (2020) [WEBDL-1080p][h264].mkv"
+    out = str(tmp_path / "c.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-i", film, "-i", str(src), "-map_metadata", "1", "-map_chapters", "1", "-c", "copy", out], check=True)
+    os.replace(out, film)
+    with db.conn() as c:
+        f = dict(c.execute("SELECT * FROM files WHERE path=?", (film,)).fetchone()); f["probe"] = None
+    p = media.probe(f)
+    assert [x["title"] for x in p["chapters"]] == ["Opening", "Middle"]
+    old = {k: v for k, v in p.items() if k != "chapters"}                      # read before chapters were noted
+    assert [x["t"] for x in media.chapters(f, old)] == [0.0, 20.0]
+
+
+def test_picture_subtitles_burned_in(web, tmp_path):
+    film = f"{library.MEDIA}/movies/Test Film (2020) {{tmdb-1}}/Test Film (2020) [WEBDL-1080p][h264].mkv"
+    sup = tmp_path / "s.sup"; sup.write_bytes(_pgs_box(320, 180, 0.5, 50))
+    out = str(tmp_path / "p.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-i", film, "-i", str(sup), "-map", "0", "-map", "1", "-c", "copy", out], check=True)
+    os.replace(out, film)
+    with db.conn() as c:
+        c.execute("UPDATE files SET probe=NULL WHERE path=?", (film,)); fid = c.execute("SELECT id FROM files WHERE path=?", (film,)).fetchone()[0]
+    d = web.post(f"/api/play/{fid}", json={"start": 0}).json()
+    pic = [s for s in d["subs"] if s.get("pic")]
+    assert len(pic) == 1 and pic[0]["id"].startswith("p") and "(burned in)" in pic[0]["name"] and d["sub"] != pic[0]["id"]     # never picked by itself
+    web.post(f"/api/stop/{d['sid']}", json={})
+    d2 = web.post(f"/api/play/{fid}", json={"start": 0, "burn": int(pic[0]["id"][1:])}).json()
+    assert d2["mode"] == "convert" and d2["sub"] == pic[0]["id"]
+    s = media.sessions[d2["sid"]]
+    assert "overlay" in " ".join(s.args(s.engine)) and s.burn == int(pic[0]["id"][1:])
+    for _ in range(60):
+        if any(n.endswith(".m4s") for n in os.listdir(s.dir)): break
+        time.sleep(0.5)
+    assert any(n.endswith(".m4s") for n in os.listdir(s.dir)), open(os.path.join(s.dir, "log")).read()[-500:]
+    web.post(f"/api/stop/{d2['sid']}", json={})
+    assert web.post(f"/api/play/{fid}", json={"start": 0, "burn": 999}).json()["sub"] != "p999"          # a made-up track is ignored
+
+
+def _pgs_box(vw, vh, on, off):
+    """A tiny Blu-ray (PGS) subtitle: a white box from `on` to `off` seconds. ffmpeg can't make one, so it's written by hand."""
+    import struct
+    seg = lambda t, kind, body: b"PG" + struct.pack(">IIBH", int(t * 90000), 0, kind, len(body)) + body
+    w, h, x, y = 100, 20, (vw - 100) // 2, vh - 40
+    rle = bytes([0, 0xC0 | (w >> 8), w & 0xFF, 1, 0, 0]) * h
+    pcs = lambda state, objs: struct.pack(">HHBHBBBB", vw, vh, 0x10, 0, state, 0, 0, len(objs)) + b"".join(objs)
+    wds = struct.pack(">BBHHHH", 1, 0, x, y, w, h)
+    show = (seg(on, 0x16, pcs(0x80, [struct.pack(">HBBHH", 0, 0, 0, x, y)])) + seg(on, 0x17, wds)
+            + seg(on, 0x14, bytes([0, 0, 1, 235, 128, 128, 255]))
+            + seg(on, 0x15, struct.pack(">HBB", 0, 0, 0xC0) + (len(rle) + 4).to_bytes(3, "big") + struct.pack(">HH", w, h) + rle)
+            + seg(on, 0x80, b""))
+    hide = seg(off, 0x16, pcs(0, [])) + seg(off, 0x17, wds) + seg(off, 0x80, b"")
+    return show + hide
+
+
+def test_tv_lists_because_and_profiles(web):
+    _, film = ids(web); tv, d, key = pair(web)
+    assert tv.get("/api/home/because").status_code == 200
+    made = tv.post("/api/lists", json={"name": "Sofa", "add": film}).json()
+    assert tv.get("/api/library").json()["lists"][0]["items"] == [film]
+    assert tv.post(f"/api/lists/{made['id']}", json={"drop": film}).status_code == 200 and tv.get("/api/lists").json()[0]["items"] == []
+    web.post("/api/profiles", json={"display": "Kid", "maxage": 12, "pin": "1234"})
+    names = {p["display"]: p["name"] for p in tv.get("/api/profiles").json()["profiles"]}
+    assert tv.post("/api/profiles/switch", json={"name": names["Kid"], "pin": "9999"}).status_code == 400
+    assert tv.post("/api/profiles/switch", json={"name": names["Kid"], "pin": "1234"}).status_code == 200
+    assert tv.get("/api/library").json()["user"] == names["Kid"]
+    assert tv.get("/api/settings").status_code == 403                    # still only what a TV may do
+
+
+def test_appearance_per_profile(web):
+    assert web.get("/api/library").json()["menu"]["look"] == {"theme": "dark", "accent": "#f0a63a", "posters": "medium", "text": "normal", "subs": "box",
+                                                              "calm": False, "icons": True, "ratings": True}
+    got = web.post("/api/account/look", json={"look": {"theme": "light", "accent": "#3fd0b6", "calm": True}}).json()["look"]
+    assert got["theme"] == "light" and got["accent"] == "#3fd0b6" and got["calm"] is True and got["posters"] == "medium"
+    for bad in ({"theme": "pink"}, {"accent": "#123456"}, {"calm": 1}, {"nope": True}, {"accent": "url(x)"}):
+        assert web.post("/api/account/look", json={"look": bad}).status_code == 400
+    assert web.get("/api/library").json()["menu"]["look"]["theme"] == "light"
+    web.post("/api/account/menu", json={"order": [], "hidden": []})          # other menu changes keep the look
+    assert web.get("/api/library").json()["menu"]["look"]["accent"] == "#3fd0b6"
+    web.post("/api/profiles", json={"display": "Kid", "maxage": 12})
+    kid = next(p["name"] for p in web.get("/api/profiles").json()["profiles"] if p["display"] == "Kid")
+    web.post("/api/profiles/switch", json={"name": kid})
+    assert web.get("/api/library").json()["menu"]["look"]["theme"] == "dark"     # each profile has its own
+
+
+def test_seasons_dates():
+    from datetime import date
+    from tellynest import seasons
+    assert seasons.easter(2027) == date(2027, 3, 28) and seasons.easter(2026) == date(2026, 4, 5) and seasons.easter(2030) == date(2030, 4, 21)
+    assert seasons.now(date(2026, 12, 21)) == "christmas" and seasons.now(date(2027, 1, 6)) == "christmas" and seasons.now(date(2027, 1, 7)) is None
+    assert seasons.now(date(2027, 10, 31)) == "halloween" and seasons.now(date(2027, 11, 1)) is None
+    assert seasons.now(date(2027, 3, 19)) == "easter" and seasons.now(date(2027, 4, 5)) == "easter" and seasons.now(date(2027, 4, 6)) is None
+    assert seasons.now(date(2027, 7, 20)) == "summer" and seasons.now(date(2027, 9, 1)) is None
+    # the rules: horror stays out of summer; "eastern" isn't Easter
+    assert seasons.auto("christmas", "Elf", ["Comedy"], ["christmas", "elf"]) and seasons.auto("christmas", "A Christmas Horror Story", ["Horror"], [])
+    assert not seasons.auto("summer", "I Know What You Did Last Summer", ["Horror", "Thriller"], ["summer"])
+    assert seasons.auto("summer", "Holiday", ["Comedy"], ["beach"]) and seasons.auto("easter", "Paddington", ["Family", "Comedy"], [])
+    assert not seasons.auto("easter", "Octopussy", ["Action"], ["eastern europe"])
+    assert not seasons.auto("easter", "South Park: Bigger, Longer & Uncut", ["Animation", "Comedy"], [], "15")
+    assert not seasons.auto("summer", "Dunkirk", ["War", "History"], ["beach"], "12A")
+
+
+def test_seasonal_rows(web):
+    ts, _ = ids(web)
+    with db.conn() as c:
+        c.execute("UPDATE titles SET title='Test Christmas Film', genres='[\"Comedy\"]', cert='PG' WHERE id=?", (ts["film"],))
+        c.execute("INSERT OR REPLACE INTO episodes VALUES((SELECT key FROM titles WHERE id=?),1,3,'Merry Christmas, Mr. Bean','')", (ts["show"],))
+    r = web.get("/api/home/season?day=2026-12-21").json()
+    assert r["season"] == "christmas" and r["films"] == [ts["film"]] and [(e["id"], e["season"], e["ep"]) for e in r["episodes"]] == [(ts["show"], 1, 3)]
+    assert web.get("/api/home/season?day=2027-06-01").json() == {"season": None}
+    assert web.get("/api/home/season?day=nope").status_code == 400
+    assert web.get("/api/home/season?day=2027-08-01").json()["films"] == []          # a comedy without beach words isn't summer
+    assert [s["season"] for s in web.get(f"/api/title/{ts['film']}").json()["seasons"] if s["on"]] == ["christmas"]
+    got = web.post(f"/api/title/{ts['film']}/season", json={"season": "summer", "on": True}).json()["seasons"]
+    assert next(s for s in got if s["season"] == "summer") == {"season": "summer", "name": "Summer", "on": True, "hand": True}
+    assert web.get("/api/home/season?day=2027-08-01").json()["films"] == [ts["film"]]
+    web.post(f"/api/title/{ts['film']}/season", json={"season": "christmas", "on": False})
+    assert web.get("/api/home/season?day=2026-12-21").json()["films"] == []
+    web.post(f"/api/title/{ts['film']}/season", json={"season": "christmas", "on": None})
+    assert web.get("/api/home/season?day=2026-12-21").json()["films"] == [ts["film"]]
+    assert web.post(f"/api/title/{ts['film']}/season", json={"season": "may-day", "on": True}).status_code == 400
+    assert "season" in web.get("/api/library").json()["menu"]["rows"]["order"][:3]
+    # a viewer gets the row but can't change it, and can't look at other days
+    kid = TestClient(main.app); kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"})
+    assert kid.post(f"/api/title/{ts['film']}/season", json={"season": "summer", "on": False}).status_code == 403
+    assert "seasons" not in kid.get(f"/api/title/{ts['film']}").json()
+    assert kid.get("/api/home/season?day=2027-06-01").json().get("season") in (None, "christmas")
+
+
+def test_new_home_row_goes_in_its_usual_place(web):
+    web.post("/api/account/home", json={"order": ["continue", "banner", "because"], "hidden": []})
+    with db.conn() as c:                     # as saved before "season" existed
+        v = json.loads(c.execute("SELECT value FROM menus WHERE username='boss'").fetchone()["value"])
+        v["rows"]["order"] = [x for x in v["rows"]["order"] if x != "season"]
+        c.execute("UPDATE menus SET value=? WHERE username='boss'", (json.dumps(v),))
+    order = web.get("/api/library").json()["menu"]["rows"]["order"]
+    assert order[:5] == ["continue", "season", "night", "banner", "because"]
+
+
+# ---------- 0.49: download progress and "Ready to watch" ----------
+def _queue(items=(), missing=(), made=None):
+    json.dump({"made": int(time.time()) if made is None else made, "items": list(items), "missing": list(missing)}, open(f"{db.DATA}/queue.json", "w"))
+    from tellynest import downloads
+    downloads._cache["at"] = None
+
+
+def _q(key, lib, state="downloading", size=1000, left=250, secs=600, s=None, e=None, dl="a"):
+    return {"key": key, "lib": lib, "s": s, "e": e, "state": state, "id": dl, "size": size, "left": left, "secs": secs}
+
+
+def test_download_badges(web, disc):
+    ts, _ = ids(web)
+    assert web.get("/api/downloads").json()["by_id"] == {}                                                      # no queue.json: no badges, no error
+    _queue([_q("film:tmdb:77", "movies"), _q("film:tmdb:1", "movie4k", "waiting"), _q("show:tvdb:2", "tv", s=1, e=4, size=2000, left=1000, dl="pack"),
+            _q("show:tvdb:2", "tv", s=1, e=5, size=2000, left=1000, dl="pack"), _q("show:tvdb:2", "tv", "stuck", s=1, e=6, dl="other")],
+           [{"key": "film:tmdb:1", "lib": "movies", "n": 1}, {"key": "film:tmdb:99", "lib": "movies", "n": 1}])
+    d = web.get("/api/downloads").json()
+    b = d["by_key"]["film:tmdb:77"]; assert (b["state"], b["pct"], b["short"]) == ("downloading", 75, "75%") and b["said"] == "Downloading · 75% · about 10 min"
+    show = d["by_id"][str(ts["show"])]; assert show["pct"] == 50 and show["n"] == 2 and show["said"].startswith("Downloading 2 episodes · 50%")     # a season pack counts once
+    assert [x["e"] for x in show["eps"]] == [4, 5]
+    assert d["by_id"][str(ts["film"])]["state"] == "waiting"                                                      # in the library, a 4K copy on its way
+    assert d["by_key"]["film:tmdb:99"]["said"] == "Not found yet, still looking"
+    k = person("kid", "correct-horse2"); web.post("/api/people/kid", json={"role": "viewer", "libs": ["movies"], "live": False, "streams": 1})
+    kd = k.get("/api/downloads").json()
+    assert str(ts["film"]) not in kd["by_id"] and "film:tmdb:1" not in kd["by_key"] and "show:tvdb:2" not in kd["by_key"]   # 4K and TV aren't theirs
+    assert "film:tmdb:77" in kd["by_key"]
+    name = web.post("/api/profiles", json={"display": "Kids", "maxage": 8}).json()["name"]; web.post("/api/profiles/switch", json={"name": name})
+    pd = web.get("/api/downloads").json(); assert "film:tmdb:77" not in pd["by_key"] and "film:tmdb:99" not in pd["by_key"]     # only Discover's: grown-ups only
+    web.post("/api/profiles/switch", json={"name": "boss"})
+    _queue([_q("film:tmdb:77", "movies")], made=int(time.time()) - 3600); assert web.get("/api/downloads").json()["by_key"] == {}   # the NAS job stopped: old news isn't shown
+    open(f"{db.DATA}/queue.json", "w").write("{broken"); from tellynest import downloads; downloads._cache["at"] = None
+    assert web.get("/api/downloads").status_code == 200 and web.get("/api/downloads").json()["by_key"] == {}
+
+
+def test_ready_to_watch_notice(web, disc):
+    ts, _ = ids(web); k = person("kid", "correct-horse2")
+    assert web.post("/api/discover/watchlist", json={"key": "film:tmdb:77", "on": True}).status_code == 200
+    web.post(f"/api/watchlist/{ts['film']}", json={"on": True})                                                  # already here: nothing to wait for
+    k.post("/api/discover/watchlist", json={"key": "film:tmdb:77", "on": True}); k.post("/api/discover/watchlist", json={"key": "film:tmdb:77", "on": False})
+    with db.conn() as c: assert {(r["username"], r["key"], r["done"]) for r in c.execute("SELECT * FROM wants")} == {("boss", "film:tmdb:77", 0), ("boss", "film:tmdb:1", 1)}
+    library.scan(); assert web.get("/api/notices").json() == {"items": [], "unread": 0}
+    os.makedirs(f"{library.MEDIA}/movies/Brand New (2026) {{tmdb-77}}"); open(f"{library.MEDIA}/movies/Brand New (2026) {{tmdb-77}}/Brand New (2026) [WEBDL-1080p].mkv", "w").write("x")
+    library.scan()
+    n = web.get("/api/notices").json(); assert n["unread"] == 1 and n["items"][0]["text"] == "Ready to watch: Brand New" and n["items"][0]["title_id"]
+    assert k.get("/api/notices").json()["items"] == []                                                          # only the person who asked
+    assert web.post("/api/notices/seen", json={}).status_code == 200 and web.get("/api/notices").json()["unread"] == 0
+    library.scan(); assert len(web.get("/api/notices").json()["items"]) == 1                                   # told once
+    with db.conn() as c: c.execute("UPDATE notices SET at=at-31*86400")
+    library.scan(); assert web.get("/api/notices").json()["items"] == []                                       # kept 30 days
+
+
+def test_request_makes_a_want_and_seed_skips_old_arrivals(web, disc):
+    from tellynest import downloads
+    web.post("/api/discover/request", json={"key": "show:tvdb:88"})
+    with db.conn() as c:
+        assert c.execute("SELECT done FROM wants WHERE key='show:tvdb:88'").fetchone()["done"] == 0
+        c.execute("DELETE FROM wants"); c.execute("INSERT INTO watchlist VALUES('boss','film:tmdb:1',1)"); c.execute("INSERT OR IGNORE INTO watchlist VALUES('kid','film:tmdb:77',1)")
+    downloads.seed()
+    with db.conn() as c: assert {(r["username"], r["key"], r["done"]) for r in c.execute("SELECT * FROM wants")} == {
+        ("boss", "film:tmdb:1", 1), ("kid", "film:tmdb:77", 0), ("boss", "show:tvdb:88", 0)}
+    library.scan(); assert web.get("/api/notices").json()["items"] == []                                       # what was already here isn't news
+    web.post("/api/people/kid/delete")
+    with db.conn() as c: assert not c.execute("SELECT 1 FROM wants WHERE username='kid'").fetchone()
+
+
+def test_watcher_scans_when_a_download_finishes(env, monkeypatch):
+    import threading
+    from tellynest import downloads
+    _queue([_q("film:tmdb:5", "movies", "importing")])
+    calls = []; monkeypatch.setattr(library, "scan", lambda: calls.append(1) or True)
+    ev = threading.Event(); t = threading.Thread(target=downloads.watch_forever, args=(ev, 0.05)); t.start()
+    time.sleep(0.3); assert calls == []
+    time.sleep(0.05); _queue([]); time.sleep(0.4); ev.set(); t.join()
+    assert calls == [1]
+
+
+def test_backup_keeps_wants_and_notices(web, disc):
+    web.post("/api/discover/watchlist", json={"key": "film:tmdb:77", "on": True})
+    with db.conn() as c: c.execute("INSERT INTO notices(username, key, title_id, text, at) VALUES('boss','film:tmdb:1',1,'Ready to watch: Test Film',?)", (int(time.time()),))
+    name = web.post("/api/backups", json={}).json()["name"]
+    with db.conn() as c: c.execute("DELETE FROM wants"); c.execute("DELETE FROM notices")
+    assert web.post(f"/api/backups/{name}/restore", json={}).status_code == 200
+    with db.conn() as c: assert c.execute("SELECT count(*) FROM wants").fetchone()[0] == 1 and c.execute("SELECT count(*) FROM notices").fetchone()[0] == 1
+
+
+# ---------- 0.50: "Something's wrong" ----------
+def _wait_check(path, secs=60):
+    for _ in range(secs * 10):
+        with db.conn() as c: r = c.execute("SELECT checked FROM reports WHERE path=? ORDER BY id LIMIT 1", (path,)).fetchone()
+        if r and r["checked"] and "checking" not in r["checked"]: return json.loads(r["checked"])
+        time.sleep(0.1)
+    raise AssertionError("check didn't finish")
+
+
+def test_report_check_and_dismiss(web, monkeypatch):
+    from tellynest import reports, alerts
+    sent = []; monkeypatch.setattr(alerts, "saved", lambda: {"token": "t"}); monkeypatch.setattr(alerts, "send", lambda *a: sent.append(a))
+    ts, film = ids(web); k = person("kid", "correct-horse2")
+    assert k.post("/api/report", json={"file": film, "reason": "other"}).status_code == 400                    # "something else" needs words
+    assert k.post("/api/report", json={"file": film, "reason": "nope"}).status_code == 400
+    with db.conn() as c: trailer = c.execute("SELECT id FROM files WHERE root LIKE 'extra:%'").fetchone()["id"]
+    assert k.post("/api/report", json={"file": trailer, "reason": "noplay"}).status_code in (400, 404)
+    assert k.post("/api/report", json={"file": film, "reason": "noplay", "note": "  stops   at the start "}).status_code == 200
+    assert k.post("/api/report", json={"file": film, "reason": "sync"}).status_code == 200                      # same person again: one report
+    with db.conn() as c:
+        rows = c.execute("SELECT * FROM reports").fetchall(); assert len(rows) == 1 and rows[0]["reason"] == "sync" and rows[0]["note"] == ""
+        path = rows[0]["path"]
+    res = _wait_check(path); assert res["ok"] and "decoded cleanly" in res["lines"][-1]                         # "won't play" checks the file by itself
+    time.sleep(0.2); assert len(sent) == 1 and "kid" in sent[0][1] and "Test Film" in sent[0][1]
+    assert web.post("/api/report", json={"file": film, "reason": "picture"}).status_code == 200
+    time.sleep(0.2); assert len(sent) == 1                                                                      # Gotify once per file
+    assert k.get("/api/settings/reports").status_code == 403 and k.post(f"/api/reports/{rows[0]['id']}/act", json={"what": "dismiss"}).status_code == 403
+    l = web.get("/api/settings/reports").json()["open"]; assert len(l) == 1 and len(l[0]["people"]) == 2 and l[0]["can_fix"] and l[0]["fixer"] == "Radarr"
+    assert l[0]["here"] and l[0]["check"]["lines"][0].startswith("H264 180p · ") and "1 min" in l[0]["check"]["lines"][0]
+    assert [r["state"] for r in k.get(f"/api/reports/mine/{ts['film']}").json()["items"]] == ["open"]
+    assert web.post(f"/api/reports/{l[0]['id']}/act", json={"what": "dismiss", "reply": "It plays fine here."}).status_code == 200
+    assert [n["text"] for n in k.get("/api/notices").json()["items"]] == ["About Test Film: It plays fine here."]
+    assert web.get("/api/settings/reports").json()["open"] == [] and len(web.get("/api/settings/reports").json()["done"]) == 2
+    assert k.get(f"/api/reports/mine/{ts['film']}").json()["items"][0]["state"] == "dismissed"
+
+
+def test_report_fix_goes_to_the_nas_and_a_new_file_closes_it(web):
+    from tellynest import reports
+    ts, film = ids(web); k = person("kid", "correct-horse2")
+    ep = next(i for i in web.get(f"/api/title/{ts['show']}").json()["items"] if i["ep"] == 3)["files"][0]["id"]
+    assert k.post("/api/report", json={"file": ep, "reason": "wrong"}).status_code == 200
+    rid = web.get("/api/settings/reports").json()["open"][0]["id"]
+    assert web.post(f"/api/reports/{rid}/act", json={"what": "explode"}).status_code == 400
+    assert web.post(f"/api/reports/{rid}/act", json={"what": "replace"}).status_code == 200
+    assert web.post(f"/api/reports/{rid}/act", json={"what": "search"}).status_code == 400                      # already on its way
+    assert [n["text"] for n in k.get("/api/notices").json()["items"]] == ["Being fixed: Show S1 E3"]
+    jobs = reports.pending(); assert [(j["key"], j["root"], j["season"], j["ep"], j["what"]) for j in jobs] == [("show:tvdb:2", "tv", 1, 3, "replace")]
+    assert reports.pending() == []                                                                               # handed out once
+    reports.done([{"id": jobs[0]["id"], "ok": False, "note": "Sonarr said 500 to command"}])
+    g = web.get("/api/settings/reports").json()["open"][0]; assert g["state"] == "open" and g["job"].startswith("Didn't work")
+    web.post(f"/api/reports/{rid}/act", json={"what": "replace"}); j = reports.pending()[0]
+    reports.done([{"id": j["id"], "ok": True, "note": "Removed the old file, blocked X, Sonarr is searching."}])
+    assert web.get("/api/settings/reports").json()["open"][0]["job"].startswith("Removed")
+    folder = f"{library.MEDIA}/tv/Show (2021) {{tvdb-2}}/Season 01"
+    os.remove(f"{folder}/Show (2021) - S01E03 - Three [HDTV-720p].mkv"); library.scan()
+    assert web.get("/api/settings/reports").json()["open"][0]["state"] == "fixing"                             # gone, but nothing new yet
+    open(f"{folder}/Show (2021) - S01E03 - Three [WEBDL-1080p].mkv", "w").write("xx"); library.scan()
+    assert web.get("/api/settings/reports").json()["open"] == []
+    assert k.get("/api/notices").json()["items"][0]["text"] == "Fixed, play it again: Show S1 E3"
+    with db.conn() as c: c.execute("UPDATE fixjobs SET state='claimed', at=0")
+    reports.pending()
+    with db.conn() as c: assert {r["state"] for r in c.execute("SELECT state FROM fixjobs")} == {"failed"}               # a job that never came back
+
+
+def test_tv_key_can_report_but_not_manage(web):
+    _, film = ids(web); tv, _, _ = pair(web)
+    assert tv.post("/api/report", json={"file": film, "reason": "language"}).status_code == 200
+    rid = web.get("/api/settings/reports").json()["open"][0]["id"]
+    assert tv.get("/api/settings/reports").status_code == 403
+    for u in (f"/api/reports/{rid}/act", f"/api/reports/{rid}/check"): assert tv.post(u, json={"what": "dismiss"}).status_code == 403, u
+    assert "reports" in backup.TABLES and "reports" in auth.OWN_TABLES
+
+
+# ---------- 0.51: live sport from the guide ----------
+def test_live_sport_from_the_guide(web, tuner):
+    n = int(time.time())
+    with db.conn() as c:
+        c.executemany("INSERT INTO live_channels VALUES(?,?,?,?,?,?)", [(20, 20, "401", "Sky Sports Main Event", "Sky Sports", ""), (21, 21, "402", "Sky Sports Cricket", "Sky Sports", ""),
+                      (22, 22, "403", "TNT Sports 1", "TNT Sports", ""), (23, 23, "404", "Sky Sports News", "Sky Sports", ""), (24, 24, "405", "Dave", "Other", ""), (25, 25, "406", "Eurosport 1", "", "")])
+        P = lambda ch, a, b, t, sub="": c.execute("INSERT INTO live_prog VALUES(?,?,?,?,?,?)", (ch, n + a, n + b, t, sub, ""))
+        P(20, -600, 3000, "Live World Darts Championship"); P(21, 3600, 9000, "Live BBL Sydney.S v Melbourne.R"); P(20, 3600, 9000, "Live BBL Sydney.S v Melbourne.R")
+        P(22, 100, 900, "Serie A: Lecce v Inter"); P(20, 9000, 9900, "Live NFL Fantasy"); P(23, 0, 600, "Live: Transfer news"); P(24, 0, 600, "Live at the Apollo")
+        P(25, 8 * 86400, 8 * 86400 + 60, "Live Tennis"); P(22, 4000, 5000, "Live Italian Supercup", "Inter Milan v Lazio")
+        P(22, 6000, 7000, "Live Cyclo-cross: Hofstade"); P(22, 7300, 8000, "Live Cyclo-cross: Hofstade"); P(25, 7900, 9000, "Live Cyclo-cross: Hofstade")       # parts and a hand-over: one event
+    ev = web.get("/api/live/sport").json()["events"]
+    assert [(e["name"], e["kind"], [x["name"] for x in e["channels"]]) for e in ev] == [
+        ("World Darts Championship", "Darts", ["Sky Sports Main Event"]),
+        ("BBL Sydney.S v Melbourne.R", "Cricket", ["Sky Sports Main Event", "Sky Sports Cricket"]),           # one event, both channels
+        ("Italian Supercup", "Football", ["TNT Sports 1"]),                                                   # no repeats, studio shows, news or other channels
+        ("Cyclo-cross: Hofstade", "Cycling", ["TNT Sports 1", "Eurosport 1"])]
+    assert (ev[3]["start"], ev[3]["stop"], ev[3]["channels"][0]["stop"]) == (n + 6000, n + 9000, n + 8000)
+    assert ev[2]["sub"] == "Inter Milan v Lazio"
+    web.post("/api/settings", json={"hidden": [21]})
+    assert [x["name"] for x in web.get("/api/live/sport").json()["events"][1]["channels"]] == ["Sky Sports Main Event"]       # hidden channels left out
+    with db.conn() as c:
+        c.execute("INSERT INTO recordings(username, channel, chname, title, sub, descr, start, stop, status) VALUES('boss',20,'Sky Sports Main Event','Live NBA: Knicks @ Cavaliers','','',1,2,'done')")
+        c.execute("INSERT INTO recordings(username, channel, chname, title, sub, descr, start, stop, status) VALUES('boss',24,'Dave','Live at the Apollo','','',1,2,'done')")
+    assert [(r["name"], r["kind"]) for r in web.get("/api/live/sport").json()["recorded"]] == [("NBA: Knicks @ Cavaliers", "NBA")]
+    k = person("kid", "correct-horse2"); assert k.get("/api/live/sport").status_code == k.get("/api/live").status_code
+    with db.conn() as c: c.execute("UPDATE users SET live=0 WHERE username='kid'")
+    assert person("kid", "correct-horse2").get("/api/live/sport").status_code == 403                              # no Live TV, no sport
+    assert "sport" in web.get("/api/library").json()["menu"]["rows"]["order"]
+
+
+def test_saved_home_rows_get_live_sport_after_on_now(web):
+    with db.conn() as c: c.execute("INSERT OR REPLACE INTO menus VALUES('boss', ?)", (json.dumps({"rows": {"order": ["onnow", "banner", "continue"], "hidden": []}}),))
+    o = web.get("/api/library").json()["menu"]["rows"]["order"]; assert o[:2] == ["onnow", "sport"] and o.index("season") == o.index("continue") + 1 and o.index("night") == o.index("season") + 1
+
+
+# ---------- 0.52: screen time + Movie night ----------
+def _kid_profile(web, pin=True):
+    name = web.post("/api/profiles", json={"display": "Tom", "maxage": 12}).json()["name"]
+    if pin: assert web.post("/api/profiles/boss", json={"pin": "1234"}).status_code == 200
+    tom = person("boss", "correct-horse"); assert tom.post("/api/profiles/switch", json={"name": name}).status_code == 200
+    return name, tom
+
+
+def test_screen_time_is_off_until_a_parent_sets_it(web):
+    name = web.post("/api/profiles", json={"display": "Tom", "maxage": 12}).json()["name"]
+    tom = person("boss", "correct-horse"); tom.post("/api/profiles/switch", json={"name": name})
+    assert tom.get("/api/screen").json()["limited"] is False
+    assert web.post(f"/api/profiles/{name}/screen", json={"weekday": 30}).status_code == 400                     # the account needs a PIN first
+    web.post("/api/profiles/boss", json={"pin": "1234"})
+    assert web.post(f"/api/profiles/{name}/screen", json={"weekday": 31}).status_code == 400
+    assert web.post(f"/api/profiles/{name}/screen", json={"bed_from": "19:30"}).status_code == 400                # needs both ends
+    assert web.post(f"/api/profiles/boss/screen", json={"weekday": 30}).status_code == 400                         # not on the account itself
+    assert tom.post(f"/api/profiles/{name}/screen", json={}).status_code == 403                                    # not from the child's profile
+    assert web.post(f"/api/profiles/{name}/screen", json={"weekday": 30, "weekend": 60, "bed_from": "19:30", "bed_to": "07:00"}).status_code == 200
+    assert web.post("/api/profiles/boss", json={"pin": ""}).status_code == 400                                     # the PIN has to stay
+    tv, _, _ = pair(web); assert tv.post(f"/api/profiles/{name}/screen", json={}).status_code == 403
+    p = next(x for x in web.get("/api/profiles").json()["profiles"] if x["name"] == name)
+    assert p["screen"] == {"weekday": 30, "weekend": 60, "bed_from": "19:30", "bed_to": "07:00"} and p["today"]["used"] == 0
+    assert web.post(f"/api/profiles/{name}/screen", json={}).status_code == 200 and tom.get("/api/screen").json()["limited"] is False
+
+
+def test_screen_time_counts_once_stops_and_a_pin_adds_more(web, monkeypatch):
+    from tellynest import screen
+    _, film = ids(web); name, tom = _kid_profile(web)
+    with db.conn() as c: c.execute("UPDATE titles SET cert='PG'")
+    web.post(f"/api/profiles/{name}/screen", json={"weekday": 15, "weekend": 15})
+    a = tom.post(f"/api/play/{film}", json={}).json(); b = tom.post(f"/api/play/{film}", json={"cast": True}).json()
+    assert a["sid"] and b["sid"]
+    boss_s = web.post(f"/api/play/{film}", json={}).json()
+    now = time.time()
+    for s in media.sessions.values(): s.fed = now
+    screen.tick(now, now - 10); screen.tick(now + 10, now)
+    assert round(tom.get("/api/screen").json()["used"]) == 20                                                     # two screens, counted once
+    with db.conn() as c: c.execute("UPDATE screen_time SET secs=900")
+    screen.tick(now + 20, now + 10)
+    assert {s.user for s in media.sessions.values()} == {"boss"}                                                  # both of Tom's streams, the cast one too
+    r = tom.post(f"/api/play/{film}", json={}); assert r.status_code == 403 and r.json()["detail"] == "Time's up for today."
+    assert tom.get("/api/library").status_code == 200                                                              # still signed in
+    assert tom.post("/api/screen/more", json={"pin": "0000"}).status_code == 400
+    d = tom.post("/api/screen/more", json={"pin": "1234"}).json(); assert d["reason"] is None and 1700 < d["left"] <= 1800
+    assert tom.post(f"/api/play/{film}", json={}).status_code == 200
+    for _ in range(6): r = tom.post("/api/screen/more", json={"pin": "9999"})
+    assert "Too many" in r.json()["detail"]
+    assert web.post(f"/api/profiles/{name}/more", json={}).json()["extra"] == 60                                 # the parent, no PIN
+    assert tom.post(f"/api/beat/{a['sid']}", json={}).json()["left"] is not None
+
+
+def test_bedtime_goes_past_midnight():
+    from tellynest import screen
+    at = lambda hh, mm: time.mktime((2026, 12, 21, hh, mm, 0, 0, 0, -1))
+    assert screen.in_bedtime("19:30", "07:00", at(22, 0)) and screen.in_bedtime("19:30", "07:00", at(6, 59)) and not screen.in_bedtime("19:30", "07:00", at(7, 0))
+    assert not screen.in_bedtime("19:30", "07:00", at(12, 0)) and screen.in_bedtime("13:00", "15:00", at(14, 0)) and not screen.in_bedtime("", "", at(14, 0))
+
+
+def test_movie_night(web):
+    folder = f"{library.MEDIA}/movies/Grown Up (2020) {{tmdb-9}}"; os.makedirs(folder); open(f"{folder}/Grown Up (2020) [WEBDL-1080p].mkv", "w").write("x")
+    library.scan()
+    with db.conn() as c:
+        c.execute("UPDATE titles SET cert='PG', rating=8, genres='[\"Comedy\"]' WHERE key='film:tmdb:1'"); c.execute("UPDATE titles SET cert='18', rating=8.5, genres='[\"Drama\"]' WHERE key='film:tmdb:9'")
+        ids_ = {r["key"]: r["id"] for r in c.execute("SELECT id, key FROM titles")}
+    a, b = ids_["film:tmdb:1"], ids_["film:tmdb:9"]
+    name, tom = _kid_profile(web)
+    d = web.get("/api/nights").json(); assert [x["name"] for x in d["choices"]] == ["boss", name, "kid"] and "Comedy" in d["genres"]          # admin: other accounts too
+    assert [x["name"] for x in tom.get("/api/nights").json()["choices"]] == ["boss", name]                       # not an admin: own account only
+    assert web.post("/api/nights", json={"people": []}).status_code == 400
+    nid = web.post("/api/nights", json={"people": [name]}).json()["id"]
+    n = web.get(f"/api/nights/{nid}").json(); assert [x["id"] for x in n["items"]] == [a]                          # the 18 film isn't for Tom
+    assert [x["id"] for x in web.get(f"/api/nights/{web.post('/api/nights', json={'people': ['kid']}).json()['id']}").json()["items"]] in ([a, b], [b, a])
+    assert web.post("/api/nights", json={"people": ["kid"], "genre": "Western"}).status_code == 400
+    k = person("kid", "correct-horse2"); assert k.get(f"/api/nights/{nid}").status_code == 404 and k.post(f"/api/nights/{nid}/vote", json={"title": a, "yes": True}).status_code == 404
+    assert tom.post(f"/api/nights/{nid}/vote", json={"title": b, "yes": True}).status_code == 404               # not in this night
+    tom.post(f"/api/nights/{nid}/vote", json={"title": a, "yes": True}); web.post(f"/api/nights/{nid}/vote", json={"title": a, "yes": True})
+    n = tom.get(f"/api/nights/{nid}").json(); assert n["everyone"] == [a] and n["most"][0]["yes"] == ["boss", "Tom"] and n["mine"] == {str(a): True}
+    out = {"X-Tellynest-Outside": "1"}
+    assert web.get(f"/api/nights/{nid}", headers=out).status_code == 404 and web.post("/api/nights", json={"people": [name]}, headers=out).status_code == 404
+    tv, _, _ = pair(web); assert tv.get(f"/api/nights/{nid}").status_code == 403
+    with db.conn() as c: c.execute("UPDATE nights SET made=made-90000")
+    assert web.get(f"/api/nights/{nid}").status_code == 404                                                       # gone after 24 hours
+    assert "night" in web.get("/api/library").json()["menu"]["order"]
+
+
+# ---------- 0.53: first-run setup and Radarr/Sonarr from inside the container ----------
+def _vid(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True); open(path, "w").write("x")
+
+
+@pytest.fixture
+def fresh(tmp_path, monkeypatch):
+    from tellynest import setup
+    monkeypatch.setattr(db, "DATA", str(tmp_path / "config")); monkeypatch.setattr(library, "MEDIA", str(tmp_path / "media")); os.makedirs(db.DATA)
+    _vid(f"{library.MEDIA}/Movies/Alpha (2020)/Alpha (2020).mkv"); _vid(f"{library.MEDIA}/Movies/Beta (2019)/Beta (2019).mp4")
+    _vid(f"{library.MEDIA}/TV Shows/Gamma (2018)/Season 01/Gamma (2018) - S01E01 - Pilot.mkv")
+    _vid(f"{library.MEDIA}/Films 4K/Alpha (2020)/Alpha (2020) [2160p].mkv"); _vid(f"{library.MEDIA}/loose.mkv")
+    db.init(); setup.start(); yield setup
+    setup._forget()
+
+
+def test_setup_makes_the_first_admin_once(fresh):
+    setup = fresh; c = TestClient(main.app); assert setup.CODE
+    assert c.get("/api/setup").json() == {"needed": True} and c.get("/api/setup", headers={"X-Tellynest-Outside": "1"}).status_code == 404
+    assert c.post("/api/setup/admin", json={"code": setup.CODE, "username": "mum", "password": "x"}, headers={"X-Tellynest-Outside": "1"}).status_code == 404
+    assert c.post("/api/setup/admin", json={"code": "AAAA-AAAA", "username": "mum", "password": "long-enough-1"}).status_code == 400
+    assert c.post("/api/setup/admin", json={"code": setup.CODE, "username": "mum", "password": "short"}).status_code == 400
+    assert c.get("/api/library").status_code == 401
+    r = c.post("/api/setup/admin", json={"code": setup.CODE.lower(), "username": "mum", "password": "long-enough-1"}); assert r.status_code == 200
+    assert c.get("/api/library").json()["role"] == "admin" and setup.CODE is None
+    assert c.get("/api/setup").json() == {"needed": False}
+    assert TestClient(main.app).post("/api/setup/admin", json={"code": "AAAA-AAAA", "username": "x2x", "password": "long-enough-1"}).status_code == 404
+    with db.conn() as d: assert [r["username"] for r in d.execute("SELECT username FROM users")] == ["mum"]
+    f = c.get("/api/setup/folders").json()
+    assert f["pick"] == {"movies": "Movies", "tv": "TV Shows", "movie4k": "Films 4K"} and f["loose"] == 1
+    assert {x["folder"]: (x["films"], x["shows"]) for x in f["found"]} == {"Movies": (2, 0), "TV Shows": (0, 1), "Films 4K": (1, 0)}
+    assert c.post("/api/setup/folders", json={"pick": {"movies": "Nope"}}).status_code == 400
+    assert c.post("/api/setup/folders", json={"pick": {"movies": "Movies", "tv": "Movies"}}).status_code == 400
+    assert c.post("/api/setup/folders", json={"pick": {"movies": "../etc"}}).status_code == 400
+    assert c.post("/api/setup/folders", json={"pick": {"movies": "Movies", "tv": "TV Shows", "movie4k": "", "tv4k": ""}}).status_code == 200
+    for _ in range(100):                     # the page started a scan of its own
+        if library.scan(): break
+        time.sleep(0.05)
+    t = c.get("/api/library").json()["titles"]; assert sorted(x["title"] for x in t) == ["Alpha", "Beta", "Gamma"]
+    assert settings.libs_on() == ["movies", "tv"] and settings.get("folders") == {"movies": "Movies", "tv": "TV Shows"}
+    from tellynest import plex
+    assert plex.where(f"{library.MEDIA}/Movies/Alpha (2020)/Alpha (2020).mkv") == [("film:name:alpha:2020", 0, 0)]
+
+
+def test_setup_code_tries_are_limited(fresh):
+    c = TestClient(main.app)
+    for _ in range(5): c.post("/api/setup/admin", json={"code": "AAAA-AAAA", "username": "mum", "password": "long-enough-1"})
+    r = c.post("/api/setup/admin", json={"code": fresh.CODE, "username": "mum", "password": "long-enough-1"}); assert r.status_code == 400 and "Too many" in r.json()["detail"]
+
+
+def test_no_setup_on_a_server_with_people(web):
+    from tellynest import setup
+    setup.start(); assert setup.CODE is None and web.get("/api/setup").json() == {"needed": False}
+    assert TestClient(main.app).post("/api/setup/admin", json={"code": "", "username": "evil", "password": "long-enough-1"}).status_code == 404
+    k = person("kid", "correct-horse2"); assert k.get("/api/setup/folders").status_code == 403 and k.get("/api/settings/arrs").status_code == 403
+    tv, _, _ = pair(web); assert tv.get("/api/settings/arrs").status_code == 403
+    assert web.get("/api/settings/arrs", headers={"X-Tellynest-Outside": "1"}).status_code == 404
+
+
+@pytest.fixture
+def fake_arr():
+    import http.server, threading
+    seen = []
+    film = {"id": 5, "title": "Test Film", "year": 2020, "tmdbId": 1, "hasFile": True, "path": "/data/movies/Test Film (2020) {tmdb-1}", "overview": "A film for tests.",
+            "genres": ["Drama"], "ratings": {"imdb": {"value": 7.25}}, "certification": "PG", "runtime": 1, "images": [],
+            "movieFile": {"id": 9, "path": "/data/movies/Test Film (2020) {tmdb-1}/Test Film (2020) [WEBDL-1080p][h264].mkv"}}
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def answer(self, body, code=200):
+            b = json.dumps(body).encode(); self.send_response(code); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
+        def do_GET(self):
+            seen.append(("GET", self.path))
+            if self.headers.get("X-Api-Key") != "k" * 32: return self.answer({}, 401)
+            p = self.path.split("?")[0]
+            if p == "/api/v3/system/status": return self.answer({"appName": "Radarr", "version": "6.0"})
+            if p == "/api/v3/queue": return self.answer({"records": [{"movie": film, "status": "downloading", "size": 100, "sizeleft": 25, "timeleft": "00:05:00", "downloadId": "d1"}]})
+            if p == "/api/v3/wanted/missing": return self.answer({"records": []})
+            if p == "/api/v3/movie": return self.answer([film])
+            if p == "/api/v3/history/movie": return self.answer([{"id": 3, "eventType": "grabbed", "downloadId": "d0", "date": "2026-01-01", "sourceTitle": "Bad.Release"},
+                                                                 {"id": 4, "eventType": "downloadFolderImported", "downloadId": "d0", "date": "2026-01-02"}])
+            self.answer({}, 404)
+        def do_POST(self):
+            seen.append(("POST", self.path, self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())); self.answer({})
+        def do_DELETE(self):
+            seen.append(("DELETE", self.path)); self.answer({})
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{s.server_port}", seen
+    s.shutdown()
+
+
+def test_radarr_from_inside_the_container(web, fake_arr):
+    from tellynest import arrs, reports
+    url, seen = fake_arr
+    assert web.post("/api/settings/arrs/test", json={"kind": "movies", "url": url, "key": "k" * 32}).json()["ok"] is True
+    assert web.post("/api/settings/arrs/test", json={"kind": "tv", "url": url, "key": "k" * 32}).json() == {"ok": False, "said": "That's Radarr, not Sonarr."}
+    assert web.post("/api/settings/arrs/test", json={"kind": "movies", "url": url, "key": "j" * 32}).json()["ok"] is False
+    assert web.post("/api/settings/arrs/test", json={"kind": "movies", "url": "file:///etc/passwd", "key": "k" * 32}).status_code == 400
+    assert web.post("/api/settings/arrs", json={"change": {"movies": {"url": url, "key": "short"}}}).status_code == 400
+    d = web.post("/api/settings/arrs", json={"change": {"movies": {"url": url, "key": "k" * 32}}}).json()
+    assert d["arrs"]["movies"] == {"name": "Radarr", "app": "radarr", "url": url, "key": True} and "k" * 32 not in json.dumps(web.get("/api/settings/arrs").json())
+    assert os.stat(os.path.join(db.DATA, "arrs.json")).st_mode & 0o777 == 0o600
+    web.post("/api/settings/arrs", json={"change": {"movies": {"url": url, "key": ""}}}); assert arrs.load()["movies"]["key"] == "k" * 32       # empty key keeps it
+    arrs.queue_once(arrs._arrs())
+    q = json.load(open(os.path.join(db.DATA, "queue.json"))); assert q["items"][0]["key"] == "film:tmdb:1" and q["items"][0]["left"] == 25
+    assert arrs.details_once(arrs._arrs()) == 1
+    _, film = ids(web); assert web.get(f"/api/title/{film}").json()["overview"] == "A film for tests."
+    with db.conn() as c: fid = c.execute("SELECT id FROM files WHERE root='movies' AND path LIKE '%h264].mkv'").fetchone()["id"]
+    rid = web.post("/api/report", json={"file": fid, "reason": "picture"}).json()["id"]
+    assert web.post(f"/api/reports/{rid}/act", json={"what": "replace"}).status_code == 200
+    seen.clear(); arrs.fixes_once(arrs._arrs())
+    assert ("DELETE", "/api/v3/moviefile/9") in seen and any(x[:2] == ("POST", "/api/v3/history/failed/3") for x in seen) and any('"MoviesSearch"' in x[2] for x in seen if x[0] == "POST" and x[1] == "/api/v3/command")
+    with db.conn() as c: assert c.execute("SELECT state FROM fixjobs").fetchone()["state"] == "done"
+
+
+def test_server_jobs_and_container_jobs_never_both_run(web, fake_arr):
+    from tellynest import arrs
+    url, seen = fake_arr
+    open(os.path.join(db.DATA, "host-jobs"), "w").close()
+    assert web.post("/api/settings/arrs", json={"change": {"movies": {"url": url, "key": "k" * 32}}}).status_code == 403
+    assert web.post("/api/settings/arrs/test", json={"kind": "movies", "url": url, "key": "k" * 32}).status_code == 403
+    assert web.get("/api/settings/arrs").json()["host"] is True and not os.path.exists(os.path.join(db.DATA, "arrs.json"))
+    stop = threading.Event(); t = threading.Thread(target=arrs.run_forever, args=(stop,)); t.start(); t.join(2)
+    assert not t.is_alive() and seen == []                       # returned at once, asked nothing
+    os.remove(os.path.join(db.DATA, "host-jobs"))
+    stop = threading.Event(); t = threading.Thread(target=arrs.run_forever, args=(stop,)); t.start(); time.sleep(0.5)
+    assert t.is_alive() and seen == [] and not os.path.exists(os.path.join(db.DATA, "queue.json"))       # no arrs.json: waits, asks nothing
+    stop.set(); arrs._soon.set(); t.join(2); assert not t.is_alive()

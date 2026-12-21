@@ -170,6 +170,8 @@ struct HomeView: View {
     let open: (RootView.Part) -> Void
     @Environment(AppModel.self) private var model
     @Environment(Stage.self) private var stage
+    @State private var because: [Because] = []
+    @State private var seasonal: SeasonRows?
 
     var body: some View {
         let films = Picks(titles: model.library.titles, kind: "film"), shows = Picks(titles: model.library.titles, kind: "show")
@@ -177,7 +179,17 @@ struct HomeView: View {
         Page(top: 0) {
             Feature(picks: [nf.first, ns.first, nf.dropFirst().first, ns.dropFirst().first, nf.dropFirst(2).first].compactMap { $0 })
             ContinueShelf()
+            if let s = seasonal, let name = s.name { PosterShelf(name: name, titles: (s.films ?? []).compactMap { model.byID[$0] }) }
+            if let s = seasonal, let name = s.episodesName, let eps = s.episodes, !eps.isEmpty {
+                Shelf(name: name) {
+                    ForEach(eps, id: \.key) { e in
+                        WideCard(path: "/api/art/\(e.id)/e\(e.season)x\(e.ep)", name: e.name, sub: "\(e.show)  ·  S\(e.season) E\(e.ep)") { playEpisode(e) }
+                    }
+                }
+            }
             if !model.saved.isEmpty { Shelf(name: "Watchlist") { ForEach(model.saved.prefix(20)) { SavedPoster(item: $0) } } }
+            ForEach(because) { b in PosterShelf(name: "Because you watched \(b.title)", titles: b.items.compactMap { model.byID[$0] }) }
+            ForEach(model.library.lists ?? []) { l in PosterShelf(name: l.name, titles: l.items.compactMap { model.byID[$0] }) }
             if !model.onNow.isEmpty {
                 Shelf(name: model.onNow.contains(where: \.fav) ? "On now: your favourites" : "On now") {
                     ForEach(model.onNow) { c in
@@ -193,11 +205,22 @@ struct HomeView: View {
             PosterShelf(name: "Highly rated films you haven't watched", titles: films.rated)
             ForEach(films.genreShelves(1), id: \.name) { PosterShelf(name: "\($0.name) films to try", titles: $0.titles) }
         }
+        .task { because = (try? await model.api.because()) ?? [] }
+        .task { seasonal = try? await model.api.seasonRows() }
         .task {
             while !Task.isCancelled {
                 if stage.showing == nil { await model.loadChannels() }
                 try? await Task.sleep(for: .seconds(60))
             }
+        }
+    }
+
+    /// An episode from a seasonal row, like "Merry Christmas, Mr. Bean"
+    private func playEpisode(_ e: SeasonRows.Episode) {
+        Task {
+            guard let d = try? await model.api.detail(e.id) else { return }
+            guard let i = d.items.first(where: { $0.season == e.season && $0.ep == e.ep }), let f = i.files.first else { return }
+            stage.showing = .video(Playing(detail: d, item: i, file: f, from: i.started ? i.pos : 0))
         }
     }
 }

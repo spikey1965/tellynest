@@ -29,12 +29,43 @@ state = {"last": None, "error": None}
 _lock = threading.Lock()
 
 
-def playlist_url():
+def _saved():
     try:
         with open(os.path.join(db.DATA, "livetv.json")) as f:
-            return json.load(f)["playlist"]
-    except (OSError, ValueError, KeyError):
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _tuner():
+    try:
+        from tnlive import addon
+        return addon if addon.state["started"] else None
+    except ImportError:
         return None
+
+
+def builtin():
+    """True when live TV comes from the built-in tuner (the add-on) rather than a Tunerkit address"""
+    return bool(_saved().get("builtin") and _tuner())
+
+
+def playlist_url():
+    d = _saved()
+    t = _tuner() if d.get("builtin") else None
+    return t.playlist_url() if t else d.get("playlist")     # add-on not running: back to the Tunerkit address, if there is one
+
+
+def use_builtin(on):
+    """Switch live TV between the built-in tuner and the Tunerkit address. The Tunerkit address is kept, to go back to."""
+    if on and not _tuner():
+        raise ValueError("The Live TV add-on isn't unlocked.")
+    d = _saved() | {"builtin": bool(on)}
+    path = os.path.join(db.DATA, "livetv.json")
+    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(d, f)
+    os.replace(path + ".tmp", path)
+    refresh()
 
 
 ADDRESS = re.compile(r"(https?://[^/\s]+)/o/([^/\s]+)/playlist\.m3u8?")
@@ -54,7 +85,7 @@ def set_playlist(url):
         raise ValueError("That address has no channels in it. Nothing was changed.")
     path = os.path.join(db.DATA, "livetv.json")
     with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:       # it's private: anyone who has it can watch
-        json.dump({"playlist": url}, f)
+        json.dump(_saved() | {"playlist": url, "builtin": False}, f)
     os.replace(path + ".tmp", path)
     refresh()
 
@@ -161,6 +192,69 @@ def channels(user):
             out.append({"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "logo": r["logo"],
                         "fav": r["id"] in favs, "now": on, "next": (g[1] if len(g) > 1 else None) if on else (g[0] if g else None)})
     return {"channels": out, "error": state["error"], "time": now}
+
+
+# ---------- 0.51: live sport, straight from the guide ----------
+# Only titles that start with "Live" count: the guides list repeats and old matches as "A v B" too, so that's the one reliable sign.
+SPORT_CH = re.compile(r"(?i)sky sports|tnt sport|premier sports|eurosport|^mutv$|^lfctv$")
+NOT_SPORT_CH = re.compile(r"(?i)^sky sports news|irish version|uk version")
+NOT_EVENT = re.compile(r"(?i)highlight|hlts|classics|reload|magazine|review|preview|rewind|replay|\bshow\b|wrap|news|insiders|fantasy|good morning|build.?up|countdown|reaction")
+KINDS = (("Darts", r"darts"), ("Cricket", r"cricket|\bodi\b|\bt20\b|\btest\b|\bbbl\b|\bipl\b|ashes"), ("NFL", r"\bnfl\b"), ("NBA", r"\bnba\b"),
+         ("Ice hockey", r"\bnhl\b|\beihl\b|ice hockey"), ("Rugby", r"rugby|\burc\b|top 14|premiership rugby|six nations|super league"),
+         ("Golf", r"golf|\bpga\b|\bwtgl\b|\bliv\b|ryder"), ("Cycling", r"cycl|tour de"), ("Tennis", r"tennis|\batp\b|\bwta\b|wimbledon"),
+         ("Snooker", r"snooker"), ("Boxing and UFC", r"boxing|\bufc\b|fight"), ("Horse racing", r"horse|sky sports racing|racecourse|\bhurdle|chase\b|stakes"),
+         ("Motor racing", r"\bf1\b|formula|motogp|indycar|nascar|grand prix|rally"), ("Skiing", r"\bski"), ("Football", r"football|premier league|\bpl\b|\befl\b|laliga|la liga|serie a|bundesliga|ligue 1|supercup|\bcup\b|\bspfl\b|\bwsl\b|\bmnf\b|champions league|europa"))
+
+
+def sport_kind(text):
+    for name, rx in KINDS:
+        if re.search(rx, text, re.I):
+            return name
+    return "Sport"
+
+
+def sport_title(title):
+    """'Live World Darts Championship' -> 'World Darts Championship', or None when it isn't live sport"""
+    m = re.match(r"(?i)live\b:?\s*(.+)", (title or "").strip())
+    if not m or NOT_EVENT.search(m[1]):
+        return None
+    return m[1]
+
+
+def is_sport_channel(name):
+    return bool(SPORT_CH.search(name or "")) and not NOT_SPORT_CH.search(name or "")
+
+
+def sport(user, admin=False, ahead=7 * 86400):
+    """Live sport on the channels this server shows: what's on now and coming up, one entry per event (simulcasts joined)."""
+    now = int(time.time())
+    off = set(settings.get("hidden"))
+    with db.conn() as c:
+        booked = {tuple(r) for r in c.execute("SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording')")}
+        out = {}
+        for r in c.execute("""SELECT p.*, ch.name chname, ch.logo FROM live_prog p JOIN live_channels ch ON ch.id=p.channel
+                              WHERE p.stop>? AND p.start<? AND p.title LIKE 'live%' ORDER BY p.start, ch.ord""", (now, now + ahead)):
+            name = sport_title(r["title"])
+            if not name or r["channel"] in off or not is_sport_channel(r["chname"]):
+                continue
+            # the same event on another channel, or its next part, joins up when it overlaps or follows on within 15 minutes
+            e = next((x for x in out.setdefault(name.lower(), []) if x["start"] <= r["start"] <= x["stop"] + 900), None)
+            if not e:
+                e = {"name": name, "sub": r["sub"] if r["sub"] != name else "", "descr": r["descr"], "kind": sport_kind(f"{name} {r['chname']}"),
+                     "start": r["start"], "stop": r["stop"], "channels": []}
+                out[name.lower()].append(e)
+            e["stop"] = max(e["stop"], r["stop"])
+            ch = next((x for x in e["channels"] if x["id"] == r["channel"]), None)
+            if ch:
+                ch["stop"] = max(ch["stop"], r["stop"]); ch["rec"] = ch["rec"] or (r["channel"], r["start"]) in booked
+            else:
+                e["channels"].append({"id": r["channel"], "name": r["chname"], "logo": r["logo"], "start": r["start"], "stop": r["stop"], "rec": (r["channel"], r["start"]) in booked})
+        mine = "" if admin else " AND username=?"
+        done = [dict(x) for x in c.execute(f"SELECT id, title, sub, chname, start, stop, dur FROM recordings WHERE status='done'{mine} ORDER BY start DESC LIMIT 200",
+                                           () if admin else (user,))]
+    recorded = [x | {"name": sport_title(x["title"]), "kind": sport_kind(f"{x['title']} {x['chname']}")} for x in done
+                if sport_title(x["title"]) and is_sport_channel(x["chname"])][:30]
+    return {"events": sorted((e for l in out.values() for e in l), key=lambda e: e["start"]), "recorded": recorded, "time": now}
 
 
 def grid(start=0):

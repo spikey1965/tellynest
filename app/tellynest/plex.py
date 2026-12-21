@@ -79,7 +79,8 @@ def _open():
 def where(path):
     """[(title key, season, episode)] for a file, named the way the library does it"""
     parts = os.path.relpath(path, library.MEDIA).split(os.sep)
-    kind = dict(library.ROOTS).get(parts[0])
+    root = {library.folder(r): r for r, _ in library.ROOTS}.get(parts[0])
+    kind = dict(library.ROOTS).get(root)
     if not kind or len(parts) < 3 or library.is_extra(os.sep.join(parts[2:])):
         return []
     key = library.parse_folder(parts[1], kind)[0]
@@ -128,9 +129,11 @@ def listing():
                              key=lambda x: -x["watched"]), "made": _got["made"]}
 
 
-def bring(username, who):
-    """Add a Plex user's history to an account. What the account already has stays. Returns how many were added."""
-    p = people().get(who)
+def bring(username, who, found=None, since=0):
+    """Bring a Plex user's history into an account or profile. For each film or episode the newer of the two wins, so something
+    finished in Plex after starting it here is marked as watched, and the other way round nothing is undone. since: only what Plex
+    did after the last catch-up, so something marked unwatched here (which removes it) doesn't come back from old Plex history. Returns how many changed."""
+    p = (found if found is not None else people()).get(who)
     if not p:
         raise ValueError("That Plex user has nothing to bring over.")
     with db.conn() as c:
@@ -138,8 +141,49 @@ def bring(username, who):
         if not u:
             raise ValueError("That account doesn't exist.")
         before = c.total_changes
-        c.executemany("INSERT OR IGNORE INTO progress VALUES(?,?,?,?,?,?,?,?)", [(u["username"], *spot, *row) for spot, row in p["seen"].items()])
-        return c.total_changes - before
+        c.executemany("""INSERT INTO progress VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(username, key, season, ep) DO UPDATE SET
+                         pos=excluded.pos, dur=excluded.dur, done=excluded.done, updated=excluded.updated WHERE excluded.updated>progress.updated""",
+                      [(u["username"], *spot, *row) for spot, row in p["seen"].items() if row[3] > since])
+        n = c.total_changes - before
+        c.execute("UPDATE users SET plex_at=? WHERE username=?", (int(time.time()), u["username"]))
+        return n
+
+
+def link(username, who):
+    """Which Plex user an account or profile follows. None stops it."""
+    with db.conn() as c:
+        if not c.execute("UPDATE users SET plex_at=CASE WHEN plex IS ? THEN plex_at ELSE 0 END, plex=? WHERE username=?", (who, who, username)).rowcount:
+            raise ValueError("That account doesn't exist.")
+
+
+def sync_all():
+    """Everyone linked to a Plex user, with one read of Plex's data. Returns {username: changed}."""
+    with db.conn() as c:
+        linked = [(r["username"], r["plex"], r["plex_at"]) for r in c.execute("SELECT username, plex, plex_at FROM users WHERE plex IS NOT NULL")]
+    if not linked or not available():
+        return {}
+    found, out = people(), {}
+    for username, who, at in linked:
+        try:
+            out[username] = bring(username, who, found, at)
+        except ValueError:
+            out[username] = 0           # nothing in Plex for them yet
+    return out
+
+
+def run_forever(stopped):
+    """Every night at 04:00, after the 03:00 backup, while it's switched on in Settings"""
+    from . import settings
+    last = None
+    while not stopped.wait(300):
+        try:
+            today = time.strftime("%Y-%m-%d")
+            if time.localtime().tm_hour == 4 and last != today and settings.get("plex_sync"):
+                last = today
+                done = sync_all()
+                log.info("nightly Plex sync: %d linked, %d changed", len(done), sum(done.values()))
+        except Exception:
+            log.exception("nightly Plex sync")
 
 
 def bring_later(username, who):

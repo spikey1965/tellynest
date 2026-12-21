@@ -11,9 +11,13 @@ DEFAULTS = {"libs": {k: {"on": True, "name": n} for k, n in LIBS.items()}, "scan
             "previews": True,                                               # pictures for skipping, and Skip Intro
             "hidden": [],                                                   # channels nobody is shown
             "convert": {"most": 2, "engine": "auto", "quality": 0},         # 0 = the original picture is allowed
-            "network": {"url": ""}}                                         # "" = the address from the NAS setup
+            "network": {"url": ""},                                         # "" = the address from the NAS setup
+            "audio": {"surround": True, "lang": "eng", "subs": "off", "sublang": "eng"},   # surround for TVs; languages new people start with
+            "plex_sync": True,                                              # bring linked people's Plex history over every night
+            "folders": {}}                                                  # 0.53: library -> its folder under /media, when it isn't named like the library
 PICK = {"dvr": {"early": (0, 1, 2, 5, 10), "late": (0, 3, 5, 10, 15, 30), "keep": (0, 7, 30, 90, 365)},
         "convert": {"most": (1, 2, 3, 4), "engine": ("auto", "cpu"), "quality": (0, 1080, 720, 480)}}
+FOLDER = re.compile(r"[^/\\\x00-\x1f.][^/\\\x00-\x1f]{0,99}")      # one folder name, not hidden, no slashes
 SCAN_HOURS = (0, 1, 3, 6, 12, 24)               # 0 = only when asked
 KEEP = (7, 14, 30)
 
@@ -48,7 +52,13 @@ def clean(key, v):
         if set(v) != set(PICK[key]) or any(type(x) not in (int, str) or x not in PICK[key][k] for k, x in v.items()):
             raise ValueError("Pick these settings from the lists.")
         return v
-    if key == "previews":
+    if key == "audio":
+        from .auth import LANGS             # auth reads settings, so not at the top
+        v = DEFAULTS["audio"] | v if isinstance(v, dict) else {}
+        if set(v) != set(DEFAULTS["audio"]) or not isinstance(v["surround"], bool) or v["lang"] not in (*LANGS, "file") or v["subs"] not in ("off", "foreign", "always") or v["sublang"] not in LANGS:
+            raise ValueError("Pick the sound settings from the lists.")
+        return v
+    if key in ("previews", "plex_sync"):
         if not isinstance(v, bool):
             raise ValueError("That setting is on or off.")
         return v
@@ -60,6 +70,10 @@ def clean(key, v):
         if not isinstance(v, list) or len(v) > 20000 or any(type(x) is not int or not 0 <= x < 2 ** 63 for x in v):
             raise ValueError("That list of channels isn't right.")
         return sorted(set(v))
+    if key == "folders":
+        if not isinstance(v, dict) or not set(v) <= set(LIBS) or any(not isinstance(x, str) or x and not FOLDER.fullmatch(x) for x in v.values()):
+            raise ValueError("A folder is one name inside the media folder.")
+        return {k: x for k, x in v.items() if x and x != k}
     if key == "network":
         u = v.get("url") if isinstance(v, dict) and set(v) == {"url"} else None
         if not isinstance(u, str) or (u := u.strip().rstrip("/").lower()) and not re.fullmatch(r"https?://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?", u):

@@ -105,6 +105,7 @@ struct TitleView: View {
             }
             HStack(spacing: 22) {
                 SaveButton(id: d.id)
+                ListButton(id: d.id)
                 if d.isShow {
                     Menu("Whole show") {
                         Button("Mark watched") { markAll(d, true) }
@@ -144,11 +145,22 @@ struct TitleView: View {
         Task { try? await model.api.watched(d.id, i, !i.done); try? await model.reload(); await load() }
     }
 
+    /// Season cards from the server, or plain ones made here for an older server.
+    private func cards(_ d: Detail) -> [Detail.SeasonCard] {
+        if let c = d.seasonCards { return c }
+        var out: [Detail.SeasonCard] = []
+        for n in d.seasons {
+            let eps: Int = d.items.filter { $0.season == n }.count
+            out.append(Detail.SeasonCard(season: n, eps: eps, watched: 0, poster: "/api/art/\(d.id)/poster"))
+        }
+        return out
+    }
+
     @ViewBuilder private func episodes(_ d: Detail) -> some View {
         if d.seasons.count > 1 {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 26) {
-                    ForEach(d.seasonCards ?? d.seasons.map { Detail.SeasonCard(season: $0, eps: d.items.filter { i in i.season == $0 }.count, watched: 0, poster: "/api/art/\(d.id)/poster") }, id: \.season) { c in
+                    ForEach(cards(d), id: \.season) { c in
                         SeasonPoster(card: c, on: season == c.season) { season = c.season }
                     }
                 }
@@ -237,6 +249,37 @@ struct SaveButton: View {
     var body: some View {
         if model.library.watchlist != nil {
             Button(model.isSaved(id) ? "Remove from watchlist" : "Add to watchlist") { Task { stage.say(await model.toggleSaved(id)) } }.buttonStyle(Pill())
+        }
+    }
+}
+
+/// Add to one of this person's own lists, take it out, or start a new list with it.
+struct ListButton: View {
+    let id: Int
+    @Environment(AppModel.self) private var model
+    @Environment(Stage.self) private var stage
+    @State private var naming = false
+    @State private var name = ""
+    var body: some View {
+        if let lists = model.library.lists {
+            Menu("Add to list") {
+                ForEach(lists) { l in
+                    Button { Task { stage.say(await model.list(id, in: l)) } } label: {
+                        Label(l.name, systemImage: l.items.contains(id) ? "checkmark.circle.fill" : "circle")
+                    }
+                }
+                Button { naming = true } label: { Label("New list…", systemImage: "plus") }
+            }
+            .menuStyle(.button).buttonStyle(Pill())
+            .alert("New list", isPresented: $naming) {
+                TextField("Name", text: $name)
+                Button("Make it") {
+                    let n = name.trimmingCharacters(in: .whitespaces)
+                    name = ""
+                    if !n.isEmpty { Task { stage.say(await model.list(id, in: nil, newName: n)) } }
+                }
+                Button("Cancel", role: .cancel) { name = "" }
+            }
         }
     }
 }

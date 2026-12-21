@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS people_in(
   key TEXT NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL, photo TEXT NOT NULL, PRIMARY KEY(key, ord));
 CREATE INDEX IF NOT EXISTS people_name ON people_in(name);
 CREATE TABLE IF NOT EXISTS details(key TEXT PRIMARY KEY, directors TEXT NOT NULL, reviews TEXT NOT NULL, similar TEXT NOT NULL);
+-- an admin's own choice: this title is (pick 1) or isn't (pick 0) in a seasonal row, whatever the rules say
+CREATE TABLE IF NOT EXISTS season_picks(key TEXT NOT NULL, season TEXT NOT NULL, pick INTEGER NOT NULL, PRIMARY KEY(key, season));
 -- reviews people here write themselves: 1 to 5 stars and a few words
 CREATE TABLE IF NOT EXISTS own_reviews(key TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE, stars INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, PRIMARY KEY(key, username));
 -- each person's own side menu order
@@ -67,6 +69,33 @@ CREATE TABLE IF NOT EXISTS live_fav(
 CREATE TABLE IF NOT EXISTS watchlist(
   username TEXT NOT NULL COLLATE NOCASE, key TEXT NOT NULL, added INTEGER NOT NULL, PRIMARY KEY(username, key));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- 0.49: what someone asked for (request or watchlist) and is waiting for; done once it's in their library
+CREATE TABLE IF NOT EXISTS wants(username TEXT NOT NULL COLLATE NOCASE, key TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', since INTEGER NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(username, key));
+-- 0.49: the bell, top right: "Ready to watch", kept 30 days
+CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, key TEXT NOT NULL, title_id INTEGER,
+  text TEXT NOT NULL, at INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS notices_user ON notices(username, at);
+-- 0.50: "Something's wrong" reports, and the fixes handed to Radarr/Sonarr on the NAS
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, who TEXT NOT NULL DEFAULT '', key TEXT NOT NULL, title TEXT NOT NULL,
+  root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, season INTEGER, ep INTEGER, reason TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL, reply TEXT NOT NULL DEFAULT '', checked TEXT NOT NULL DEFAULT '', job TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS reports_path ON reports(path, state);
+-- 0.52: screen time used per profile per day (seconds), and a parent's extra minutes (until = when the extra half hour ends)
+CREATE TABLE IF NOT EXISTS screen_time(username TEXT NOT NULL COLLATE NOCASE, day TEXT NOT NULL, secs REAL NOT NULL DEFAULT 0, extra INTEGER NOT NULL DEFAULT 0,
+  until INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(username, day));
+-- 0.52: Movie night. The pool is fixed when it's made; a night lasts 24 hours
+CREATE TABLE IF NOT EXISTS nights(id TEXT PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, people TEXT NOT NULL, pool TEXT NOT NULL, made INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS night_votes(night TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE, title_id INTEGER NOT NULL, yes INTEGER NOT NULL,
+  PRIMARY KEY(night, username, title_id));
+CREATE TABLE IF NOT EXISTS fixjobs(id INTEGER PRIMARY KEY, path TEXT NOT NULL, root TEXT NOT NULL, key TEXT NOT NULL, season INTEGER, ep INTEGER,
+  what TEXT NOT NULL, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+-- a person's own lists of titles, by key so they last through a rescan
+CREATE TABLE IF NOT EXISTS lists(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL, keys TEXT NOT NULL DEFAULT '[]', created INTEGER NOT NULL);
+-- what was played, by whom, on what: for Settings > Activity. One row per sitting, kept 90 days
+CREATE TABLE IF NOT EXISTS plays(at INTEGER NOT NULL, last INTEGER NOT NULL, username TEXT NOT NULL, what TEXT NOT NULL, title_id INTEGER, season INTEGER, ep INTEGER,
+  live INTEGER NOT NULL DEFAULT 0, device TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '', height INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS plays_at ON plays(at);
 """
 
 # added in 0.3: what each person may open
@@ -74,8 +103,14 @@ TITLE_COLUMNS = (("cinema", "TEXT"), ("home", "TEXT"),         # dates as YYYY-M
                  ("collection", "TEXT"))                       # film series, or the channel a show comes from
 USER_COLUMNS = (("libs", "TEXT NOT NULL DEFAULT 'movies,movie4k,tv,tv4k'"), ("live", "INTEGER NOT NULL DEFAULT 1"),
                 ("streams", "INTEGER NOT NULL DEFAULT 2"), ("record", "INTEGER NOT NULL DEFAULT 0"))
-PICTURE = (("picture", "TEXT NOT NULL DEFAULT ''"),)          # a small JPEG, as base64 so it fits in a backup
+TWOSTEP = (("totp", "TEXT NOT NULL DEFAULT ''"), ("totp_codes", "TEXT NOT NULL DEFAULT '[]'"), ("totp_step", "INTEGER NOT NULL DEFAULT 0"))   # two-step sign-in from away
+PICTURE = (("picture", "TEXT NOT NULL DEFAULT ''"),)
+SCREEN = (("st_weekday", "INTEGER"), ("st_weekend", "INTEGER"), ("bed_from", "TEXT NOT NULL DEFAULT ''"), ("bed_to", "TEXT NOT NULL DEFAULT ''"))   # 0.52: minutes a day, bedtime HH:MM          # a small JPEG, as base64 so it fits in a backup
 LANGUAGE_COLUMNS = (("audio", "TEXT NOT NULL DEFAULT 'eng'"), ("subs", "TEXT NOT NULL DEFAULT 'off'"), ("sublang", "TEXT NOT NULL DEFAULT 'eng'"))
+# profiles inside an account: parent is the account it belongs to (none for a real account), maxage the age limit (none = no limit),
+# unrated = also shows titles with no age rating, pin = a salted hash of the 4-digit PIN (on any profile, the account's own too)
+PROFILE_COLUMNS = (("plex", "INTEGER"), ("plex_at", "INTEGER NOT NULL DEFAULT 0"),      # the Plex user whose history it follows, and when it last did
+                   ("parent", "TEXT"), ("display", "TEXT NOT NULL DEFAULT ''"), ("maxage", "INTEGER"), ("unrated", "INTEGER NOT NULL DEFAULT 0"), ("pin", "TEXT NOT NULL DEFAULT ''"))
 
 
 @contextmanager
@@ -94,11 +129,12 @@ def init():
     with conn() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
-        for table, columns in (("users", USER_COLUMNS + LANGUAGE_COLUMNS + PICTURE), ("invites", USER_COLUMNS[-1:] + (("plex", "INTEGER"),)),       # whose Plex history comes with it
+        for table, columns in (("users", USER_COLUMNS + LANGUAGE_COLUMNS + PICTURE + PROFILE_COLUMNS + TWOSTEP + SCREEN), ("invites", USER_COLUMNS[-1:] + (("plex", "INTEGER"),)),       # whose Plex history comes with it
                                ("made", (("tail", "BLOB"), ("tail_at", "REAL NOT NULL DEFAULT 0"), ("credits", "TEXT"), ("tail_seen", "INTEGER NOT NULL DEFAULT 0"))), ("titles", TITLE_COLUMNS),
                                ("sessions", (("name", "TEXT NOT NULL DEFAULT ''"), ("created", "INTEGER NOT NULL DEFAULT 0"),     # a name = a TV
-                                             ("device", "TEXT NOT NULL DEFAULT ''"), ("seen", "INTEGER NOT NULL DEFAULT 0"))),
-                               ("details", (("latest", "TEXT NOT NULL DEFAULT '[]'"), ("scores", "TEXT NOT NULL DEFAULT '{}'")))):
+                                             ("device", "TEXT NOT NULL DEFAULT ''"), ("seen", "INTEGER NOT NULL DEFAULT 0"),
+                                             ("home", "TEXT NOT NULL DEFAULT ''"))),           # the account signed in; username is the profile in use
+                               ("details", (("latest", "TEXT NOT NULL DEFAULT '[]'"), ("scores", "TEXT NOT NULL DEFAULT '{}'"), ("words", "TEXT NOT NULL DEFAULT '[]'")))):
             have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns:
                 if name not in have:

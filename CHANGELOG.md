@@ -1,8 +1,23 @@
 # Changelog
 
-## Unreleased (0.31.0)
+## Unreleased (0.53.0)
 
-Not released yet. This is the code as it runs at home today.
+Not released yet.
+
+Added since 0.31.0:
+
+- First-run setup in the browser: a one-time setup code from the server's log, your admin account, which folder is films or TV (any names), then Radarr and Sonarr if you have them. The setup is gone once there's an account.
+- Radarr and Sonarr connected from inside Tellynest (Settings > Radarr & Sonarr), with a Test button. They give posters, descriptions and episode names, download progress badges, and "Find a new copy". Keys are kept in config/arrs.json (mode 600) and never sent back to the browser.
+- Library folders can have any name.
+- Screen time for children's profiles: daily limits for weekdays and weekends, a bedtime, a warning 5 minutes before, and half an hour more with the account's PIN. It's counted and stopped on the server, Chromecast and AirPlay included.
+- Movie night: everyone votes yes or no on their own phone. It only offers films that everyone there is allowed to watch.
+- Live sport from the TV guide (Sports page and a home row), with Watch live and Record.
+- "Something's wrong" reports, with a file check and Settings > Reports.
+- Download progress on posters, and a bell for "Ready to watch".
+- Profiles with age limits and PINs, Chromecast, AirPlay, a My profile page, seasonal rows, a redesigned Settings and Appearance.
+
+## 0.31.0
+
 
 Added since 0.27.0:
 

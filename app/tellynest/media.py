@@ -23,6 +23,7 @@ AHEAD_SEGS, AHEAD_BYTES = 15, 300_000_000
 KEEP_BEHIND = 8
 QUALITY = {"1080": (1080, 8000), "720": (720, 4000), "480": (480, 1500)}
 TEXT_SUBS = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
+PICTURE_SUBS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}      # pictures, not text: they can only be burned into the video
 CUDA = {"hevc", "h264", "mpeg2video", "vc1", "vp9"}
 TONEMAP = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
            "zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
@@ -60,7 +61,7 @@ def probe(f):
         old = json.loads(f["probe"])
         if old["video"]["codec"] != "hevc" or "setup" in old["video"]:      # older notes didn't say which kind of HDR
             return old
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", f["path"]],
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-show_chapters", "-of", "json", f["path"]],
                        capture_output=True, text=True, timeout=60)
     if r.returncode:
         raise CantPlay("This file can't be read. It may be damaged or still downloading.")
@@ -85,9 +86,50 @@ def probe(f):
             out["subs"].append({"index": s["index"], "lang": lang, "title": tags.get("title", ""), "forced": bool(disp.get("forced"))})
     if not out["video"]:
         raise CantPlay("There's no picture in this file.")
+    out["chapters"] = _chapters(d.get("chapters"))
+    out["pics"] = _pics(d["streams"])
     with db.conn() as c:
         c.execute("UPDATE files SET probe=? WHERE id=?", (json.dumps(out), f["id"]))
     return out
+
+
+def _chapters(raw):
+    """[{t, title}] when a file has real chapters (two or more); made-up names like 'Chapter 3' are left blank"""
+    out = []
+    for ch in (raw or [])[:200]:
+        try:
+            t = float(ch.get("start_time") or 0)
+        except (TypeError, ValueError):
+            continue
+        name = ((ch.get("tags") or {}).get("title") or "").strip()[:80]
+        if re.fullmatch(r"(?i)(chapter\s*)?\d+|\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?", name):
+            name = ""
+        out.append({"t": round(t, 2), "title": name})
+    return out if len(out) > 1 else []
+
+
+def _pics(streams):
+    out = []
+    for s in streams:
+        if s.get("codec_type") == "subtitle" and s.get("codec_name") in PICTURE_SUBS:
+            tags, disp = s.get("tags") or {}, s.get("disposition") or {}
+            out.append({"index": s["index"], "lang": tags.get("language", ""), "title": tags.get("title", ""), "forced": bool(disp.get("forced"))})
+    return out
+
+
+def chapters(f, p):
+    """A file's chapters (and picture subtitles). Files read before these were noted get them now, once."""
+    if "chapters" in p and "pics" in p:
+        return p["chapters"]
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_chapters", "-show_streams", "-of", "json", f["path"]], capture_output=True, text=True, timeout=30)
+        d = json.loads(r.stdout or "{}") if not r.returncode else {}
+        p["chapters"], p["pics"] = _chapters(d.get("chapters")), _pics(d.get("streams") or [])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    with db.conn() as c:
+        c.execute("UPDATE files SET probe=? WHERE id=?", (json.dumps(p), f["id"]))
+    return p["chapters"]
 
 
 def decide(p, quality, caps, most=0):
@@ -146,7 +188,7 @@ def pace(f, p):
     return int((f["size"] or 0) * 8 / max(p["duration"], 1) / 1000)
 
 
-def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False, surround=False):
+def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False, surround=False, burn=None):
     """engine: gpu (decode + encode on the card), nvenc (CPU decode), cpu"""
     v = p["video"]
     a = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y", "-threads", "4"]
@@ -154,7 +196,10 @@ def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False
         a += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
     if start > 0:
         a += ["-ss", f"{start:.3f}"]
-    a += ["-i", path, "-map", f"0:{v['index']}"]
+    burn = burn if mode == "convert" else None
+    a += ["-i", path, "-map", "[o]" if burn is not None else f"0:{v['index']}"]
+    if burn is not None:        # the subtitle read on its own: from the same reader as the sound, ffmpeg keeps stopping to wait for it (5x slower)
+        a[a.index("-i") + 2:a.index("-i") + 2] = (["-ss", f"{start:.3f}"] if start > 0 else []) + ["-i", path]
     if audio:
         a += ["-map", f"0:{audio['index']}"]
     a += ["-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1"]
@@ -180,7 +225,16 @@ def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False
         else:
             vf += ["yadif=deint=interlaced"] if v["interlaced"] else []
             vf += [f"scale={box}", TONEMAP if v["hdr"] else "format=yuv420p"]
-        a += ["-vf", ",".join(vf), "-c:v", "libx264" if engine == "cpu" else "h264_nvenc"]
+        if burn is None:
+            a += ["-vf", ",".join(vf)]
+        else:
+            # a picture subtitle is laid over the finished picture, at its size: cheap, and the card still does the heavy work
+            if engine == "gpu" and not v["hdr"]:
+                vf += ["hwdownload,format=yuv420p"]
+            k = min(1, height * 16 / 9 / v["w"], height / v["h"]) if v["w"] and v["h"] else 1
+            ow, oh = int(v["w"] * k / 2) * 2, int(v["h"] * k / 2) * 2
+            a += ["-filter_complex", f"[0:{v['index']}]{','.join(vf)}[v];[1:{burn}]scale={ow}:{oh}[s];[v][s]overlay=eof_action=pass:format=yuv420[o]"]
+        a += ["-c:v", "libx264" if engine == "cpu" else "h264_nvenc"]
         a += ["-preset", "veryfast"] if engine == "cpu" else ["-preset", "p4", "-forced-idr", "1"]
         a += ["-profile:v", "high", "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k",
               "-force_key_frames", "expr:gte(t,n_forced*4)"]
@@ -239,7 +293,10 @@ def master(s):
 class Session:
     live = False
     label = device = ""
+    cast = asked = None             # the key for a Chromecast or AirPlay, and the file that was asked for
+    remote = False                  # a TV has fetched it with that key
     dv = surround = False
+    burn = None                     # a picture subtitle burned into the video
 
     def __init__(self, user, f, p, mode, height, kbps, audio, start):
         self.id, self.user, self.mode = secrets.token_urlsafe(16), user, mode
@@ -258,7 +315,7 @@ class Session:
 
     def args(self, engine):
         at = self.start + 0.01 if self.mode == "copy" and self.start else self.start
-        return ffmpeg_args(self.file["path"], self.p, self.mode, self.height, self.kbps, self.audio, at, engine, self.dir, self.dv, self.surround)
+        return ffmpeg_args(self.file["path"], self.p, self.mode, self.height, self.kbps, self.audio, at, engine, self.dir, self.dv, self.surround, self.burn)
 
     def launch(self):
         cpu = settings.get("convert")["engine"] == "cpu"
@@ -384,9 +441,12 @@ sessions = {}
 _lock = threading.Lock()
 
 
-def start(user, f, p, quality, caps, audio_index, at, replaces=None, limit=0, lang="eng", most=None, device=""):
+def start(user, f, p, quality, caps, audio_index, at, replaces=None, limit=0, lang="eng", most=None, device="", burn=None):
     cfg = settings.get("convert")
-    mode, height, kbps = decide(p, quality, caps, cfg["quality"] if most is None else most)
+    top = cfg["quality"] if most is None else most
+    mode, height, kbps = decide(p, quality, caps, top)
+    if burn is not None and mode == "copy":         # a picture subtitle has to be drawn into the video
+        mode, (height, kbps) = "convert", picture(quality, top)
     stop(replaces, user)
     audio = pick_audio(p["audio"], audio_index, lang)
     at = max(0.0, min(at, max(0.0, p["duration"] - 5)))
@@ -396,6 +456,7 @@ def start(user, f, p, quality, caps, audio_index, at, replaces=None, limit=0, la
     s.device = device
     s.surround = bool(caps.get("surround")) and (mode == "copy" or "aac")
     s.dv = mode == "copy" and bool(caps.get("dv") and p["video"].get("dvok"))
+    s.burn = burn if mode == "convert" else None
     return admit(s, lambda all_:
                  f"{cfg['most']} video{'s are' if cfg['most'] > 1 else ' is'} already being converted. Try again when one has finished."
                  if mode == "convert" and sum(x.mode == "convert" for x in all_) >= cfg["most"] else None, limit)
@@ -474,7 +535,8 @@ def tend_forever(stopped):
         for s in list(sessions.values()):
             try:
                 # a live channel holds one of the provider's few connections, so let go of it sooner
-                if time.time() - s.touched > (IDLE / 2 if s.live and s.ready else IDLE):
+                # a Chromecast that's paused asks for nothing, and the phone that sent it may be asleep, so wait 10 minutes
+                if time.time() - s.touched > (IDLE / 2 if s.live and s.ready else IDLE * 10 if s.remote else IDLE):
                     log.info("stopping idle session")
                     stop(s.id, s.user)
                 else:

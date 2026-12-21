@@ -2,7 +2,7 @@
 
 Your own films, TV shows and live TV in one place, on a browser, a phone or an Apple TV. It's like Plex, but it runs entirely in your house, with no account anywhere else and nothing phoning home.
 
-> **Not released yet.** This is the code as it runs at home. It works, but there are no ready-made images and no installer yet. Expect rough edges.
+> **Not released yet.** This is the code as it runs at home. It works, but there are no ready-made images yet, so you build it yourself (one command). Expect rough edges.
 
 ## What it does
 
@@ -20,37 +20,48 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 - **Discover**: new films and series, with an "In library" tag and a Request button that sends things to Seerr.
 - **Brings over your Plex watch history** (read-only; Plex is not changed).
 - **Watching away from home**, through a small entrance that only lets in what it should (see below).
+- **Profiles for the family** inside one account, with age limits, a PIN, and **screen time** for children: a daily limit for weekdays and another for weekends, plus a bedtime. It's counted on the server across every screen. A grown-up's PIN adds half an hour.
+- **Movie night**: pick who's watching, everyone says yes or no to films on their own phone, and it shows the ones you all said yes to.
+- **Download progress** on posters, and a bell when something you asked for is ready.
+- **"Something's wrong"** on any film or episode. You can check the file, or have Radarr or Sonarr fetch a new copy.
+- **Live sport from the TV guide**, with Watch live and Record.
+- **Chromecast** (Chrome on Android and computers) and **AirPlay** (Safari on iPhone and iPad).
 - **Apple TV app** in `appletv/`, built with Xcode.
 
 ## Getting started
 
-You need Docker and your media in folders like these:
+You need Docker, and your media in folders laid out the way Radarr and Sonarr do it: a folder for films with one folder per film, and a folder for TV with one folder per show.
 
 ```
-media/movies/Film Name (2024)/Film Name (2024).mkv
-media/tv/Show Name (2021)/Season 01/Show Name (2021) - S01E01 - Title.mkv
+media/Movies/Film Name (2024)/Film Name (2024).mkv
+media/TV Shows/Show Name (2021)/Season 01/Show Name (2021) - S01E01 - Title.mkv
 ```
 
-`{tmdb-123}` or `{tvdb-123}` in a folder name helps it find the right details. For 4K copies there are `movie4k` and `tv4k` folders as well.
+The folder names don't matter: the setup asks which is which. `{tmdb-123}` or `{tvdb-123}` in a folder name helps it find the right details.
 
 1. Build the image: `docker build -t tellynest:latest .`
-2. Edit `compose.yaml`: point `/media` at your media and set `user:` to whoever owns the folders.
+2. Edit `compose.yaml`: point `/media` at the folder that holds your films and TV folders, and set `user:` to whoever owns `./config`.
 3. Start it: `docker compose up -d`
-4. Make the first account. There's no set-up page, so nobody else on your network can claim it:
-   `echo -n 'your-password' | docker exec -i tellynest python3 -m tellynest.auth yourname admin`
-5. Open `http://<server>:8799` and sign in.
+4. Get the setup code: `docker logs tellynest` shows a line with "setup code". Only someone who can see the server's log can set it up, so nobody else on your network can claim it.
+5. Open `http://<server>:8799`. The setup takes about a minute:
+   - **Your account**: the setup code, then your username and password. You're the admin.
+   - **Media folders**: it looks in `/media` and suggests which folder is films, TV, and 4K. Change anything it got wrong.
+   - **Radarr and Sonarr** (optional): their address and API key. With these you get posters and descriptions, "Downloading 45%" badges, and "Something's wrong" can fetch a new copy. You can add them later in **Settings > Radarr & Sonarr**.
+   - **Done.** Films and shows appear as it finds them.
 
-Live TV, users, quality and backups are all in **Settings** (the spanner).
+On a test machine it took 8 seconds from `docker compose up` to a film playing, not counting the typing. The setup only appears while there are no accounts. Once you've made yours, it's gone.
+
+Live TV, users, quality and backups are all in **Settings**.
 
 ## Extras that run on the server
 
-The scripts in `tools/` run on the server itself, not in the container, so their keys never go into Tellynest:
+Radarr and Sonarr are handled inside Tellynest once you've connected them. Their API keys are kept in `config/arrs.json`, readable only by Tellynest. They aren't in backups and are never sent back to the browser.
 
-- `discover.py`: makes the Discover lists from TMDB once a day. Needs a TMDB key in `/root/.config/tmdb-token`.
+A few optional scripts in `tools/` run on the server itself, not in the container:
+
+- `discover.py`: makes the Discover lists and Calendar from TMDB once a day. Needs a TMDB key in `/root/.config/tmdb-token`.
 - `seerr_requests.py`: hands Discover requests to Seerr. Run it every minute from cron.
-- `import_metadata.py`: copies descriptions, posters, scores and episode pictures from Radarr and Sonarr, and leagues and events from Sportarr. It also lists upcoming episodes for the Calendar.
-
-All three are optional.
+- `import_metadata.py`: reads Radarr's and Sonarr's own databases for more than their API gives: cast, critics' reviews, similar titles, episode pictures, and Sportarr's leagues and events. If you use it, create an empty file `config/host-jobs`. Tellynest then leaves Radarr and Sonarr to your server's jobs, so the two never do the same work twice.
 
 ## Watching away from home
 
@@ -66,7 +77,7 @@ Open `appletv/MediaBuildPlayer.xcodeproj` in Xcode. Change `playerAddress` at th
 
 ## Tests
 
-`tools/test.sh` runs about 80 tests in a throwaway container (no media or GPU needed).
+`tools/test.sh` runs about 130 tests in a throwaway container (no media or GPU needed).
 
 ## Licence
 

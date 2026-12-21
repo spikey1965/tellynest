@@ -62,8 +62,13 @@ def label(name, uhd):
     return " · ".join(tags) or ("4K" if uhd else "Video")
 
 
+def folder(root):
+    """The library's folder under /media: its own name unless the setup picked another (0.53)."""
+    return settings.get("folders").get(root, root)
+
+
 def _walk(root, kind, episodes=True, extras=None):
-    base = os.path.join(MEDIA, root)
+    base = os.path.join(MEDIA, folder(root))
     for d in sorted(os.listdir(base)):
         top = os.path.join(base, d)
         if d.startswith(".") or not os.path.isdir(top):
@@ -134,6 +139,9 @@ def active():
     return [(r, k) for r, k in ROOTS if r in on]
 
 
+AFTER = []          # run after each scan that worked, e.g. downloads.check: "Ready to watch" notices
+
+
 def scan():
     if not _lock.acquire(blocking=False):
         return False
@@ -181,6 +189,11 @@ def scan():
             state["titles"] = c.execute("SELECT COUNT(DISTINCT title_id) FROM files WHERE root NOT LIKE '%:%'").fetchone()[0]
         state["last"] = int(time.time())
         log.info("scan: %s files, %s titles in %.1f s", state["files"], state["titles"], time.time() - t)
+        for fn in AFTER:
+            try:
+                fn()
+            except Exception:
+                log.exception("after scan")
     except Exception as e:
         state["error"] = f"{type(e).__name__}: {e}"
         log.exception("scan failed")
@@ -217,8 +230,8 @@ def load_details():
         c.execute("DELETE FROM details")
         for key, d in data.items():
             c.executemany("INSERT INTO people_in VALUES(?,?,?,?,?)", [(key, i, *x) for i, x in enumerate(d["cast"])])
-            c.execute("INSERT INTO details(key, directors, reviews, similar, latest, scores) VALUES(?,?,?,?,?,?)",
-                      (key, *(json.dumps(d.get(k, [])) for k in ("directors", "reviews", "similar", "latest")), json.dumps(d.get("scores") or {})))
+            c.execute("INSERT INTO details(key, directors, reviews, similar, latest, scores, words) VALUES(?,?,?,?,?,?,?)",
+                      (key, *(json.dumps(d.get(k, [])) for k in ("directors", "reviews", "similar", "latest")), json.dumps(d.get("scores") or {}), json.dumps(d.get("words", []))))
 
 
 def art_name(key, what):

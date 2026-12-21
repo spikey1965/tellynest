@@ -219,6 +219,9 @@ struct AccountView: View {
     @Environment(AppModel.self) private var model
     @State private var asking = false
     @Environment(Stage.self) private var stage
+    @State private var profiles: Profiles?
+    @State private var pinFor: Profile?
+    @State private var pin = ""
 
     var body: some View {
         Page {
@@ -227,6 +230,7 @@ struct AccountView: View {
                     Text(model.library.user).font(.system(size: 44, weight: .bold))
                     Text("Signed in on this Apple TV").foregroundStyle(Look.quiet)
                 }
+                if let p = profiles, p.profiles.count > 1 { who(p) }
                 if let l = model.library.languages, let names = model.library.languageChoices { languages(l, names.filter { $0.count == 2 }.map { ($0[0], $0[1]) }) }
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Picture").font(Look.heading).padding(.top, 20)
@@ -242,6 +246,34 @@ struct AccountView: View {
         .confirmationDialog("Sign out of this Apple TV?", isPresented: $asking, titleVisibility: .visible) {
             Button("Sign out", role: .destructive) { Task { await model.signOut() } }
             Button("Cancel", role: .cancel) {}
+        }
+        .alert("PIN for \(pinFor?.display ?? "")", isPresented: Binding(get: { pinFor != nil }, set: { if !$0 { pinFor = nil } })) {
+            SecureField("PIN", text: $pin)
+            Button("OK") { if let p = pinFor { choose(p, pin) }; pin = "" }
+            Button("Cancel", role: .cancel) { pin = "" }
+        }
+        .task { profiles = try? await model.api.profiles() }
+    }
+
+    /// Kids' and other profiles: each has its own watching, lists and limits. A profile with a PIN asks for it.
+    @ViewBuilder private func who(_ p: Profiles) -> some View {
+        Text("Who's watching").font(Look.heading).padding(.top, 20)
+        HStack(spacing: 22) {
+            ForEach(p.profiles) { x in
+                Button { if x.name == p.current { return }; if x.pin { pinFor = x } else { choose(x, "") } } label: {
+                    Label(x.display, systemImage: x.name == p.current ? "checkmark.circle.fill" : x.pin ? "lock" : "person")
+                }
+                .buttonStyle(Pill(main: x.name == p.current))
+            }
+        }
+        .focusSection()
+    }
+
+    private func choose(_ x: Profile, _ pin: String) {
+        Task {
+            if let why = await model.switchProfile(x, pin: pin) { stage.say(why); return }
+            profiles = try? await model.api.profiles()
+            stage.say("Watching as \(x.display).")
         }
     }
 

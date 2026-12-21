@@ -14,7 +14,7 @@ import zlib
 from . import auth, db, settings
 
 log = logging.getLogger(__name__)
-TABLES = ("users", "progress", "live_fav", "watchlist", "rec_rules", "settings", "cont_off", "requests", "menus", "own_reviews")
+TABLES = ("users", "progress", "live_fav", "watchlist", "rec_rules", "settings", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports")
 NAME = re.compile(r"(auto|manual|before-restore)-\d{8}-\d{6}(-\d)?\.json\.gz")
 KEEP_OTHERS = 10                # the ones made by hand, and those made just before restoring
 MAX_FILE, MAX_OPEN = 20_000_000, 200_000_000
@@ -115,9 +115,19 @@ def read(data):
                     raise bad
                 out[t].append(r)
     try:
+        names = {u["username"].lower() for u in out["users"] if not u.get("parent")}
         for u in out["users"]:
-            auth.check_name(u["username"])
-            auth.check_access([x for x in u.get("libs", "").split(",") if x], u.get("streams", 2))
+            if u.get("parent"):             # a profile: named after its account, which has to be in the backup too
+                if u["parent"].lower() not in names or not u["username"].lower().startswith(u["parent"].lower() + "~"):
+                    raise bad
+                auth.check_name(u["parent"])
+                if u.get("maxage") not in (None, *auth.AGES) or not re.fullmatch(r"[0-9a-z]{1,24}", u["username"].split("~", 1)[1]):
+                    raise bad
+            else:
+                auth.check_name(u["username"])
+            if u.get("pin") and not re.fullmatch(r"[0-9a-f]{32}\$[0-9a-f]{64}", u["pin"]):
+                raise bad
+            auth.check_access([x for x in u.get("libs", "").split(",") if x] if not u.get("parent") else [], u.get("streams", 2))
             auth.check_languages(u.get("audio", "eng"), u.get("subs", "off"), u.get("sublang", "eng"))
             bytes.fromhex(u["salt"]), bytes.fromhex(u["hash"])
             if u["role"] not in ("admin", "viewer") or not 1 <= u["iterations"] <= 5_000_000:
@@ -146,10 +156,11 @@ def restore(data, me):
                     if t == "users" and r["username"].lower() == me.lower():
                         continue
                     c.execute(f"INSERT OR REPLACE INTO {t}({','.join(r)}) VALUES({','.join('?' * len(r))})", list(r.values()))
-            c.execute("DELETE FROM watchlist WHERE username NOT IN (SELECT username FROM users)")
+            for t in ("watchlist", "wants", "notices", "reports"):
+                c.execute(f"DELETE FROM {t} WHERE username NOT IN (SELECT username FROM users)")
             now = {r["username"].lower(): dict(r) for r in c.execute("SELECT * FROM users")}
             changed = [u for u in old if now.get(u) != old[u]]
-            c.executemany("DELETE FROM sessions WHERE username=? COLLATE NOCASE", [(u,) for u in old if u not in now or now[u]["hash"] != old[u]["hash"]])
+            c.executemany("DELETE FROM sessions WHERE username=? COLLATE NOCASE OR home=? COLLATE NOCASE", [(u, u) for u in old if u not in now or now[u]["hash"] != old[u]["hash"]])
             may = json.dumps([u["username"] for u in now.values() if u["role"] == "admin" or u["live"] and u["record"]])
             c.execute("DELETE FROM rec_rules WHERE username NOT IN (SELECT value FROM json_each(?))", (may,))
             c.execute("UPDATE recordings SET status='cancelled' WHERE status='scheduled' AND username NOT IN (SELECT value FROM json_each(?))", (may,))

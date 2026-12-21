@@ -167,6 +167,7 @@ def _finish(rid, why=""):
     if not parts:
         for p in _parts(rid):
             os.unlink(p)
+        log.warning("recording of %s on %s failed: %s", r.get("title") or "a programme", r.get("chname") or "a channel", why or "No picture came from the channel.")
         return _set(rid, status="failed", error=why or "No picture came from the channel.")
     tidy = lambda s, n: re.sub(r"\s+", " ", re.sub(r"[^\w \-.,&()!']", "", s)).strip(" .")[:n]
     name = " - ".join(filter(None, [tidy(r["title"], 80) or "Recording", tidy(r["sub"], 60)])) + time.strftime(f" (%Y-%m-%d %H%M) [{rid}].mkv", time.localtime(r["start"]))

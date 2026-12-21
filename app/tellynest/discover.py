@@ -11,7 +11,7 @@ from . import db
 
 ART = re.compile(r"[mt]\d{1,9}-[pb]\.jpg")
 STATES = {"queued": "Requested, sending to Seerr", "requested": "Requested", "waiting": "Waiting for approval in Seerr",
-          "downloading": "Downloading", "partly": "Partly downloaded", "available": "Downloaded, it'll be in the library shortly",
+          "downloading": "Requested, looking for a download", "partly": "Partly downloaded", "available": "Downloaded, it'll be in the library shortly",
           "failed": "The request didn't go through"}
 _cache = {"at": None, "data": {"rows": [], "made": 0}}
 

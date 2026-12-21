@@ -4,6 +4,7 @@ There is no web set-up page, so nobody on the network can claim the first accoun
 import base64
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import sqlite3
@@ -32,6 +33,27 @@ LANGS = {"eng": ("English", "en"), "ara": ("Arabic", "ar"), "ben": ("Bengali", "
          "urd": ("Urdu", "ur"), "wel": ("Welsh", "cy", "cym")}
 LIBS = tuple(settings.LIBS)          # the one list, kept in settings
 NAME_RE = re.compile(r"^[A-Za-z0-9._@-]{3,40}$")
+
+# ---- age ratings: UK ones, with American and TV ones counted as the nearest UK one (R and TV-MA as 18, to be safe) ----
+AGES = {0: "U", 8: "PG", 12: "12", 15: "15", 18: "18"}
+CERTS = {"U": 0, "UC": 0, "G": 0, "TV-Y": 0, "TV-G": 0, "PG": 8, "TV-PG": 8, "TV-Y7": 8, "TV-Y7-FV": 8,
+         "12": 12, "12A": 12, "PG-13": 12, "TV-14": 12, "15": 15, "MA15+": 15, "M": 15}
+NO_RATING = {"", "NR", "NOT RATED", "UNRATED", "TBC", "E", "EXEMPT"}
+PROFILES = 6                     # besides the account's own
+PIN_FAILS, PIN_LOCK = 5, 300
+
+
+def cert_age(cert):
+    """The age a rating is for, or None when there's no rating. Anything not known is counted as 18."""
+    c = (cert or "").strip().upper()
+    return None if c in NO_RATING else CERTS.get(c, 18)
+
+
+def age_ok(cert, maxage, unrated):
+    if maxage is None:
+        return True
+    a = cert_age(cert)
+    return bool(unrated) if a is None else a <= maxage
 
 
 def _hash(password, salt, iterations):
@@ -65,9 +87,10 @@ def set_user(username, password, role="viewer"):
         raise ValueError("Role is admin or viewer.")
     salt, h, n = new_hash(password)
     with db.conn() as c:
-        c.execute("""INSERT INTO users(username, salt, hash, iterations, role, created) VALUES(?,?,?,?,?,?) ON CONFLICT(username) DO UPDATE SET
+        a = settings.get("audio", c)
+        c.execute("""INSERT INTO users(username, salt, hash, iterations, role, created, audio, subs, sublang) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(username) DO UPDATE SET
                      salt=excluded.salt, hash=excluded.hash, iterations=excluded.iterations, role=excluded.role""",
-                  (username, salt, h, n, role, int(time.time())))
+                  (username, salt, h, n, role, int(time.time()), a["lang"], a["subs"], a["sublang"]))
         c.execute("DELETE FROM sessions WHERE username=? COLLATE NOCASE", (username,))
 
 
@@ -85,7 +108,78 @@ def _count_try(now, limits):
             c.execute("UPDATE login_fail SET until=? WHERE ip=? AND count>=?", (now + seconds, key, most))
 
 
-def verify(username, password, ip, outside=False):
+class NeedCode(ValueError):
+    """The password was right, and this account also asks for a code when signing in from away"""
+
+
+def _totp(secret, step):
+    """The 6-digit code an authenticator app shows (RFC 6238: SHA-1, 30 seconds)"""
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    d = hmac.new(key, step.to_bytes(8, "big"), hashlib.sha1).digest()
+    o = d[-1] & 15
+    return f"{(int.from_bytes(d[o:o + 4], 'big') & 0x7fffffff) % 1000000:06d}"
+
+
+def _code_step(secret, code, after=0, now=None):
+    """The time step the code belongs to, allowing for a clock 30 seconds out either way, or None. A code already used doesn't work again."""
+    code = re.sub(r"\s", "", code or "")
+    step = int((now or time.time()) // 30)
+    for s in (step, step - 1, step + 1):
+        if s > after and hmac.compare_digest(_totp(secret, s), code):
+            return s
+    return None
+
+
+def _backup_hash(code):
+    return hashlib.sha256(re.sub(r"[^a-z0-9]", "", code.lower()).encode()).hexdigest()
+
+
+def twostep_start():
+    """A new secret for the person to put in their authenticator app. Nothing is saved until a code from it is checked."""
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def twostep_on(username, secret, code):
+    if not re.fullmatch(r"[A-Z2-7]{32}", secret or ""):
+        raise ValueError("Start again: that setup key isn't right.")
+    step = _code_step(secret, code)
+    if step is None:
+        raise ValueError("That code didn't match. Check the phone's clock and try the newest code.")
+    codes = ["-".join(secrets.token_hex(3)[i:i + 3] for i in (0, 3)) for _ in range(8)]
+    with db.conn() as c:
+        c.execute("UPDATE users SET totp=?, totp_codes=?, totp_step=? WHERE username=? AND parent IS NULL", (secret, json.dumps([_backup_hash(x) for x in codes]), step, username))
+    return codes
+
+
+def twostep_off(username):
+    with db.conn() as c:
+        c.execute("UPDATE users SET totp='', totp_codes='[]', totp_step=0 WHERE username=?", (username,))
+
+
+def twostep_state(username):
+    with db.conn() as c:
+        r = c.execute("SELECT totp, totp_codes FROM users WHERE username=?", (username,)).fetchone()
+    return {"on": bool(r and r["totp"]), "codes_left": len(json.loads(r["totp_codes"] or "[]")) if r and r["totp"] else 0}
+
+
+def _second_step(u, code):
+    """True if the code from the app, or one of the backup codes, is right. Each works once."""
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        r = c.execute("SELECT totp, totp_codes, totp_step FROM users WHERE username=?", (u,)).fetchone()
+        step = _code_step(r["totp"], code, r["totp_step"])
+        if step is not None:
+            c.execute("UPDATE users SET totp_step=? WHERE username=?", (step, u))
+            return True
+        left, h = json.loads(r["totp_codes"] or "[]"), _backup_hash(code or "")
+        if code and h in left:
+            left.remove(h)
+            c.execute("UPDATE users SET totp_codes=? WHERE username=?", (json.dumps(left), u))
+            return True
+    return False
+
+
+def verify(username, password, ip, outside=False, code=None, twostep=False):
     """The account's real name, or ValueError with the reason. Wrong tries count towards the lock-out.
     From outside they also count against the name, for someone who keeps changing address. Signing in at home isn't affected by that."""
     limits = [(ip, MAX_FAILS, LOCK_SECONDS)] + ([("name:" + username.lower(), NAME_FAILS, NAME_LOCK)] if outside else [])
@@ -94,8 +188,13 @@ def verify(username, password, ip, outside=False):
         u = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
     # hash even for unknown names, so timing doesn't reveal which accounts exist
     h = _hash(password, u["salt"] if u else "00" * 16, u["iterations"] if u else ITERATIONS)
-    if u is None or not hmac.compare_digest(u["hash"], h):
+    if u is None or u["parent"] or not hmac.compare_digest(u["hash"], h):
         raise ValueError("Wrong username or password.")
+    if twostep and outside and u["totp"]:           # the wrong tries aren't cleared until the code is right too, so codes can't be guessed
+        if not code:
+            raise NeedCode("Enter the 6-digit code from your authenticator app.")
+        if not _second_step(u["username"], code):
+            raise ValueError("That code didn't work. Use the newest one, or one of your backup codes.")
     with db.conn() as c:
         c.executemany("DELETE FROM login_fail WHERE ip=?", [(k,) for k, _, _ in limits])
     return u["username"]
@@ -113,13 +212,13 @@ def new_session(username, device=""):
     token, now = secrets.token_urlsafe(32), int(time.time())
     with db.conn() as c:
         c.execute("DELETE FROM sessions WHERE expires<?", (now,))
-        c.execute("INSERT INTO sessions(token, username, expires, created, device, seen) VALUES(?,?,?,?,?,?)",
-                  (_key(token), username, now + SESSION_DAYS * 86400, now, device, now))
+        c.execute("INSERT INTO sessions(token, username, expires, created, device, seen, home) VALUES(?,?,?,?,?,?,?)",
+                  (_key(token), username, now + SESSION_DAYS * 86400, now, device, now, username))
     return token
 
 
-def login(username, password, ip, device="", outside=False):
-    return new_session(verify(username, password, ip, outside), device)
+def login(username, password, ip, device="", outside=False, code=None):
+    return new_session(verify(username, password, ip, outside, code, twostep=True), device)
 
 
 def _public(r):
@@ -166,7 +265,8 @@ def set_picture(username, data):
 
 def people():
     with db.conn() as c:
-        return [_public(r) | {"created": r["created"]} for r in c.execute("SELECT * FROM users ORDER BY role, username")]
+        return [_public(r) | {"created": r["created"], "twostep": bool(r["totp"]), "profiles": [p["display"] for p in c.execute("SELECT display FROM users WHERE parent=? ORDER BY display", (r["username"],))]}
+                for r in c.execute("SELECT * FROM users WHERE parent IS NULL ORDER BY role, username")]
 
 
 def _keep_an_admin(c, username):
@@ -181,7 +281,7 @@ def update(username, role, libs, live, streams, record=False):
     with db.conn() as c:
         if role != "admin":
             _keep_an_admin(c, username)
-        if not c.execute("UPDATE users SET role=?, libs=?, live=?, streams=?, record=? WHERE username=?", (role, libs, int(live), streams, int(record), username)).rowcount:
+        if not c.execute("UPDATE users SET role=?, libs=?, live=?, streams=?, record=? WHERE username=? AND parent IS NULL", (role, libs, int(live), streams, int(record), username)).rowcount:
             raise ValueError("That account no longer exists.")
         if role != "admin" and not (live and record):
             _drop_bookings(c, username)
@@ -198,18 +298,26 @@ def set_password(username, password, keep=None):
     salt, h, n = new_hash(password)
     _drop_pairs(username)
     with db.conn() as c:
-        if not c.execute("UPDATE users SET salt=?, hash=?, iterations=? WHERE username=?", (salt, h, n, username)).rowcount:
+        if not c.execute("UPDATE users SET salt=?, hash=?, iterations=? WHERE username=? AND parent IS NULL", (salt, h, n, username)).rowcount:
             raise ValueError("That account no longer exists.")
-        c.execute("DELETE FROM sessions WHERE username=? COLLATE NOCASE AND token<>?", (username, _key(keep)))
+        c.execute("DELETE FROM sessions WHERE (username=? COLLATE NOCASE OR home=? COLLATE NOCASE) AND token<>?", (username, username, _key(keep)))
+
+
+OWN_TABLES = ("sessions", "progress", "live_fav", "watchlist", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports", "screen_time", "nights", "night_votes", "users")      # recordings stay, for the admins
 
 
 def delete(username):
     _drop_pairs(username)
     with db.conn() as c:
+        if c.execute("SELECT 1 FROM users WHERE username=? AND parent IS NOT NULL", (username,)).fetchone():
+            raise ValueError("That's a profile. Remove it from its account's Profiles.")
         _keep_an_admin(c, username)
         _drop_bookings(c, username)
-        for t in ("sessions", "progress", "live_fav", "watchlist", "cont_off", "requests", "menus", "own_reviews", "users"):      # recordings stay, for the admins
-            c.execute(f"DELETE FROM {t} WHERE username=? COLLATE NOCASE", (username,))
+        names = [username] + [r["username"] for r in c.execute("SELECT username FROM users WHERE parent=?", (username,))]       # its profiles go too
+        c.execute("DELETE FROM sessions WHERE home=? COLLATE NOCASE", (username,))
+        for name in names:
+            for t in OWN_TABLES:
+                c.execute(f"DELETE FROM {t} WHERE username=? COLLATE NOCASE", (name,))
 
 
 def _invite_hash(token):
@@ -250,8 +358,9 @@ def accept(token, username, password, device=""):
             r = find_invite(c, token)
             if not c.execute("DELETE FROM invites WHERE id=?", (r["id"],)).rowcount:
                 raise ValueError("This invite has already been used.")
-            c.execute("INSERT INTO users(username, salt, hash, iterations, role, created, libs, live, streams, record) VALUES(?,?,?,?,'viewer',?,?,?,?,?)",
-                      (username, salt, h, n, int(time.time()), r["libs"], r["live"], r["streams"], r["record"]))
+            a = settings.get("audio", c)            # new people start with the languages chosen in Settings, and follow the Plex user they were invited as
+            c.execute("INSERT INTO users(username, salt, hash, iterations, role, created, libs, live, streams, record, audio, subs, sublang, plex) VALUES(?,?,?,?,'viewer',?,?,?,?,?,?,?,?,?)",
+                      (username, salt, h, n, int(time.time()), r["libs"], r["live"], r["streams"], r["record"], a["lang"], a["subs"], a["sublang"], r["plex"]))
     except sqlite3.IntegrityError:          # rolled back, so the invite is still good
         raise ValueError("That username is taken. Pick another one.")
     return new_session(username, device)
@@ -279,7 +388,17 @@ def session_user(token):
         if r["seen"] < now - 600:
             c.execute("UPDATE sessions SET seen=? WHERE token=?", (now, key))
         on = settings.libs_on(c)
-    who = _public(r) | {"tv": r["name"]}
+        p = c.execute("SELECT * FROM users WHERE username=?", (r["parent"],)).fetchone() if r["parent"] else None
+        if r["parent"] and not p:
+            return None
+    if p:                           # a profile: its account's libraries and screens, never admin, never recording, Live TV only if allowed
+        base = _public(p)
+        who = base | {"username": r["username"], "role": "viewer", "languages": {k: r[k] for k in ("audio", "subs", "sublang")},
+                      "live": base["live"] and bool(r["live"]), "record": False, "maxage": r["maxage"], "unrated": bool(r["unrated"]),
+                      "home": p["username"], "profile": r["display"]}
+    else:
+        who = _public(r) | {"maxage": None, "unrated": True, "home": r["username"], "profile": r["username"]}
+    who["tv"] = r["name"]
     who["libs"] = [x for x in who["libs"] if x in on]           # a library that's switched off is hidden from everyone
     return who
 
@@ -288,11 +407,36 @@ def devices(token):
     """Everything that's signed in, for the admin"""
     me = _key(token)
     with db.conn() as c:
-        rows = c.execute("SELECT rowid, * FROM sessions WHERE expires>?", (int(time.time()),)).fetchall()
-    out = [{"id": r["rowid"], "user": r["username"], "name": r["name"] or r["device"] or "A browser", "tv": bool(r["name"]), "this": r["token"] == me,
+        rows = c.execute("""SELECT s.rowid, s.*, CASE WHEN u.parent IS NULL THEN s.username ELSE u.parent || ' › ' || u.display END who
+                            FROM sessions s LEFT JOIN users u ON u.username=s.username WHERE s.expires>?""", (int(time.time()),)).fetchall()
+    out = [{"id": r["rowid"], "user": r["username"], "who": r["who"] or r["username"], "name": r["name"] or r["device"] or "A browser", "tv": bool(r["name"]), "this": r["token"] == me,
             "created": r["created"] or r["expires"] - SESSION_DAYS * 86400,
             "used": max(r["seen"], r["expires"] - TV_DAYS * 86400 if r["name"] else r["expires"] - SESSION_DAYS * 86400)} for r in rows]
     return sorted(out, key=lambda d: (d["user"].lower(), -d["used"]))
+
+
+def device_label(token):
+    """What this phone, browser or TV is called, as the devices list shows it"""
+    with db.conn() as c:
+        r = c.execute("SELECT name, device FROM sessions WHERE token=?", (_key(token),)).fetchone()
+    return (r["name"] or r["device"] or "A browser") if r else "A browser"
+
+
+def own_devices(home, token):
+    """Everything signed in to this account, on any of its profiles"""
+    me = _key(token)
+    with db.conn() as c:
+        rows = c.execute("""SELECT s.rowid, s.*, COALESCE(NULLIF(u.display, ''), u.username) who FROM sessions s LEFT JOIN users u ON u.username=s.username
+                            WHERE s.expires>? AND (s.home=? COLLATE NOCASE OR s.home='' AND s.username=? COLLATE NOCASE)""", (int(time.time()), home, home)).fetchall()
+    out = [{"id": r["rowid"], "name": r["name"] or r["device"] or "A browser", "tv": bool(r["name"]), "this": r["token"] == me, "profile": r["who"],
+            "used": max(r["seen"], r["expires"] - TV_DAYS * 86400 if r["name"] else r["expires"] - SESSION_DAYS * 86400)} for r in rows]
+    return sorted(out, key=lambda d: (not d["this"], -d["used"]))
+
+
+def own_device_remove(home, rid, token):
+    with db.conn() as c:
+        if not c.execute("""DELETE FROM sessions WHERE rowid=? AND token<>? AND (home=? COLLATE NOCASE OR home='' AND username=? COLLATE NOCASE)""", (rid, _key(token), home, home)).rowcount:
+            raise ValueError("That device has already been signed out.")
 
 
 def device_remove(rid, token):
@@ -304,6 +448,134 @@ def device_remove(rid, token):
 def logout(token):
     with db.conn() as c:
         c.execute("DELETE FROM sessions WHERE token=?", (_key(token),))
+
+
+# ---- profiles: more than one person on one account, each with their own history, and an age limit for children ----
+def _pin(pin):
+    if not re.fullmatch(r"\d{4}", pin or ""):
+        raise ValueError("A PIN is 4 numbers.")
+    salt = secrets.token_hex(16)
+    return f"{salt}${_hash(pin, salt, 100_000)}"
+
+
+def _check_age(maxage):
+    if maxage is not None and maxage not in AGES:
+        raise ValueError("Pick an age limit from the list.")
+
+
+def _display(name):
+    name = " ".join("".join(x if x.isprintable() else " " for x in name or "").split())[:24]
+    if not name:
+        raise ValueError("Give the profile a name.")
+    return name
+
+
+def profiles(home):
+    """The account itself first, then its profiles"""
+    with db.conn() as c:
+        rows = c.execute("SELECT * FROM users WHERE username=? OR parent=? ORDER BY parent IS NOT NULL, display COLLATE NOCASE", (home, home)).fetchall()
+    return [{"name": r["username"], "display": r["display"] or r["username"], "main": not r["parent"], "pin": bool(r["pin"]),
+             "maxage": r["maxage"], "unrated": bool(r["unrated"]), "live": bool(r["live"]), "picture": picture_mark(r["picture"]), "plex": r["plex"],
+             "screen": {"weekday": r["st_weekday"], "weekend": r["st_weekend"], "bed_from": r["bed_from"], "bed_to": r["bed_to"]}} for r in rows]
+
+
+def add_profile(home, display, maxage, unrated, live, pin=""):
+    display, _ = _display(display), _check_age(maxage)
+    base = re.sub(r"[^a-z0-9]+", "", display.lower())[:20] or "profile"
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        h = c.execute("SELECT * FROM users WHERE username=? AND parent IS NULL", (home,)).fetchone()
+        if not h:
+            raise ValueError("That account no longer exists.")
+        if c.execute("SELECT count(*) FROM users WHERE parent=?", (home,)).fetchone()[0] >= PROFILES:
+            raise ValueError(f"An account can have {PROFILES} profiles besides its own.")
+        if c.execute("SELECT 1 FROM users WHERE parent=? AND display=? COLLATE NOCASE", (home, display)).fetchone() or display.lower() == home.lower():
+            raise ValueError("There's already a profile with that name.")
+        name, n = f"{home}~{base}", 2
+        while c.execute("SELECT 1 FROM users WHERE username=?", (name,)).fetchone():
+            name, n = f"{home}~{base}{n}", n + 1
+        salt = secrets.token_hex(16)                # no password: it's never used to sign in
+        c.execute("""INSERT INTO users(username, salt, hash, iterations, role, created, libs, live, streams, record, audio, subs, sublang, parent, display, maxage, unrated, pin)
+                     VALUES(?,?,?,?, 'viewer', ?, '', ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                  (name, salt, secrets.token_hex(32), ITERATIONS, int(time.time()), int(live), h["audio"], h["subs"], h["sublang"], home, display, maxage, int(unrated), _pin(pin) if pin else ""))
+    return name
+
+
+def _mine(c, home, name):
+    r = c.execute("SELECT * FROM users WHERE username=? AND (username=? OR parent=?)", (name, home, home)).fetchone()
+    if not r:
+        raise ValueError("That profile no longer exists.")
+    return r
+
+
+def change_profile(home, name, display=None, maxage=None, unrated=None, live=None, pin=None, nolimit=False):
+    """pin: None leaves it, "" takes it off, 4 numbers set it. The account's own profile only takes a PIN."""
+    with db.conn() as c:
+        r = _mine(c, home, name)
+        if pin == "" and not r["parent"] and c.execute("""SELECT 1 FROM users WHERE parent=? AND (st_weekday IS NOT NULL OR st_weekend IS NOT NULL OR bed_from<>'')""",
+                                                       (name,)).fetchone():
+            raise ValueError("A profile in this account has screen time set, so this PIN has to stay. Take the screen time off first.")
+        if pin is not None:
+            c.execute("UPDATE users SET pin=? WHERE username=?", (_pin(pin) if pin else "", name))
+        if not r["parent"]:
+            return
+        if display is not None:
+            display = _display(display)
+            if c.execute("SELECT 1 FROM users WHERE parent=? AND display=? COLLATE NOCASE AND username<>?", (home, display, name)).fetchone():
+                raise ValueError("There's already a profile with that name.")
+            c.execute("UPDATE users SET display=? WHERE username=?", (display, name))
+        if maxage is not None or nolimit:
+            _check_age(maxage)
+            c.execute("UPDATE users SET maxage=? WHERE username=?", (None if nolimit else maxage, name))
+        if unrated is not None:
+            c.execute("UPDATE users SET unrated=? WHERE username=?", (int(unrated), name))
+        if live is not None:
+            c.execute("UPDATE users SET live=? WHERE username=?", (int(live), name))
+
+
+def remove_profile(home, name):
+    with db.conn() as c:
+        if not _mine(c, home, name)["parent"]:
+            raise ValueError("The account's own profile can't be removed.")
+        for t in OWN_TABLES:            # devices on it are signed out: they don't move to the grown-up profile
+            c.execute(f"DELETE FROM {t} WHERE username=? COLLATE NOCASE", (name,))
+    _drop_pairs(name)
+
+
+def home_pin_ok(home, pin):
+    """0.52: the account's own PIN, for "+30 minutes" on a child's screen. Wrong PINs lock, the same lock as switching profiles."""
+    with db.conn() as c:
+        r = c.execute("SELECT pin FROM users WHERE username=? AND parent IS NULL", (home,)).fetchone()
+    if not r or not r["pin"]:
+        raise ValueError("The account has no PIN, so a grown-up needs to add time from their own profile.")
+    _count_try(int(time.time()), [("pin:" + home.lower(), PIN_FAILS, PIN_LOCK)])
+    salt, _, h = r["pin"].partition("$")
+    if not hmac.compare_digest(_hash(pin or "", salt, 100_000), h):
+        raise ValueError("That PIN isn't right.")
+    with db.conn() as c:
+        c.execute("DELETE FROM login_fail WHERE ip=?", ("pin:" + home.lower(),))
+
+
+def switch(token, name, pin, ip):
+    """Move this device to another profile of the same account. A profile with a PIN needs it, and wrong PINs lock for a while."""
+    key = _key(token)
+    with db.conn() as c:
+        s = c.execute("SELECT username, home FROM sessions WHERE token=?", (key,)).fetchone()
+        if not s:
+            raise ValueError("Please sign in.")
+        home = s["home"] or s["username"]
+        r = _mine(c, home, name)
+    if r["pin"] and r["username"] != s["username"]:
+        limits = [("pin:" + home.lower(), PIN_FAILS, PIN_LOCK)]
+        _count_try(int(time.time()), limits)
+        salt, _, h = r["pin"].partition("$")
+        if not hmac.compare_digest(_hash(pin or "", salt, 100_000), h):
+            raise ValueError("That PIN isn't right.")
+        with db.conn() as c:
+            c.execute("DELETE FROM login_fail WHERE ip=?", ("pin:" + home.lower(),))
+    with db.conn() as c:
+        c.execute("UPDATE sessions SET username=?, home=? WHERE token=?", (r["username"], home, key))
+    return r["display"] or r["username"]
 
 
 # ---- TVs: the TV shows a code, someone who is signed in approves it, and the TV collects a key of its own ----
@@ -367,8 +639,9 @@ def pair_collect(secret):
         p = _pairs.pop(code)
         token, now = "tv_" + secrets.token_urlsafe(32), int(now)
         with db.conn() as c:
-            c.execute("INSERT INTO sessions(token, username, expires, name, created) VALUES(?,?,?,?,?)",
-                      (_key(token), p["user"], now + TV_DAYS * 86400, p["name"], now))
+            u = c.execute("SELECT parent FROM users WHERE username=?", (p["user"],)).fetchone()
+            c.execute("INSERT INTO sessions(token, username, expires, name, created, home) VALUES(?,?,?,?,?,?)",
+                      (_key(token), p["user"], now + TV_DAYS * 86400, p["name"], now, (u and u["parent"]) or p["user"]))
     return token, p["user"]
 
 

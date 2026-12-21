@@ -64,6 +64,11 @@ def add(key, app, ident, row, cinema=None, home=None, collection=None):
         if src and not (os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src)):
             shutil.copyfile(src, dst)
             copied += 1
+    # the title's own logo artwork (a see-through PNG), shown on banners instead of plain text
+    src, dst = f"{CONFIGS}/{app}/MediaCover/{ident}/clearlogo.png", f"{art}/{re.sub(r'[^A-Za-z0-9]+', '-', key)}-logo.png"
+    if os.path.exists(src) and not (os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src)):
+        shutil.copyfile(src, dst)
+        copied += 1
 
 
 def photo(images):
@@ -73,7 +78,8 @@ def photo(images):
 
 def remember(key, cast, directors, tags):
     if key not in more:
-        more[key] = {"cast": cast[:20], "directors": directors[:3], "reviews": [], "similar": []}
+        more[key] = {"cast": cast[:20], "directors": directors[:3], "reviews": [], "similar": [],
+                     "words": [m[1] for m in tags if m[0] == "word"][:60]}         # TMDB keywords: seasonal rows (0.48)
         marks[key] = {**tags, **{("actor", n): .6 for n, _, _ in cast[:8]}, **{("director", n): 1.2 for n in directors}}
 
 

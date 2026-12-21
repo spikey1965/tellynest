@@ -18,6 +18,8 @@ struct Library: Decodable, Sendable {
     var languageChoices: [[String]]?
     struct Menu: Decodable, Sendable { let order: [String]; let hidden: [String] }
     var menu: Menu?                     // this person's own side menu order
+    struct OwnList: Decodable, Identifiable, Hashable, Sendable { let id: Int; let name: String; let items: [Int] }
+    var lists: [OwnList]?               // this person's own lists (server 0.43)
     static let empty = Library(titles: [], continue: [], soon: [], user: "", live: false, record: false)
 }
 
@@ -362,6 +364,8 @@ struct PlayInfo: Decodable, Sendable {
     var previews: Sheets? = nil
     var credits: [Double]? = nil
     var intro: [Double]? = nil       // where the opening starts and stops
+    struct Chapter: Decodable, Hashable, Sendable { let t: Double; let title: String }
+    var chapters: [Chapter]? = nil   // from server 0.46
     var range: String? = nil         // dv, hdr10 or hlg when the picture arrives untouched
     let audio: Int?
     let sub: String?            // the subtitles to start with
@@ -430,6 +434,33 @@ struct LiveInfo: Decodable, Sendable {
     var width: Int? = nil
 }
 struct LiveSound: Decodable, Sendable { let audio: Int; let sound: String; let audios: [PlayInfo.Audio] }
+struct Profile: Decodable, Identifiable, Hashable, Sendable {
+    let name: String
+    let display: String
+    let main: Bool
+    let pin: Bool
+    var id: String { name }
+}
+struct Profiles: Decodable, Sendable { let profiles: [Profile]; let current: String }
+/// Christmas, Halloween, Easter or summer: only in its own weeks (server 0.48)
+struct SeasonRows: Decodable, Sendable {
+    struct Episode: Decodable, Identifiable, Hashable, Sendable {
+        let id: Int
+        let show: String
+        let season: Int
+        let ep: Int
+        let name: String
+        var key: String { "\(id)-\(season)-\(ep)" }
+    }
+    let season: String?
+    var name: String? = nil
+    var films: [Int]? = nil
+    var episodesName: String? = nil
+    var episodes: [Episode]? = nil
+}
+/// "Because you watched …": titles like something this person finished
+struct Because: Decodable, Identifiable, Sendable { let id: Int; let title: String; let items: [Int] }
+
 struct PairCode: Decodable, Sendable { let code: String; let secret: String; let expires: Int; let every: Int }
 struct PairResult: Decodable, Sendable { let ready: Bool; let key: String?; let user: String? }
 
@@ -520,6 +551,15 @@ struct API: Sendable {
     func keepPick(_ key: String, _ on: Bool) async throws { _ = try await send(request("/api/discover/watchlist", ["key": key, "on": on])) }
     struct AskedNow: Decodable { let state: String; let said: String }
     func ask(_ key: String) async throws -> AskedNow { try await decode(request("/api/discover/request", ["key": key])) }
+    func profiles() async throws -> Profiles { try await decode(request("/api/profiles")) }
+    func switchProfile(_ name: String, pin: String) async throws { _ = try await send(request("/api/profiles/switch", ["name": name, "pin": pin])) }
+    func because() async throws -> [Because] { try await decode(request("/api/home/because")) }
+    func seasonRows() async throws -> SeasonRows { try await decode(request("/api/home/season")) }
+    func listMake(_ name: String, add: Int) async throws { _ = try await send(request("/api/lists", ["name": name, "add": add])) }
+    func listChange(_ list: Int, title: Int, on: Bool) async throws {
+        let way = on ? "add" : "drop"
+        _ = try await send(request("/api/lists/\(list)", [way: title]))
+    }
     func keep(_ id: Int, _ on: Bool) async throws { _ = try await send(request("/api/watchlist/\(id)", ["on": on])) }
     func languages(_ l: Languages) async throws { _ = try await send(request("/api/languages", ["audio": l.audio, "subs": l.subs, "sublang": l.sublang])) }
     func beat(_ sid: String) async throws -> Bool {
@@ -528,9 +568,10 @@ struct API: Sendable {
         return a.alive
     }
 
-    func play(_ file: Int, at: Double, quality: String, audio: Int?, hevc: Bool, hdr: Bool = false, dv: Bool = false, surround: Bool = false, replaces: String?) async throws -> PlayInfo {
+    func play(_ file: Int, at: Double, quality: String, audio: Int?, hevc: Bool, hdr: Bool = false, dv: Bool = false, surround: Bool = false, replaces: String?, burn: Int? = nil) async throws -> PlayInfo {
         var b: [String: Any] = ["start": at, "quality": quality, "hevc": hevc, "hevc10": hevc, "hdr": hdr, "dv": dv, "surround": surround]
         if let audio { b["audio"] = audio }
+        if let burn { b["burn"] = burn }      // a picture subtitle (Blu-ray), drawn into the video by the server
         if let replaces { b["replaces"] = replaces }
         return try await decode(request("/api/play/\(file)", b))
     }
@@ -696,6 +737,23 @@ final class AppModel {
             return on ? "Added to your watchlist." : "Removed from your watchlist."
         } catch { return Self.why(error) }
     }
+    /// Watch as another profile on this Apple TV. Nil when it worked, else why not.
+    func switchProfile(_ p: Profile, pin: String) async -> String? {
+        do { try await api.switchProfile(p.name, pin: pin); try await reload(); return nil } catch { return Self.why(error) }
+    }
+
+    /// Puts a title in a list, or takes it out. A new name makes a new list.
+    func list(_ title: Int, in list: Library.OwnList?, newName: String? = nil) async -> String {
+        do {
+            if let newName { try await api.listMake(newName, add: title) }
+            else if let list { try await api.listChange(list.id, title: title, on: !list.items.contains(title)) }
+            try await reload()
+            if let newName { return "Added to \(newName)." }
+            if let list { return list.items.contains(title) ? "Taken out of \(list.name)." : "Added to \(list.name)." }
+            return "Saved."
+        } catch { return Self.why(error) }
+    }
+
     func setLanguages(_ l: Languages) async -> String {
         do {
             try await api.languages(l)

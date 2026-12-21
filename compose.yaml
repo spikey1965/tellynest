@@ -17,7 +17,7 @@ services:
       # - TELLYNEST_URL=https://tellynest.example.com   # your https address, for invite links
       # - FORWARDED_ALLOW_IPS=172.17.0.1                # only if a reverse proxy sits in front
     volumes:
-      - /path/to/media:/media:ro         # films in /media/movies, shows in /media/tv (4K: movie4k, tv4k)
+      - /path/to/media:/media:ro         # the folder that holds your films and TV folders; the setup asks which is which
       - ./config:/config
       - ./transcode:/transcode
       - ./recordings:/recordings         # live TV recordings
