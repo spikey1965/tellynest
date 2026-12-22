@@ -1,7 +1,8 @@
 """0.60: the big rotating pictures at the top of the Sports page, for the leagues someone follows.
 
-Wide photos of a league, and its next event with its poster, come from TheSportsDB (free, public key). Only a league's number is ever
-sent, one request every few seconds, and the answers are kept in sport_art.json: photos for 30 days, the next event for 12 hours.
+Coming games, wide photos of a league, and its next event's poster come from TheSportsDB. 0.61.3: only with the owner's own key
+(Settings > Sports data, kept in sportsdb.json: never in a backup, never sent back to the browser). Photos are a separate choice, off at
+first: TheSportsDB gives no licence for league, team and event pictures. Only a league's or team's number is ever sent, one request every few seconds, and the answers are kept in sport_art.json: photos for 30 days, the next event for 12 hours.
 The pictures themselves are copied by livepics, so a browser never goes there."""
 import calendar
 import json
@@ -19,7 +20,8 @@ import zlib
 from . import db, live, livepics, mysports
 
 log = logging.getLogger("tellynest")
-API = "https://www.thesportsdb.com/api/v1/json/123/"
+API = "https://www.thesportsdb.com/api/v1/json/"
+KEY = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PICS = re.compile(r"https://(?:r2|www)\.thesportsdb\.com/images/[\w./-]{5,200}$")
 # Sportarr's league name -> TheSportsDB's number. A league that isn't here gets its badge instead of a photo.
 IDS = {"English Premier League": 4328, "English League Championship": 4329, "Scottish Premier League": 4330, "German Bundesliga": 4331, "Italian Serie A": 4332, "French Ligue 1": 4334,
@@ -34,6 +36,50 @@ MOST = 8
 STOCK = ("UFC", "Boxing")
 VERSUS = re.compile(r"(?i)\s+(?:v|vs|vs\.|versus)\s+")
 _wake, _lock = threading.Event(), threading.Lock()
+
+
+def conf():
+    """{"key", "photos"}: empty until someone types a key"""
+    try:
+        with open(os.path.join(db.DATA, "sportsdb.json")) as f:
+            d = json.load(f)
+        return {"key": d["key"], "photos": bool(d.get("photos"))} if KEY.fullmatch(d["key"]) else {"key": "", "photos": False}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"key": "", "photos": False}
+
+
+def status():
+    c = conf()
+    return {"key": bool(c["key"]), "photos": c["photos"]}
+
+
+def test(key):
+    """Does TheSportsDB answer to this key? The key is part of the address, so no error text is passed on."""
+    try:
+        ok = ((_get("lookupleague.php?id=4328", key) or {}).get("leagues") or [{}])[0].get("idLeague") == "4328"
+        return {"ok": ok, "said": "It works." if ok else "TheSportsDB didn't accept that key."}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "said": "TheSportsDB is busy. Try again in a few minutes." if e.code == 429 else "TheSportsDB didn't accept that key."}
+    except (OSError, ValueError, AttributeError, IndexError, TypeError):
+        return {"ok": False, "said": "TheSportsDB didn't answer. Try again in a few minutes."}
+
+
+def save(key, photos, forget=False):
+    """An empty key keeps the one there is; forget removes it. What was already fetched stays until its games are over."""
+    path, kept, key = os.path.join(db.DATA, "sportsdb.json"), conf()["key"], (key or "").strip()
+    if forget:
+        if os.path.exists(path):
+            os.unlink(path)
+        return status()
+    if key and not KEY.fullmatch(key) or not key and not kept:
+        raise ValueError("Paste your TheSportsDB key.")
+    if key and key != kept and not (t := test(key))["ok"]:
+        raise ValueError(t["said"])
+    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump({"key": key or kept, "photos": bool(photos)}, f)
+    os.replace(path + ".tmp", path)
+    poke()
+    return status()
 
 
 def _file():
@@ -58,8 +104,8 @@ def _save(name, new):
         os.replace(_file() + ".part", _file())
 
 
-def _get(path):
-    with urllib.request.urlopen(urllib.request.Request(API + path, headers={"User-Agent": "Tellynest"}), timeout=15) as r:
+def _get(path, key=None):
+    with urllib.request.urlopen(urllib.request.Request(API + urllib.parse.quote(key or conf()["key"], safe="") + "/" + path, headers={"User-Agent": "Tellynest"}), timeout=15) as r:
         return json.loads(r.read(3_000_000))
 
 
@@ -87,6 +133,8 @@ def _teams(f, most=3):
 
 def due(now):
     """The next thing to ask for: (key, "photos" or "next"), or None. A key is a league's name, or team:<number>."""
+    if not conf()["key"]:
+        return None
     with db.conn() as c:
         rows = [r["value"] for r in c.execute("SELECT value FROM menus")]
     names, more, stock = {}, {}, {}
@@ -213,6 +261,8 @@ def _same(name, e):
 
 def stock(events, now=None):
     """A photo of the sport for events that have no picture of their own yet. The same event always gets the same one."""
+    if not conf()["photos"]:
+        return
     now, have = int(now or time.time()), _load()
     with db.conn() as c:
         for e in events:
@@ -226,12 +276,12 @@ def stock(events, now=None):
 
 def slides(follows, events, now=None):
     """What rotates for one person: for each league they follow, its best showings in the TV guide, its next event, or just the league."""
-    now, have, sets = int(now or time.time()), _load(), []
+    now, have, sets, show = int(now or time.time()), _load(), [], conf()["photos"]
     with db.conn() as c:
         for f in follows:
             arts = [have.get(f"team:{i}", {}) for _, i in _teams(f)] if f["teams"] else [have.get(f["name"], {})]
             urls = [u for a in arts for u in a.get("photos", [])] or have.get(f["name"], {}).get("photos", [])
-            photos = [p for p in (livepics.want(c, u, now, True) for u in urls) if p]
+            photos = [p for p in (livepics.want(c, u, now, True) for u in urls if show) if p]
             mine, seen, got = [e for e in events if f["name"] in e["mine"] and e["stop"] > now], set(), []
             coming = [x for a in arts for x in a.get("next", []) if x["start"] > now - 3 * 3600 or not x["timed"] and x["start"] > now - 86400]
             coming.sort(key=lambda x: x["start"])
@@ -239,7 +289,7 @@ def slides(follows, events, now=None):
                 if _plain(x["name"]) in seen:
                     continue
                 e = next((e for e in mine if _same(x["name"], e)), None)
-                pic = livepics.want(c, x["pic"], now, True) if x["pic"] else None
+                pic = livepics.want(c, x["pic"], now, True) if x["pic"] and show else None
                 got.append({"title": x["name"], "sub": "", "start": e["start"] if e else x["start"], "stop": e["stop"] if e else 0, "timed": bool(e) or x["timed"], "live": bool(e and e["live"]),
                             "channels": e["channels"] if e else [], "pic": pic, "poster": bool(pic)})
                 seen.add(_plain(x["name"]))

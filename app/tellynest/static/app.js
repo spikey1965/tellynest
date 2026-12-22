@@ -643,7 +643,7 @@ async function calendarPage(want = CAL.want, month = CAL.month, day = CAL.day) {
 function sportCalHead(sp, after) {
   const add = LIB.leagues ? h("button" + (sp.following.length ? ".quiet" : ".main"), {type: "button", onclick: () => leaguePicker(sp.following, null, after)}, "+ Add league") : null;
   return h("div.lgtitle", {}, h("p.mut", {}, !sp.following.length ? "Pick the leagues or teams you like, and their games show here." : (names(sp.following.map(f => f.teams.length ? f.teams.length > 2 ? `${f.name} (${plural(f.teams.length, "team")})` : f.teams.join(" and ") : f.name)) + ".") +
-    (sp.looking.length ? ` Still getting games for ${names(sp.looking)}: look again in a few minutes.` : "")), add);
+    (sp.looking.length ? ` Still getting games for ${names(sp.looking)}: look again in a few minutes.` : "") + (sp.nokey ? " Only games in the TV guide show" + (LIB.role === "admin" ? " until you add a TheSportsDB key in Settings > Sports data." : ".") : "")), add);
 }
 // Discover: the latest films and series, whether they're here or not. Made every morning on the NAS.
 const DISC = {at: 0, d: null};
@@ -1465,6 +1465,15 @@ async function sportarrPart(after, wizard) {
   }
   return out;
 }
+// 0.61.3: TheSportsDB, with the owner's own key
+async function sportsdbPart(after) {
+  const d = await api("settings/sportsdb"), key = h("input", {type: "password", autocomplete: "off", placeholder: d.key ? "Kept (leave empty to keep it)" : "Your key", "aria-label": "TheSportsDB key"}), photos = h("input", {type: "checkbox", checked: d.photos});
+  const site = h("a", {href: "https://www.thesportsdb.com/pricing", target: "_blank", rel: "noopener noreferrer"}, "thesportsdb.com");
+  return [h("h2", {}, "Coming games (TheSportsDB)"), h("p.mut", {}, "Optional. With your own key, the sports calendar shows the games that are coming for the leagues and teams people follow. Without one, live sport still comes from your TV guide. Get a key at ", site, "."),
+    form([field("Key", key), h("label.tick", {}, photos, "Show its photos on the Sports page"), h("p.sub", {}, "TheSportsDB doesn't say what licence its league and event photos have. Leave this off if anyone outside your home can see your server.")], "Save",
+      async () => { await api("settings/sportsdb", {key: key.value.trim(), photos: photos.checked}); toast("Saved."); after(); }),
+    d.key ? sure("Forget the key", "Press again to forget it", async () => { try { await api("settings/sportsdb", {forget: true}); toast("Forgotten."); } catch (e) { toast(e.message); } after(); }) : null].filter(Boolean);
+}
 async function setupSportarr() {
   show(h("div.login.setup", {}, h("h1", {}, "Sportarr"), steps(2), await sportarrPart(setupSportarr, true), h("button", {onclick: setupDone}, "Skip this")));
 }
@@ -1703,8 +1712,10 @@ function sportFolder(f, play, after) {
     folderBar(f), h("p.sub", {}, [room, f.booked ? `${gb(f.booked)} booked` : ""].filter(Boolean).join("  ·  ")), list);
 }
 // 0.57: My sports. Pick a league, then all of it or only some teams; what's in the TV guide for them comes first
-const badge = (x, cls = "") => { const el = h("span.lgbadge" + cls, {"aria-hidden": "true"}, x.badge ? null : x.name.slice(0, 1)); if (!x.badge) return el;
-  const i = h("img", {src: x.badge, alt: "", loading: "lazy", referrerpolicy: "no-referrer"}); i.addEventListener("error", () => el.replaceChildren(x.name.slice(0, 1))); el.append(i); return el; };
+const initials = n => (w => (w.length > 1 ? w[0][0] + w[w.length - 1][0] : n.slice(0, 2)).toUpperCase())(n.split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+const badge = (x, cls = "") => { const el = h("span.lgbadge" + cls, {"aria-hidden": "true"});
+  const plain = () => { el.style.background = `hsl(${[...x.name].reduce((a, c) => (a * 31 + c.codePointAt(0)) % 360, 7)} 45% 32%)`; el.style.color = "#fff"; el.replaceChildren(initials(x.name)); }; if (!x.badge) { plain(); return el; }
+  const i = h("img", {src: x.badge, alt: "", loading: "lazy", referrerpolicy: "no-referrer"}); i.addEventListener("error", plain); el.append(i); return el; };
 // what one person sees: the leagues they follow, or, following none, every sport they haven't switched off
 const wantsSport = (d, e) => d.following?.length ? !!e.mine?.length : !d.off?.includes(e.kind);
 function sportChooser(d, done) {
@@ -1948,7 +1959,7 @@ const SETTINGS = {dashboard: {name: "Dashboard", icon: "dash", make: setDashboar
   video: {name: "Video", icon: "video", make: setVideo}, audio: {name: "Audio", icon: "audio", make: setAudio}, transcoding: {name: "Transcoding", icon: "conv", make: setConvert},
   live: {name: "Live TV & DVR", icon: "live", make: setLive}, users: {name: "Users & sharing", icon: "users", make: setPeople}, remote: {name: "Remote access", icon: "globe", make: setNetwork},
   plex: {name: "Import from Plex", icon: "plex", make: setPlex}, activity: {name: "Activity", icon: "play", make: setActivity}, health: {name: "Library health", icon: "health", make: setHealth}, reports: {name: "Reports", icon: "flag", make: setReports},
-  arrs: {name: "Radarr & Sonarr", icon: "link", make: ({again}) => arrsPart(again)}, sportarr: {name: "Sportarr", icon: "link", make: ({again}) => sportarrPart(again)}, backups: {name: "Backups", icon: "backup", make: setBackups}};
+  arrs: {name: "Radarr & Sonarr", icon: "link", make: ({again}) => arrsPart(again)}, sportarr: {name: "Sportarr", icon: "link", make: ({again}) => sportarrPart(again)}, sportsdb: {name: "Sports data", icon: "link", make: ({again}) => sportsdbPart(again)}, backups: {name: "Backups", icon: "backup", make: setBackups}};
 const ACCOUNT = {profile: {name: "Profile", icon: "me", make: accProfile}, profiles: {name: "Who's watching", icon: "users", make: () => profilesPart(), when: isMain},
   appearance: {name: "Appearance", icon: "paint", make: accLook}, playback: {name: "Playback", icon: "play", make: accPlayback}, home: {name: "Home page", icon: "dash", make: () => homePart()}, menu: {name: "Side menu", icon: "menu", make: () => menuPart()},
   devices: {name: "Devices", icon: "devices", make: accDevices}, security: {name: "Password", icon: "lock", make: accPassword, when: isMain}, about: {name: "About", icon: "about", make: accAbout}};

@@ -28,7 +28,7 @@ from . import alerts, arrs, auth, chansearch, livepics, sportart, backup, db, di
 from . import chancheck, fixtures, sportarr          # 0.61
 from . import seasons as seasonal
 
-VERSION = "0.61.2"
+VERSION = "0.61.3"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -143,7 +143,7 @@ TV_MAY = re.compile(r"/hls/.+|/api/(screen|report|library|person|logout|live|rec
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off
 HOME_ONLY = re.compile(r"/health|/api/tv/(start|collect)|/api/setup(/admin)?")
-HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?|/api/settings/sportarr(/.*)?")          # 0.52: Movie night is for the people at home (checked after the sign-in)
+HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?|/api/settings/sportarr(/.*)?|/api/settings/sportsdb")          # 0.52: Movie night is for the people at home (checked after the sign-in)
 
 
 def highest(request):
@@ -827,7 +827,7 @@ def sport_calendar(request: Request):
         return {"games": [], "following": [], "looking": []}
     mine = _my_sports(request.state.user)
     d = live.sport(request.state.user, request.state.role == "admin", follows=mine)
-    return {"games": fixtures.games(mine, d["events"]) if mine else [], "following": mine, "looking": fixtures.looking(mine)}
+    return {"games": fixtures.games(mine, d["events"]) if mine else [], "following": mine, "looking": fixtures.looking(mine) if (key := sportart.status()["key"]) else [], "nokey": not key and not sportarr.status()["key"]}
 
 
 @app.get("/api/sports/where")
@@ -1677,6 +1677,21 @@ def _sportarr(fn, *a):
     except PermissionError as e:
         raise HTTPException(403, str(e))
     except (ValueError, arrs.Fail) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/settings/sportsdb")
+def sportsdb_get(request: Request):
+    admin(request)
+    return sportart.status()
+
+
+@app.post("/api/settings/sportsdb")
+def sportsdb_save(request: Request, key: str = Body("", max_length=100), photos: bool = Body(False), forget: bool = Body(False)):
+    admin(request)
+    try:
+        return sportart.save(key, photos, forget)
+    except ValueError as e:
         raise HTTPException(400, str(e))
 
 

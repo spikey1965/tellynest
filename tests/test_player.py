@@ -17,6 +17,7 @@ def env(tmp_path, monkeypatch):
     open(f"{film}/Test Film (2020) [WEBDL-1080p][h264].en.srt", "w").write("1\n00:00:20,000 --> 00:00:22,000\n<i>Hello</i><b onclick=x>\n")
     show = f"{library.MEDIA}/tv/Show (2021) {{tvdb-2}}/Season 01"; os.makedirs(show)
     for n in ("S01E01-E02 - Two", "S01E03 - Three"): open(f"{show}/Show (2021) - {n} [HDTV-720p].mkv", "w").write("x")
+    json.dump({"key": "1", "photos": True}, open(f"{db.DATA}/sportsdb.json", "w"))
     db.init(); auth.set_user("boss", "correct-horse", "admin"); auth.set_user("kid", "correct-horse2"); library.scan()
     return tmp_path
 
@@ -2856,3 +2857,29 @@ def test_no_card_goes_straight_to_the_processor(env, monkeypatch, tmp_path):
     e = live.LiveSession.engines
     monkeypatch.setattr(media, "CARD", (str(tmp_path / "none"),)); assert e(None) == ["cpu"]
     monkeypatch.setattr(media, "CARD", (str(tmp_path),)); assert e(None) == ["gpu", "nvenc", "cpu"]
+
+
+def test_sports_data_needs_the_owners_key(web, tuner, monkeypatch, caplog):
+    """0.61.3: no key comes with Tellynest. Without one nothing is asked, and photos are a separate choice"""
+    import urllib.error
+    from tellynest import mysports, sportart
+    P, asked, n = "/api/settings/sportsdb", [], int(time.time()); os.unlink(f"{db.DATA}/sportsdb.json")
+    def get(path, key=None):
+        asked.append((path, key))
+        if key == "wrongkey": raise urllib.error.HTTPError("https://x/wrongkey/", 404, "no", {}, None)
+        return {"leagues": [{"idLeague": "4328"}]}
+    monkeypatch.setattr(sportart, "_get", get)
+    epl = next(x for x in mysports.leagues() if x["name"] == "English Premier League"); assert not epl.get("badge") and "http" not in open(os.path.join(os.path.dirname(mysports.__file__), "leagues_builtin.json")).read()
+    assert web.get(P).json() == {"key": False, "photos": False} and sportart.due(n) is None and not asked
+    assert web.get("/api/sports/calendar").json()["nokey"] is True
+    assert web.post(P, json={"key": "", "photos": True}).status_code == 400 and web.post(P, json={"key": "a/../b"}).status_code == 400 and not asked
+    r = web.post(P, json={"key": "wrongkey"}); assert r.status_code == 400 and "wrongkey" not in r.text and not os.path.exists(f"{db.DATA}/sportsdb.json")
+    assert web.post(P, json={"key": "goodkey77"}).json() == {"key": True, "photos": False} and oct(os.stat(f"{db.DATA}/sportsdb.json").st_mode)[-3:] == "600"
+    assert sportart.due(n)[1] == "photos" and "goodkey77" not in web.get(P).text + caplog.text and web.get("/api/sports/calendar").json()["nokey"] is False
+    sportart._save("Boxing", {"photos": ["https://r2.thesportsdb.com/images/media/x.jpg"], "photos_at": n})
+    ev = lambda: [{"name": "A v B", "sub": "", "fight": True, "mine": [], "pic": None, "channels": [{"name": "Sky"}]}]
+    e = ev(); sportart.stock(e, n); assert e[0]["pic"] is None                               # photos off: none, even one fetched before
+    assert web.post(P, json={"photos": True}).json() == {"key": True, "photos": True}        # an empty key keeps the one there is
+    kid = TestClient(main.app); kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"}); assert kid.get(P).status_code == 403
+    assert web.get(P, headers={"X-Tellynest-Outside": "1"}).status_code in (401, 403, 404)
+    assert web.post(P, json={"forget": True}).json() == {"key": False, "photos": False} and sportart.due(n) is None

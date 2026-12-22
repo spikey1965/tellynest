@@ -34,7 +34,7 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 - **Download progress** on posters, and a bell when something you asked for is ready.
 - **"Something's wrong"** on any film or episode. You can check the file, or have Radarr or Sonarr fetch a new copy.
 - **Live sport from the TV guide**, with Watch live and Record. Each person follows their own leagues and teams.
-- **Sports calendar**: the coming games of the teams and leagues you follow.
+- **Sports calendar**: the coming games of the teams and leagues you follow (needs your own TheSportsDB key, or Sportarr; without either it shows what's in your TV guide).
 - **Where to watch**: every channel you have that's showing a game, tested to see which ones work. If the channel you're watching fails, it moves to the next.
 - **A sports folder for each person** (100 GB), with a Keep button. Sport recordings nobody keeps are deleted after 30 days, which you can change.
 - **Chromecast** (Chrome on Android and computers) and **AirPlay** (Safari on iPhone and iPad).
@@ -81,14 +81,20 @@ Tellynest comes with no channels and no provider. You need your own subscription
 
 [Sportarr](https://github.com/Sportarr/Sportarr) isn't needed: 47 popular leagues are built in, and sport shows up once you have live TV. If you do run it, type its address and API key once in **Settings > Sportarr**. That brings over all its leagues, teams, badges and coming games. **Bring it over** also copies the IPTV provider that's set up there, login and TV guide included. Tellynest only reads from Sportarr and never changes it.
 
+## Coming games (optional)
+
+The sports calendar can look up games weeks ahead from [TheSportsDB](https://www.thesportsdb.com). Tellynest comes with no key, so add your own in **Settings > Sports data**. Their free key is meant for developing and testing, so read [their terms](https://www.thesportsdb.com) to see which plan suits you.
+
+Showing their photos is a separate switch, off at first. TheSportsDB doesn't say what licence its league, team and event photos have, so leave it off if anyone outside your home can see your server.
+
 ## What it contacts outside your house
 
 There's no account, telemetry or update check. It does fetch these:
 
 - your own IPTV provider and TV guide, if you add them
-- TheSportsDB, for coming games and sport pictures, once you have live TV or someone follows a league
+- TheSportsDB, only once you've added your own key
 - YouTube, if you press a trailer that isn't on your server
-- pictures from wherever your guide, TheSportsDB or Sportarr keep them. Your browser loads some of these itself.
+- pictures from wherever your guide or Sportarr keep them, and TheSportsDB's if you switch them on. Your browser loads some of these itself.
 - Google's Chromecast script, loaded by browsers that can cast
 - TMDB, if you run the optional scripts below. The connection check in Settings also sees whether TMDB answers.
 - your own Gotify, Library Doctor, Radarr, Sonarr and Sportarr, if you connect them
@@ -119,12 +125,12 @@ Change `playerAddress` at the top of `App.swift` to your server, pick your own t
 
 ## Tests
 
-`tools/test.sh` runs 198 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
+`tools/test.sh` runs 199 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
 
 ## Licence
 
 AGPL-3.0-or-later. If you change it and let other people use it, you share your changes with them.
 
-League names, teams and badges come from Sportarr and TheSportsDB. This product uses the TMDB API but is not endorsed or certified by TMDB.
+League and team names come from Sportarr and TheSportsDB. Names and logos belong to their owners; no logos are included. This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 Built with help from Claude (Anthropic).
