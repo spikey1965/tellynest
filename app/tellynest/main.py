@@ -24,10 +24,11 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import alerts, arrs, auth, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, nights, recorder, reports, screen, settings, setup
+from . import alerts, arrs, auth, chansearch, livepics, sportart, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, mysports, nights, recorder, reports, screen, settings, setup
+from . import chancheck, fixtures, sportarr          # 0.61
 from . import seasons as seasonal
 
-VERSION = "0.53.0"
+VERSION = "0.61.2"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -35,16 +36,20 @@ CAST_SRC = f" {CAST_URL}" if CAST_URL else ""          # an AirPlay address is g
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 HERE = os.path.dirname(__file__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for _n in ("httpx", "httpcore"):         # they write whole addresses, and an IPTV address has the login in it
+    logging.getLogger(_n).setLevel(logging.WARNING)
 _stop = threading.Event()
 STARTED = int(time.time())
 problems = deque(maxlen=30)
 
 
-# the Live TV add-on: the built-in tuner, when it's installed (a separate, paid part)
+# the built-in tuner (tnlive): IPTV playlists and guides set up inside Tellynest
 try:
     from tnlive import addon as tuner
 except ImportError:
     tuner = None
+if tuner is not None:
+    tuner.EXTRA = chansearch.extra_ok                     # 0.56: switched-off channels an admin opens from Sports search
 
 
 class Problems(logging.Handler):
@@ -81,8 +86,16 @@ def _scan_loop():
             return
 
 
+def can_write():
+    """The commonest first-run trip: Docker made the folders itself, so they belong to root"""
+    for d in (db.DATA, media.WORK):
+        if not os.path.isdir(d) or not os.access(d, os.W_OK):
+            raise RuntimeError(f"Tellynest can't write to {d}. On the server, give that folder to the user the container runs as: sudo chown {os.getuid()}:{os.getgid()} <the folder>, then start it again.")
+
+
 @asynccontextmanager
 async def lifespan(_):
+    can_write()
     db.init()
     setup.start()                           # 0.53: a brand-new install prints its setup code in the log
     try:
@@ -104,7 +117,10 @@ async def lifespan(_):
     threading.Thread(target=plex.run_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=downloads.watch_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=screen.tick_forever, args=(_stop,), daemon=True).start()       # 0.52
-    threading.Thread(target=arrs.run_forever, args=(_stop,), daemon=True).start()          # 0.53: only with /config/arrs.json, never with host-jobs
+    threading.Thread(target=arrs.run_forever, args=(_stop,), daemon=True).start()
+    threading.Thread(target=sportarr.run_forever, args=(_stop,), daemon=True).start()      # 0.61: only with Sportarr connected in Settings
+    threading.Thread(target=livepics.run_forever, args=(_stop,), daemon=True).start()      # 0.54: small copies of live sport pictures          # 0.53: only with /config/arrs.json, never with host-jobs
+    threading.Thread(target=sportart.run_forever, args=(_stop,), daemon=True).start()      # 0.60: photos for the top of the Sports page
     if os.environ.get("CUDA_CACHE_PATH"):
         threading.Thread(target=media.warm, daemon=True).start()
     yield
@@ -127,7 +143,7 @@ TV_MAY = re.compile(r"/hls/.+|/api/(screen|report|library|person|logout|live|rec
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off
 HOME_ONLY = re.compile(r"/health|/api/tv/(start|collect)|/api/setup(/admin)?")
-HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?")          # 0.52: Movie night is for the people at home (checked after the sign-in)
+HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?|/api/settings/sportarr(/.*)?")          # 0.52: Movie night is for the people at home (checked after the sign-in)
 
 
 def highest(request):
@@ -305,6 +321,8 @@ def lib(request: Request):
             "names": {k: v["name"] for k, v in settings.get("libs").items()}, "role": request.state.role, "version": VERSION, "url": settings.get("network")["url"] or URL, "most": highest(request),
             "live": request.state.acct["live"] and bool(live.playlist_url()),
             "record": request.state.acct["record"] and recorder.enabled(),
+            "recs": request.state.acct["record"] and (recorder.enabled() or recorder.has_any(request.state.user, request.state.role == "admin")),      # 0.61: may be watched without live TV
+            "leagues": request.state.acct["live"] and bool(live.playlist_url()) and bool(mysports.leagues()),
             "profile": {"name": request.state.acct["profile"], "limit": request.state.acct.get("maxage"), "main": request.state.user.lower() == request.state.acct["home"].lower(),
                         "others": n_profiles}}
 
@@ -715,23 +733,147 @@ def live_list(request: Request):
     return live.channels(request.state.user)
 
 
+@app.get("/api/live/search")
+def live_search(request: Request, q: str = ""):
+    """0.56: search every IPTV channel (guide + channel names) from the Sports page. Admins see switched-off channels too."""
+    live_allowed(request)
+    if chansearch.too_soon(request.state.user):
+        raise HTTPException(429, "One search a second, please.")
+    try:
+        return chansearch.search(q, request.state.user, request.state.role == "admin")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.get("/api/live/sport")
 def live_sport(request: Request):
     """0.51: live sport from the guide, for the Sports page and the home page's Live sport today row"""
     live_allowed(request)
-    return live.sport(request.state.user, request.state.role == "admin")
+    mine = _my_sports(request.state.user)
+    d = live.sport(request.state.user, request.state.role == "admin", follows=mine)
+    sportart.stock(d["events"])
+    return d | {"banner": sportart.slides(mine, d["events"]), "following": mine, "leagues": bool(mysports.leagues()),
+                                                                                                             "off": _sports_off(request.state.user), "kinds": SPORT_KINDS,
+                                                                                                             "folder": recorder.sport_use(request.state.user) if request.state.acct["record"] else None}
+
+
+# ---------- 0.57: My sports ----------
+SPORT_KINDS = sorted(k for k, _ in live.KINDS) + ["Sport"]          # "Sport": the guide doesn't say which
+
+
+def _menu_part(user, key):
+    with db.conn() as c:
+        r = c.execute("SELECT value FROM menus WHERE username=?", (user,)).fetchone()
+    try:
+        m = json.loads(r["value"]) if r else {}
+    except ValueError:
+        m = {}
+    return m.get(key) if isinstance(m, dict) else None
+
+
+def _my_sports(user):
+    return mysports.clean(_menu_part(user, "sports"))
+
+
+def _sports_off(user):
+    off = _menu_part(user, "sports_off")
+    return [k for k in SPORT_KINDS if k in off] if isinstance(off, list) else []
+
+
+@app.post("/api/sports/off")
+def sport_off(request: Request, off: list[str] = Body(embed=True, max_length=40)):
+    """The sports this person doesn't want to see on the Sports page and in the home page's row"""
+    live_allowed(request)
+    if any(k not in SPORT_KINDS for k in off):
+        raise HTTPException(400, "Unknown sport.")
+    _menu_save(request.state.user, sports_off=sorted(set(off)))
+    return {"off": _sports_off(request.state.user)}
+
+
+@app.get("/api/sports/leagues")
+def sport_leagues(request: Request, q: str = "", sport: str = ""):
+    live_allowed(request)
+    return mysports.search(q[:80], sport[:40])
+
+
+@app.get("/api/sports/leagues/{lid}/teams")
+def sport_teams(lid: str, request: Request):
+    live_allowed(request)
+    if not any(x["id"] == lid for x in mysports.leagues()):
+        raise HTTPException(404, "That league isn't in the list any more.")
+    t = mysports.teams(lid)
+    return {"ready": t is not None, "teams": t or []}
+
+
+@app.post("/api/sports/mine")
+def sport_follow(request: Request, id: str = Body(max_length=20), teams: list[str] = Body(default=[], max_length=60), remove: bool = Body(default=False)):
+    """Follow a league (no teams = all of it), change its teams, or stop following it. Nothing is recorded or downloaded."""
+    live_allowed(request)
+    mine = _my_sports(request.state.user)
+    try:
+        mine = [x for x in mine if x["id"] != id] if remove else mysports.follow(mine, id, teams)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _menu_save(request.state.user, sports=mine)
+    sportart.poke()
+    return {"following": mine}
+
+
+@app.get("/api/sports/calendar")
+def sport_calendar(request: Request):
+    """0.61: the coming games of what this person follows. Channels only on the ones in the TV guide."""
+    live_allowed(request)
+    if not live.playlist_url():
+        return {"games": [], "following": [], "looking": []}
+    mine = _my_sports(request.state.user)
+    d = live.sport(request.state.user, request.state.role == "admin", follows=mine)
+    return {"games": fixtures.games(mine, d["events"]) if mine else [], "following": mine, "looking": fixtures.looking(mine)}
+
+
+@app.get("/api/sports/where")
+def sport_where(request: Request, name: str = "", at: int = 0, timed: bool = True, league: str = "", fight: bool = False):
+    """0.61: the channels showing one game"""
+    live_allowed(request)
+    if not 3 <= len(name) <= 160 or len(league) > 120 or not time.time() - 86400 < at < time.time() + 120 * 86400:
+        raise HTTPException(400, "Which game?")
+    if chansearch.too_soon(request.state.user):
+        raise HTTPException(429, "One search a second, please.")
+    return chansearch.where(name, at, timed, league, fight, request.state.user, request.state.role == "admin")
+
+
+@app.post("/api/live/{cid}/check")
+def live_check(cid: int, request: Request):
+    """0.61: is a picture coming from this channel? One at a time, and never with the last free connection."""
+    live_allowed(request)
+    with db.conn() as c:
+        allowed = chansearch._allowed(c, request.state.user, request.state.role == "admin")
+        listed = c.execute("SELECT 1 FROM live_channels WHERE id=?", (cid,)).fetchone()
+    if allowed is not None and cid not in allowed or not live.playlist_url() or not listed and not chansearch.addon_channel(cid):
+        raise HTTPException(404, "That channel is no longer in the list.")
+    if not listed:
+        chansearch.grant(cid)
+    return chancheck.check(cid)
+
+
+@app.get("/api/live/pic/{pid}")
+def live_pic(pid: str, request: Request):
+    """0.54: a live sport card's picture, the small copy made here (the browser never fetches the guide's address)"""
+    live_allowed(request)
+    if not livepics.ID.fullmatch(pid) or not os.path.exists(livepics.path(pid)):
+        raise HTTPException(404, "No picture.")
+    return FileResponse(livepics.path(pid), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.get("/api/live/guide")
 def live_grid(request: Request, start: int = 0):
     live_allowed(request)
-    return live.grid(start)
+    return live.grid(start, request.state.user)
 
 
 @app.get("/api/live/{cid}/guide")
 def live_guide(cid: int, request: Request):
     live_allowed(request)
-    d = recorder.schedule(cid)
+    d = recorder.schedule(cid, request.state.user)
     if not d:
         raise HTTPException(404, "That channel is no longer in the list.")
     return d
@@ -753,13 +895,12 @@ def record(request: Request, channel: int = Body(), start: int = Body(), series:
     may_record(request)
     if not recorder.enabled():
         raise HTTPException(503, "Recording isn't set up on this server.")
-    _try(recorder.book, request.state.user, channel, start, series)
-    return {"ok": True}
+    return {"ok": True, "shared": _try(recorder.book, request.state.user, channel, start, series, request.state.role == "admin")}       # 0.59: whose recording it joined
 
 
 def _own(c, table, rid, request):
-    r = c.execute(f"SELECT username FROM {table} WHERE id=?", (rid,)).fetchone()
-    if not r or not (request.state.role == "admin" or r["username"].lower() == request.state.user.lower()):
+    r = c.execute(f"SELECT id, username FROM {table} WHERE id=?", (rid,)).fetchone()
+    if not r or not (request.state.role == "admin" or (recorder.on_it(c, r, request.state.user) if table == "recordings" else r["username"].lower() == request.state.user.lower())):
         raise HTTPException(404, "That isn't there any more.")
 
 
@@ -768,8 +909,17 @@ def recording_remove(rid: int, request: Request):
     may_record(request)
     with db.conn() as c:
         _own(c, "recordings", rid, request)
-    recorder.remove(rid)
-    return {"ok": True}
+    return {"ok": True, "still": recorder.remove(rid, request.state.user)}
+
+
+@app.post("/api/recordings/{rid}/keep")
+def recording_keep(rid: int, request: Request, keep: bool = Body(embed=True)):
+    """0.55: the person who booked it (or an admin) keeps a sport recording past its time"""
+    may_record(request)
+    with db.conn() as c:
+        _own(c, "recordings", rid, request)
+    recorder.keep(rid, keep, request.state.user)
+    return {"ok": True, "kept": keep}
 
 
 @app.post("/api/rules/{rid}/remove")
@@ -777,9 +927,11 @@ def rule_remove(rid: int, request: Request):
     may_record(request)
     with db.conn() as c:
         _own(c, "rec_rules", rid, request)
-        r = c.execute("SELECT channel, title FROM rec_rules WHERE id=?", (rid,)).fetchone()
+        r = c.execute("SELECT channel, title, username u FROM rec_rules WHERE id=?", (rid,)).fetchone()
         c.execute("DELETE FROM rec_rules WHERE id=?", (rid,))
-        c.execute("UPDATE recordings SET status='cancelled' WHERE status='scheduled' AND channel=? AND title=?", tuple(r))
+        ids = [x["id"] for x in c.execute(f"SELECT id FROM recordings WHERE status='scheduled' AND channel=:channel AND title=:title AND {recorder.MINE}", dict(r))]
+    for i in ids:
+        recorder.remove(i, r["u"])
     return {"ok": True}
 
 
@@ -791,7 +943,8 @@ def live_play(cid: int, request: Request, quality: str = Body("auto"), replaces:
         raise HTTPException(403, why)
     surround = surround and settings.get("audio")["surround"]
     try:
-        s = live.start(request.state.user, cid, quality, replaces, request.state.acct["streams"], audio, surround, request.state.acct["languages"]["audio"], this_device(request), hdr)
+        s = live.start(request.state.user, cid, quality, replaces, request.state.acct["streams"], audio, surround, request.state.acct["languages"]["audio"], this_device(request), hdr,
+                       request.state.role == "admin")
         _played(request, getattr(s, "label", "") or "Live TV", None, None, cid, True, s)
         if airplay:
             s.asked, s.cast = {}, secrets.token_urlsafe(24)
@@ -1518,6 +1671,52 @@ def arrs_test(request: Request, kind: str = Body(max_length=10), url: str = Body
         raise HTTPException(400, str(e))
 
 
+def _sportarr(fn, *a):
+    try:
+        return fn(*a)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except (ValueError, arrs.Fail) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/settings/sportarr")
+def sportarr_get(request: Request):
+    admin(request)
+    return sportarr.status()
+
+
+@app.post("/api/settings/sportarr")
+def sportarr_save(request: Request, url: str = Body("", max_length=300), key: str = Body("", max_length=100)):
+    admin(request)
+    return _sportarr(sportarr.save, url, key)
+
+
+@app.post("/api/settings/sportarr/test")
+def sportarr_test(request: Request, url: str = Body(max_length=300), key: str = Body("", max_length=100)):
+    admin(request)
+    return _sportarr(sportarr.test, url, key)
+
+
+def _addon_on():
+    if not tuner or not tuner.state["started"]:
+        raise HTTPException(409, "The built-in tuner isn't running. The server's log says why.")
+
+
+@app.get("/api/settings/sportarr/iptv")
+def sportarr_iptv(request: Request):
+    admin(request)
+    _addon_on()
+    return _sportarr(sportarr.iptv)
+
+
+@app.post("/api/settings/sportarr/iptv")
+def sportarr_iptv_add(request: Request, id: int = Body(embed=True)):
+    admin(request)
+    _addon_on()
+    return _sportarr(sportarr.add_iptv, id)
+
+
 @app.post("/api/invite/check")
 def invite_check(token: str = Body(embed=True, max_length=100)):
     with db.conn() as c:
@@ -1757,7 +1956,8 @@ def tv_remove(rid: int, request: Request):
 @app.get("/api/people")
 def people(request: Request):
     admin(request)
-    return {"people": auth.people(), "invites": auth.invites(), "watching": watching_now()}
+    ppl = [p | {"sport": {k: v for k, v in recorder.sport_use(p["username"]).items() if k in ("used", "booked", "limit")}} for p in auth.people()]
+    return {"people": ppl, "invites": auth.invites(), "watching": watching_now()}
 
 
 @app.post("/api/people/{name}")
@@ -1766,6 +1966,16 @@ def person(name: str, request: Request, role: str = Body(), libs: list[str] = Bo
     admin(request)
     _try(auth.update, name, role, libs, live, streams, record)
     media.stop_user(name)           # so a library that was taken away stops playing now
+    return {"ok": True}
+
+
+@app.post("/api/people/{name}/sport-folder")
+def person_sport_folder(name: str, request: Request, gb: int = Body(embed=True, ge=0, le=10_000)):
+    """0.58: the size of someone's sports folder, 0 = no limit. Nothing is deleted when it's made smaller."""
+    admin(request)
+    with db.conn() as c:
+        if not c.execute("UPDATE users SET sport_gb=? WHERE username=? AND parent IS NULL", (gb, name)).rowcount:
+            raise HTTPException(404, "That account no longer exists.")
     return {"ok": True}
 
 
@@ -1827,9 +2037,12 @@ def settings_activity(request: Request):
         since = int(time.time()) - 30 * 86400
         people = [dict(r) for r in c.execute("""SELECT username, COUNT(*) plays, SUM(last-at) secs, SUM(live) live, SUM(mode='copy') direct FROM plays WHERE at>? GROUP BY username ORDER BY plays DESC""", (since,))]
         names = {r["username"].lower(): (f"{r['parent']} › {r['display']}" if r["parent"] else r["username"]) for r in c.execute("SELECT username, parent, display FROM users")}
+        gone = [dict(r) for r in c.execute("SELECT * FROM rec_deleted ORDER BY at DESC LIMIT 200")]       # 0.55
     for r in rows + people:
         r["who"] = names.get(r["username"].lower(), r["username"])
-    return {"now": watching_now(), "plays": rows, "people": people}
+    for r in gone:
+        r["who"] = names.get(r["username"].lower(), r["username"])
+    return {"now": watching_now(), "plays": rows, "people": people, "deleted": gone}
 
 
 @app.get("/api/settings/health")
@@ -2003,7 +2216,7 @@ def settings_live(request: Request):
     admin(request)
     url = live.playlist_url()
     return {"address": live.clean(url) if url else None, "last": live.state["last"], "error": live.state["error"], "channels": live.every_channel() if url else [],
-            "dvr": settings.get("dvr"), "streams": settings.get("streams"), "records": recorder.enabled(), "builtin": live.builtin(), "addon": tuner is not None}
+            "dvr": settings.get("dvr"), "sport_keep": settings.get("sport_keep"), "streams": settings.get("streams"), "records": recorder.enabled(), "builtin": live.builtin(), "addon": tuner is not None}
 
 
 @app.post("/api/settings/tunerkit")
@@ -2048,7 +2261,7 @@ def settings_test(request: Request):
                 ok = r.read(7) == b"#EXTM3U"
         except (OSError, ValueError, http.client.HTTPException):
             ok = False
-        out.append({"name": "Live TV (Tunerkit)", "ok": ok})
+        out.append({"name": "Live TV" if live.builtin() else "Live TV (Tunerkit)", "ok": ok})
     return out
 
 

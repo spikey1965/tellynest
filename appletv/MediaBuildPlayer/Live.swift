@@ -30,8 +30,18 @@ final class LiveModel {
     @ObservationIgnored private var since = Date()
     @ObservationIgnored private var pausedAt = Date()
     @ObservationIgnored private var zap: Task<Void, Never>?
+    /// Other channels showing the same thing (from the Sports page): "Try another channel" when this one won't play
+    var alts: [Channel] = []
+    var canTryAnother: Bool { !tuned && !alts.isEmpty }
 
     init(_ c: Channel, app: AppModel) { channel = c; self.app = app }
+
+    func tryAnother() -> Bool {
+        guard canTryAnother else { return false }
+        let c = alts.removeFirst()
+        tune(c)
+        return true
+    }
 
     /// Runs until it's closed, full screen or in the corner.
     func begin() { Task { await watch() } }
@@ -141,6 +151,7 @@ final class LiveModel {
     func hop(_ by: Int) {
         let l = app.channels
         guard !l.isEmpty else { return }
+        alts = []
         let i = l.firstIndex { $0.id == channel.id } ?? 0
         change(to: l[(i + by + l.count) % l.count])
         note = "Tuning…"
@@ -186,7 +197,7 @@ struct LiveScreen: View {
         ZStack {
             Color.black
             Surface(player: model.player)
-            Button { model.toggle(); wake() } label: { Color.white.opacity(0.001) }
+            Button { if !model.tryAnother() { model.toggle() }; wake() } label: { Color.white.opacity(0.001) }
                 .buttonStyle(Unstyled())
                 .focused($onScreen)
                 .disabled(showOptions)
@@ -202,7 +213,7 @@ struct LiveScreen: View {
                 }
                 .accessibilityLabel(model.paused ? "Play" : "Pause")
             if let note = model.note {
-                Text(note).font(.system(size: 32, weight: .semibold)).multilineTextAlignment(.center).frame(maxWidth: 1200).padding(30).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
+                Text(note + (model.canTryAnother ? "\n\nPress the middle of the remote to try another channel." : "")).font(.system(size: 32, weight: .semibold)).multilineTextAlignment(.center).frame(maxWidth: 1200).padding(30).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
             }
             if showBar || showOptions || model.paused { bar }
             if let said {

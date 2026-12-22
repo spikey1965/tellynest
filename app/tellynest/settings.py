@@ -14,7 +14,8 @@ DEFAULTS = {"libs": {k: {"on": True, "name": n} for k, n in LIBS.items()}, "scan
             "network": {"url": ""},                                         # "" = the address from the NAS setup
             "audio": {"surround": True, "lang": "eng", "subs": "off", "sublang": "eng"},   # surround for TVs; languages new people start with
             "plex_sync": True,                                              # bring linked people's Plex history over every night
-            "folders": {}}                                                  # 0.53: library -> its folder under /media, when it isn't named like the library
+            "folders": {},
+            "sport_keep": 30}                                               # 0.55: days a sport recording is kept (0 = until deleted by hand)                                                  # 0.53: library -> its folder under /media, when it isn't named like the library
 PICK = {"dvr": {"early": (0, 1, 2, 5, 10), "late": (0, 3, 5, 10, 15, 30), "keep": (0, 7, 30, 90, 365)},
         "convert": {"most": (1, 2, 3, 4), "engine": ("auto", "cpu"), "quality": (0, 1080, 720, 480)}}
 FOLDER = re.compile(r"[^/\\\x00-\x1f.][^/\\\x00-\x1f]{0,99}")      # one folder name, not hidden, no slashes
@@ -70,6 +71,10 @@ def clean(key, v):
         if not isinstance(v, list) or len(v) > 20000 or any(type(x) is not int or not 0 <= x < 2 ** 63 for x in v):
             raise ValueError("That list of channels isn't right.")
         return sorted(set(v))
+    if key == "sport_keep":
+        if type(v) is not int or v not in (0, 7, 14, 30, 60):
+            raise ValueError("Pick how long to keep sport recordings from the list.")
+        return v
     if key == "folders":
         if not isinstance(v, dict) or not set(v) <= set(LIBS) or any(not isinstance(x, str) or x and not FOLDER.fullmatch(x) for x in v.values()):
             raise ValueError("A folder is one name inside the media folder.")

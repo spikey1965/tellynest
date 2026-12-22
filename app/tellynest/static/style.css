@@ -455,3 +455,61 @@ html[data-theme=light] :is(.feat,.tophero){color:var(--fg)}
 ol.steps{list-style:none;display:flex;gap:6px;padding:0;margin:0 0 4px;flex-wrap:wrap}ol.steps li{font-size:.8rem;padding:4px 10px;border-radius:99px;background:var(--card,#1b2230);color:var(--mut,#9aa4b2)}
 ol.steps li.on{background:var(--acc);color:var(--on-acc)}ol.steps li.done{color:var(--fg,#e8edf3)}ol.steps li.done::before{content:"✓ "}
 .arrrow{display:grid;gap:6px;padding:10px 0;border-top:1px solid var(--line,#2a3342)}.arrrow .acts{display:flex;gap:10px;align-items:center}
+/* 0.54: pictures on live sport lines */
+.lines li.evline{display:flex;gap:12px;align-items:center}.lines li.evline>div:nth-child(2){flex:1;min-width:0}
+.evpic{flex:none;width:112px;aspect-ratio:16/9;border-radius:6px;overflow:hidden;background:var(--soft);display:grid;place-items:center;color:var(--mut);font-size:.8rem}
+.evpic img{width:100%;height:100%;object-fit:cover}.evpic img.logo{object-fit:contain;padding:8px;width:100%;height:100%}
+.evline .tag{position:static;display:inline-block;margin-left:8px;font-size:.72rem;vertical-align:middle}
+.sportpage h4{margin:14px 0 6px;color:var(--mut);font-weight:500}
+@media (max-width:600px){.evpic{width:84px}}
+/* 0.55: sport recordings clean-up */
+.lines li .tag.goes,.lines li .tag.kept{position:static;display:inline-block;margin-left:8px;font-size:.72rem;vertical-align:middle}
+.lines li .tag.goes{background:var(--bad);color:var(--on-acc)}
+/* 0.56: search every channel on the Sports page */
+.sportfind{margin:0 0 24px}
+.sportfind input[type=search]{width:100%;max-width:640px;font-size:1rem;padding:12px 14px}
+.finds .find{display:block}
+.finds details{margin-top:8px}
+.finds summary{cursor:pointer;color:var(--mut);font-size:.85rem}
+.finds .fchans{list-style:none;margin:6px 0 0;padding:0}
+.finds .fchans li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
+.finds .cn{flex:1 1 260px;min-width:0;overflow-wrap:anywhere}
+.finds .chips{display:flex;gap:4px;flex-wrap:wrap}
+.finds .tag{position:static;font-size:.7rem}
+.finds .acts{display:flex;gap:6px;margin-left:auto}
+.note .alt{margin-top:12px;pointer-events:auto}
+.finds .find>div{width:100%;flex:1 1 auto}
+
+/* 0.57: My sports */
+.lgtitle{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.sportpage .lgtitle h2{margin-top:6px}
+.lgbadge{flex:none;width:34px;height:34px;border-radius:8px;display:grid;place-items:center;overflow:hidden;background:var(--soft);color:var(--mut);font-weight:600}.lgbadge img{width:100%;height:100%;object-fit:contain;padding:3px}.lgbadge.big{width:64px;height:64px}
+.lgmine{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 12px}.lgchip{display:flex;align-items:center;gap:10px;text-align:left;padding:6px 14px 6px 8px;border-radius:12px}.lgchip .sub{display:block;font-size:.8rem}
+.lgdlg{border:1px solid var(--line);border-radius:16px;background:var(--panel);color:inherit;padding:0;width:min(560px,calc(100vw - 24px));height:min(720px,calc(100dvh - 24px));overflow:hidden}.lgdlg::backdrop{background:rgba(0,0,0,.6)}
+.lgbody{display:flex;flex-direction:column;gap:12px;height:100%;padding:16px;min-height:0}.lghead{display:flex;align-items:center;gap:10px}.lghead h2{margin:0;font-size:1.2rem;flex:1;min-width:0}.lgx{min-width:44px;min-height:44px}
+.lgbar{display:flex;gap:8px}.lgbar input{flex:1;min-width:0}.lgbar select{max-width:40%}
+.lgs,.lgteams{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:4px}.lgrow{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:none;border:0;border-radius:10px;padding:8px;min-height:52px}.lgrow:hover,.lgteam:hover{background:var(--soft)}
+.lgname{flex:1;min-width:0}.lgname b{display:block;font-weight:500}.lgon{color:var(--acc);font-size:.85rem;white-space:nowrap}.lgadd{color:var(--mut);font-size:1.3rem}
+.lgone{display:flex;gap:14px;align-items:center}.lgone p{margin:0}.lgteam{display:flex;align-items:center;gap:12px;padding:6px 8px;border-radius:10px;min-height:46px;cursor:pointer}.lgfoot{border-top:1px solid var(--line);padding-top:12px}
+@media (max-width:600px){.lgbar{flex-direction:column}.lgbar select{max-width:none}}
+@media (max-width:600px){.sportpage .lines li.evline{flex-wrap:wrap}.sportpage .lines li.evline>div:nth-child(2){flex:1 1 60%}.sportpage .lines li.evline .acts{width:100%;margin-left:96px}}
+.lgquiet{margin-top:18px}
+.sportpage .lgtitle+.chips{margin-top:0}.lgdlg.short{height:auto;max-height:calc(100dvh - 24px)}.lgdlg.short .lgbody{max-height:calc(100dvh - 26px)}
+/* 0.58: sports folder */
+.sfolder{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin:4px 0 18px}.sportpage .sfolder h2{margin:0;font-size:1.05rem}.fhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.fhead>div{flex:1;min-width:0}.fico{font-size:1.6rem}.fnum{font-weight:600}
+.fmeter{display:flex;height:10px;border-radius:6px;overflow:hidden;background:var(--line);margin:12px 0 8px}.fmeter i{display:block;height:100%;background:#3fd0b6}.fmeter i.bk{opacity:.4}.fmeter.near i{background:#f0a63a}.fmeter.full i{background:#ff6b5e}
+.sfolder p{margin:0 0 6px}.flist summary{cursor:pointer;padding:6px 0}@media (max-width:600px){.sfolder .lines li{flex-wrap:wrap}}
+/* 0.60: the Sports page's banner */
+.sfeat .back{object-position:50% 30%}.sfeat .back.plain{display:grid;place-items:center end;padding-right:12%;background:linear-gradient(120deg,var(--panel),var(--hover))}.sfeat .plain .lgbadge{width:clamp(120px,24vh,220px);height:clamp(120px,24vh,220px);font-size:5rem;background:none}.sfeat .plain .lgbadge img{width:100%;height:100%;object-fit:contain}
+/* 0.60: Show me around */
+#tour{font-weight:700;font-size:20px;line-height:1}.tour{position:fixed;inset:0;z-index:200}.tourhole{position:fixed;border:3px solid var(--acc);border-radius:14px;box-shadow:0 0 0 9999px rgba(5,8,12,.72);box-sizing:border-box;transition:left .2s,top .2s,width .2s,height .2s}
+.tourbox,.tourask{position:fixed;width:min(360px,calc(100vw - 24px));box-sizing:border-box;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:0 18px 48px rgba(0,0,0,.6)}.tourbox h2{margin:4px 0 8px;font-size:1.25rem}.tourbox p,.tourask p{margin:0 0 14px;line-height:1.5}
+.tourask{z-index:60;right:max(16px,env(safe-area-inset-right));bottom:max(16px,env(safe-area-inset-bottom))}.tourask p{margin-top:6px}@media(prefers-reduced-motion:reduce){.tourhole{transition:none}}
+@media(max-width:700px){#top .brand{margin-right:218px}}@media(min-width:701px){.tabs{margin-right:170px}}@media(min-width:701px) and (max-width:1000px){.livebits .bar:first-child{padding-right:170px}}
+
+/* 0.61: Sports calendar and Where to watch */
+.calent.game .lgbadge{width:24px;height:24px;border-radius:5px;font-size:12px}.calpop .evline .acts{flex-wrap:wrap;justify-content:flex-end}
+.where .fchans{list-style:none;margin:0;padding:0}.where .fchans li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:9px 0;border-top:1px solid var(--line)}.where .cn{flex:1 1 220px;min-width:0;overflow-wrap:anywhere}
+.where .chips{display:flex;flex-wrap:wrap;gap:6px;margin:0}.where .tag{position:static;display:inline-block;font-size:.75rem}.where .tag.works{background:#1d5c38;color:#fff}.where .tag.dead{background:#6b2330;color:#fff}.where .acts{display:flex;gap:8px;align-items:center}
+.where .wherelist{overflow:auto}.lgtitle .acts{display:flex;gap:8px;align-items:center}
+@media(max-width:700px){.calent.game .lgbadge{width:100%;height:auto;aspect-ratio:1}.calpop .evline{flex-wrap:wrap}.calpop .evline .acts{width:100%}}
+.lgdlg.where .lgbody{display:block;height:auto;overflow:auto}.lgdlg.where p{margin:6px 0 12px}

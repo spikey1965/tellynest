@@ -36,13 +36,15 @@ final class Stage {
     private(set) var live: LiveModel?
     var corner = false          // the Live TV page is open, so there is a corner
 
-    func watch(_ c: Channel, app: AppModel, big: Bool = true) {
+    func watch(_ c: Channel, app: AppModel, big: Bool = true, alts: [Channel] = []) {
         let m: LiveModel
         if let l = live, !l.closed {
             m = l
+            m.alts = alts
             if l.channel.id != c.id || !l.tuned { l.tune(c) }
         } else {
             m = LiveModel(c, app: app)
+            m.alts = alts
             live = m
             m.begin()
         }
@@ -172,12 +174,25 @@ struct HomeView: View {
     @Environment(Stage.self) private var stage
     @State private var because: [Because] = []
     @State private var seasonal: SeasonRows?
+    @State private var notices: [Notice] = []          // the bell (server 0.49): "Ready to watch" and the like
 
     var body: some View {
         let films = Picks(titles: model.library.titles, kind: "film"), shows = Picks(titles: model.library.titles, kind: "show")
         let nf = films.newest.filter { !$0.watched }, ns = shows.newest
         Page(top: 0) {
             Feature(picks: [nf.first, ns.first, nf.dropFirst().first, ns.dropFirst().first, nf.dropFirst(2).first].compactMap { $0 })
+            if !notices.isEmpty {
+                Shelf(name: "New for you") {
+                    ForEach(notices) { n in
+                        if let id = n.titleId, let t = model.byID[id] {
+                            NavigationLink(value: Route.title(t)) { Text(n.text).lineLimit(2).frame(maxWidth: 560, alignment: .leading) }.buttonStyle(Pill())
+                        } else {
+                            Text(n.text).font(.system(size: 24)).lineLimit(2).frame(maxWidth: 560, alignment: .leading).padding(16).background(Look.panel, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                    Button("Clear") { Task { try? await model.api.noticesSeen(); notices = [] } }.buttonStyle(Pill())
+                }
+            }
             ContinueShelf()
             if let s = seasonal, let name = s.name { PosterShelf(name: name, titles: (s.films ?? []).compactMap { model.byID[$0] }) }
             if let s = seasonal, let name = s.episodesName, let eps = s.episodes, !eps.isEmpty {
@@ -207,6 +222,7 @@ struct HomeView: View {
         }
         .task { because = (try? await model.api.because()) ?? [] }
         .task { seasonal = try? await model.api.seasonRows() }
+        .task(id: stage.closed) { notices = ((try? await model.api.notices())?.items ?? []).filter { !$0.seen } }
         .task {
             while !Task.isCancelled {
                 if stage.showing == nil { await model.loadChannels() }

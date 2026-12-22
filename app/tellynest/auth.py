@@ -290,7 +290,8 @@ def update(username, role, libs, live, streams, record=False):
 def _drop_bookings(c, username):
     """Someone who can't record any more shouldn't keep using the IPTV streams."""
     c.execute("DELETE FROM rec_rules WHERE username=?", (username,))
-    c.execute("UPDATE recordings SET status='cancelled' WHERE status='scheduled' AND username=?", (username,))
+    from . import recorder
+    recorder.drop(c, username)
 
 
 def set_password(username, password, keep=None):
@@ -313,6 +314,8 @@ def delete(username):
             raise ValueError("That's a profile. Remove it from its account's Profiles.")
         _keep_an_admin(c, username)
         _drop_bookings(c, username)
+        from . import recorder
+        recorder.drop(c, username, True)            # shared recordings go on for the others
         names = [username] + [r["username"] for r in c.execute("SELECT username FROM users WHERE parent=?", (username,))]       # its profiles go too
         c.execute("DELETE FROM sessions WHERE home=? COLLATE NOCASE", (username,))
         for name in names:

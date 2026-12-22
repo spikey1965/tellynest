@@ -50,7 +50,11 @@ CREATE TABLE IF NOT EXISTS recordings(
   UNIQUE(channel, start));
 CREATE TABLE IF NOT EXISTS rec_rules(
   id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, channel INTEGER NOT NULL, chname TEXT NOT NULL, title TEXT NOT NULL,
-  UNIQUE(channel, title));
+  UNIQUE(username, channel, title));
+-- 0.59: other people on the same recording: one file, on everyone's list. gone = took it off their own list, so a series doesn't put it back
+CREATE TABLE IF NOT EXISTS rec_shares(
+  rid INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE, username TEXT NOT NULL COLLATE NOCASE, gone INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(rid, username));
 CREATE TABLE IF NOT EXISTS invites(
   id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE, note TEXT NOT NULL, libs TEXT NOT NULL, live INTEGER NOT NULL,
   streams INTEGER NOT NULL, expires INTEGER NOT NULL);
@@ -62,6 +66,11 @@ CREATE TABLE IF NOT EXISTS live_prog(
 CREATE TABLE IF NOT EXISTS live_sound(channel INTEGER PRIMARY KEY, tracks TEXT NOT NULL);
 -- the picture a channel sent last time: pq or hlg when it's HDR
 CREATE TABLE IF NOT EXISTS live_video(channel INTEGER PRIMARY KEY, range TEXT NOT NULL, w INTEGER NOT NULL, h INTEGER NOT NULL, fps REAL NOT NULL);
+-- 0.55: sport recordings deleted by the daily job, for Settings > Activity (kept 90 days)
+CREATE TABLE IF NOT EXISTS rec_deleted(id INTEGER PRIMARY KEY, rid INTEGER NOT NULL, username TEXT NOT NULL, title TEXT NOT NULL, chname TEXT NOT NULL,
+  size INTEGER NOT NULL, recorded INTEGER NOT NULL, at INTEGER NOT NULL, why TEXT NOT NULL);
+-- 0.54: small copies of live sport pictures (livepics.py)
+CREATE TABLE IF NOT EXISTS live_pics(id TEXT PRIMARY KEY, url TEXT NOT NULL, made INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS made(
   name TEXT PRIMARY KEY, sheets TEXT, print BLOB, intro TEXT, seen INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS live_fav(
@@ -105,6 +114,7 @@ USER_COLUMNS = (("libs", "TEXT NOT NULL DEFAULT 'movies,movie4k,tv,tv4k'"), ("li
                 ("streams", "INTEGER NOT NULL DEFAULT 2"), ("record", "INTEGER NOT NULL DEFAULT 0"))
 TWOSTEP = (("totp", "TEXT NOT NULL DEFAULT ''"), ("totp_codes", "TEXT NOT NULL DEFAULT '[]'"), ("totp_step", "INTEGER NOT NULL DEFAULT 0"))   # two-step sign-in from away
 PICTURE = (("picture", "TEXT NOT NULL DEFAULT ''"),)
+SPORT = (("sport_gb", "INTEGER NOT NULL DEFAULT 100"),)         # 0.58: the size of each account's sports folder in GB, 0 = no limit
 SCREEN = (("st_weekday", "INTEGER"), ("st_weekend", "INTEGER"), ("bed_from", "TEXT NOT NULL DEFAULT ''"), ("bed_to", "TEXT NOT NULL DEFAULT ''"))   # 0.52: minutes a day, bedtime HH:MM          # a small JPEG, as base64 so it fits in a backup
 LANGUAGE_COLUMNS = (("audio", "TEXT NOT NULL DEFAULT 'eng'"), ("subs", "TEXT NOT NULL DEFAULT 'off'"), ("sublang", "TEXT NOT NULL DEFAULT 'eng'"))
 # profiles inside an account: parent is the account it belongs to (none for a real account), maxage the age limit (none = no limit),
@@ -129,11 +139,23 @@ def init():
     with conn() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
-        for table, columns in (("users", USER_COLUMNS + LANGUAGE_COLUMNS + PICTURE + PROFILE_COLUMNS + TWOSTEP + SCREEN), ("invites", USER_COLUMNS[-1:] + (("plex", "INTEGER"),)),       # whose Plex history comes with it
+        if "UNIQUE(channel, title)" in c.execute("SELECT sql FROM sqlite_master WHERE name='rec_rules'").fetchone()[0]:       # before 0.59 only one person could follow a series
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("""CREATE TABLE rec_rules_new(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, channel INTEGER NOT NULL, chname TEXT NOT NULL, title TEXT NOT NULL,
+                         UNIQUE(username, channel, title))""")
+            c.execute("INSERT INTO rec_rules_new SELECT id, username, channel, chname, title FROM rec_rules")
+            c.execute("DROP TABLE rec_rules")
+            c.execute("ALTER TABLE rec_rules_new RENAME TO rec_rules")
+            c.commit()
+        for table, columns in (("users", USER_COLUMNS + LANGUAGE_COLUMNS + PICTURE + PROFILE_COLUMNS + TWOSTEP + SCREEN + SPORT), ("invites", USER_COLUMNS[-1:] + (("plex", "INTEGER"),)),       # whose Plex history comes with it
                                ("made", (("tail", "BLOB"), ("tail_at", "REAL NOT NULL DEFAULT 0"), ("credits", "TEXT"), ("tail_seen", "INTEGER NOT NULL DEFAULT 0"))), ("titles", TITLE_COLUMNS),
                                ("sessions", (("name", "TEXT NOT NULL DEFAULT ''"), ("created", "INTEGER NOT NULL DEFAULT 0"),     # a name = a TV
                                              ("device", "TEXT NOT NULL DEFAULT ''"), ("seen", "INTEGER NOT NULL DEFAULT 0"),
                                              ("home", "TEXT NOT NULL DEFAULT ''"))),           # the account signed in; username is the profile in use
+                               ("recordings", (("sport", "INTEGER NOT NULL DEFAULT 0"), ("kept", "INTEGER NOT NULL DEFAULT 0"), ("warned", "INTEGER NOT NULL DEFAULT 0"),
+                                               ("kept_by", "TEXT NOT NULL DEFAULT '[]'"))),   # 0.55, 0.59: who pressed Keep
+                               ("live_pics", (("wide", "INTEGER NOT NULL DEFAULT 0"),)),            # 0.60: a big copy, for the top of the Sports page
+                               ("live_prog", (("icon", "TEXT NOT NULL DEFAULT ''"), ("cat", "TEXT NOT NULL DEFAULT ''"))),        # 0.54: the guide's picture and categories
                                ("details", (("latest", "TEXT NOT NULL DEFAULT '[]'"), ("scores", "TEXT NOT NULL DEFAULT '{}'"), ("words", "TEXT NOT NULL DEFAULT '[]'")))):
             have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns:

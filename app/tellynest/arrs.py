@@ -4,7 +4,7 @@ The address and API key of each one are kept in /config/arrs.json (only readable
 back to the browser). With that file, every minute: what's downloading (queue.json, for the badges) and "Find a new copy" jobs
 from Settings > Reports; every 6 hours: descriptions, posters and episode names (metadata.json).
 
-An install whose server already runs tools/queue.py, fixes.py and import_metadata.py has a file called host-jobs in /config:
+An install whose server already runs tools/arr_queue.py, fixes.py and import_metadata.py has a file called host-jobs in /config:
 then nothing here runs and the settings can't be saved, so the two never do the same job twice."""
 import json
 import logging

@@ -27,6 +27,8 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     @State private var stage = Stage()
     @State private var section = Part.home
+    @State private var timesUp: String?             // screen time for a profile (server 0.52)
+    @State private var warned = ""
     @Environment(\.scenePhase) private var scene
 
     enum Part: String, CaseIterable, Identifiable {
@@ -84,6 +86,19 @@ struct RootView: View {
             stage.corner = now == .live
             if now != .live { stage.quiet() }
         }
+        .task(id: model.phase == .ready) {
+            // screen time: while something plays, stop it when the time's up, and say so 5 minutes before
+            while !Task.isCancelled, model.phase == .ready {
+                try? await Task.sleep(for: .seconds(30))
+                guard stage.showing != nil || stage.live != nil, let st = try? await model.api.screen(), st.limited else { continue }
+                if let why = st.reason { stopLive(); stage.showing = nil; timesUp = why; continue }
+                let mark = day(Date())
+                if let left = st.left, left <= 300, warned != mark { warned = mark; stage.say("\(max(1, left / 60)) minutes of screen time left today.") }
+            }
+        }
+        .alert(timesUp ?? "", isPresented: Binding(get: { timesUp != nil }, set: { if !$0 { timesUp = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("A grown-up can add 30 more minutes on their phone, in Account, Who's watching.") }
         .onChange(of: scene) { _, now in if now == .background { stopLive() } }         // don't hold one of the few streams
         .onChange(of: model.phase) { _, now in if now != .ready { stopLive() } }        // signed out
     }
@@ -149,7 +164,7 @@ struct RootView: View {
         case .live: model.library.live
         case .recordings: model.library.record
         case .watchlist: model.library.watchlist != nil
-        case .sports: model.library.titles.contains { ($0.sport ?? 0) > 0 }
+        case .sports: model.library.live || model.library.titles.contains { ($0.sport ?? 0) > 0 }       // live sport from the guide too (server 0.51)
         default: true
         }
     }

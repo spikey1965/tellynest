@@ -1,8 +1,9 @@
-# Tellynest: Python + a pinned static ffmpeg/ffprobe with NVENC (same build as Tunerkit's NVIDIA image).
+# Tellynest: Python + a pinned static ffmpeg/ffprobe with NVENC.
 FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
 
-ARG FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-12-12-49/ffmpeg-n8.1.4-18-g22b33bc196-linux64-gpl-8.1.tar.xz
-ADD --checksum=sha256:8bc027d5bb5730fbf28848963c1f77eb86545184ae8f696d4ad08fef95490e75 ${FFMPEG_URL} /tmp/ffmpeg.tar.xz
+# An end-of-month build: the daily ones are deleted after two weeks, and then this file would stop building.
+ARG FFMPEG_URL=https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1.tar.xz
+ADD --checksum=sha256:3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da ${FFMPEG_URL} /tmp/ffmpeg.tar.xz
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils tzdata \
     && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' \
     && mv /tmp/ffmpeg-*/bin/ffmpeg /tmp/ffmpeg-*/bin/ffprobe /usr/local/bin/ && chmod 755 /usr/local/bin/ff* \

@@ -189,8 +189,19 @@ def sportarr():
         return
     c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=20)
     c.row_factory = sqlite3.Row
+    soon = {"events": [], "leagues": {}}         # 0.54: pictures for the live sport cards (sport_events.json)
     try:
         for lg in c.execute("SELECT * FROM Leagues"):
+            if lg["PosterUrl"] and lg["PosterUrl"].startswith("https://"):
+                soon["leagues"][lg["Name"]] = lg["PosterUrl"]
+            for e in c.execute("SELECT Title, EventDate, Images FROM Events WHERE LeagueId=? AND EventDate>=date('now','-1 day') AND EventDate<date('now','+9 days')", (lg["Id"],)):
+                raw = (e["Images"] or "").strip()
+                try:
+                    pic = next(iter(json.loads(raw)), "") if raw.startswith("[") else raw
+                except ValueError:
+                    pic = ""
+                if e["Title"] and isinstance(pic, str) and pic.startswith("https://"):
+                    soon["events"].append({"name": e["Title"], "date": str(e["EventDate"])[:10], "league": lg["Name"], "pic": pic})
             ev = c.execute("SELECT * FROM Events WHERE LeagueId=? AND HasFile=1 AND FilePath LIKE '/data/sports/%'", (lg["Id"],)).fetchall()
             if not ev:
                 continue
@@ -213,6 +224,10 @@ def sportarr():
                     stills[(key, e["SeasonNumber"], e["EpisodeNumber"])] = pic
     finally:
         c.close()
+    with open(f"{OUT}/sport_events.json.part", "w") as f:
+        json.dump(soon, f)
+    os.replace(f"{OUT}/sport_events.json.part", f"{OUT}/sport_events.json")
+    os.chown(f"{OUT}/sport_events.json", 568, 568)
 
 
 # a poster for each season, from TMDB, kept once fetched

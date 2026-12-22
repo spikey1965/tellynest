@@ -130,6 +130,8 @@ def read(data):
             auth.check_access([x for x in u.get("libs", "").split(",") if x] if not u.get("parent") else [], u.get("streams", 2))
             auth.check_languages(u.get("audio", "eng"), u.get("subs", "off"), u.get("sublang", "eng"))
             bytes.fromhex(u["salt"]), bytes.fromhex(u["hash"])
+            if not 0 <= u.get("sport_gb", 100) <= 10_000:
+                raise bad
             if u["role"] not in ("admin", "viewer") or not 1 <= u["iterations"] <= 5_000_000:
                 raise bad
         out["settings"] = [{"key": s["key"], "value": json.dumps(settings.clean(s["key"], json.loads(s["value"])))} for s in out.get("settings", []) if s["key"] in settings.DEFAULTS]
@@ -163,7 +165,10 @@ def restore(data, me):
             c.executemany("DELETE FROM sessions WHERE username=? COLLATE NOCASE OR home=? COLLATE NOCASE", [(u, u) for u in old if u not in now or now[u]["hash"] != old[u]["hash"]])
             may = json.dumps([u["username"] for u in now.values() if u["role"] == "admin" or u["live"] and u["record"]])
             c.execute("DELETE FROM rec_rules WHERE username NOT IN (SELECT value FROM json_each(?))", (may,))
-            c.execute("UPDATE recordings SET status='cancelled' WHERE status='scheduled' AND username NOT IN (SELECT value FROM json_each(?))", (may,))
+            from . import recorder
+            for r in c.execute("""SELECT username FROM recordings WHERE status='scheduled' AND username NOT IN (SELECT value FROM json_each(:m))
+                                  UNION SELECT username FROM rec_shares WHERE gone=0 AND username NOT IN (SELECT value FROM json_each(:m))""", {"m": may}).fetchall():
+                recorder.drop(c, r["username"])
     log.info("a backup was restored")
     return changed
 

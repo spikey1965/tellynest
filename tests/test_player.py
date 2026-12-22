@@ -461,7 +461,7 @@ def test_series_clashes_and_who_may_record(web, rec):
     with db.conn() as c:
         c.execute("INSERT INTO live_channels VALUES(9,9,'9','Nine','Kids','')")
         for ch, a, title, sub in ((7, 5000, "Soap", "Ep 1"), (7, 9000, "Soap", "Ep 2"), (7, 12000, "Soap", "Ep 1"), (8, 5000, "A", ""), (9, 5000, "B", "")):
-            c.execute("INSERT INTO live_prog VALUES(?,?,?,?,?,'')", (ch, n + a, n + a + 1800, title, sub))
+            c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr) VALUES(?,?,?,?,?,'')", (ch, n + a, n + a + 1800, title, sub))
     assert web.post("/api/recordings", json={"channel": 7, "start": n + 5000, "series": True}).status_code == 200
     items = web.get("/api/recordings").json()["items"]; assert [i["sub"] for i in items] == ["Ep 1", "Ep 2"]          # the repeat is left out
     web.post(f"/api/recordings/{items[1]['id']}/remove"); recorder.match_rules(); assert len(web.get("/api/recordings").json()["items"]) == 1      # a cancelled one stays cancelled
@@ -478,7 +478,7 @@ def test_series_clashes_and_who_may_record(web, rec):
 def test_bookings_go_when_someone_may_no_longer_record(web, rec, how):
     yes = {"role": "viewer", "libs": [], "live": True, "streams": 1, "record": True}
     k = person("kid", "correct-horse2"); web.post("/api/people/kid", json=yes); n = int(time.time())
-    with db.conn() as c: c.execute("INSERT INTO live_prog VALUES(7,?,?,'Soap','Ep 1','')", (n + 5000, n + 6000))
+    with db.conn() as c: c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr) VALUES(7,?,?,'Soap','Ep 1','')", (n + 5000, n + 6000))
     assert k.post("/api/recordings", json={"channel": 7, "start": n + 5000, "series": True}).status_code == 200
     web.post("/api/people/kid", json=yes); assert len(web.get("/api/recordings").json()["items"]) == 1        # saving without a change keeps them
     web.post("/api/people/kid", json=yes | {"record": False}) if how == "untick" else web.post("/api/people/kid/delete", json={})
@@ -1903,7 +1903,7 @@ def test_live_sport_from_the_guide(web, tuner):
     with db.conn() as c:
         c.executemany("INSERT INTO live_channels VALUES(?,?,?,?,?,?)", [(20, 20, "401", "Sky Sports Main Event", "Sky Sports", ""), (21, 21, "402", "Sky Sports Cricket", "Sky Sports", ""),
                       (22, 22, "403", "TNT Sports 1", "TNT Sports", ""), (23, 23, "404", "Sky Sports News", "Sky Sports", ""), (24, 24, "405", "Dave", "Other", ""), (25, 25, "406", "Eurosport 1", "", "")])
-        P = lambda ch, a, b, t, sub="": c.execute("INSERT INTO live_prog VALUES(?,?,?,?,?,?)", (ch, n + a, n + b, t, sub, ""))
+        P = lambda ch, a, b, t, sub="", icon="", cat="": c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr, icon, cat) VALUES(?,?,?,?,?,?,?,?)", (ch, n + a, n + b, t, sub, "", icon, cat))
         P(20, -600, 3000, "Live World Darts Championship"); P(21, 3600, 9000, "Live BBL Sydney.S v Melbourne.R"); P(20, 3600, 9000, "Live BBL Sydney.S v Melbourne.R")
         P(22, 100, 900, "Serie A: Lecce v Inter"); P(20, 9000, 9900, "Live NFL Fantasy"); P(23, 0, 600, "Live: Transfer news"); P(24, 0, 600, "Live at the Apollo")
         P(25, 8 * 86400, 8 * 86400 + 60, "Live Tennis"); P(22, 4000, 5000, "Live Italian Supercup", "Inter Milan v Lazio")
@@ -2146,3 +2146,713 @@ def test_server_jobs_and_container_jobs_never_both_run(web, fake_arr):
     stop = threading.Event(); t = threading.Thread(target=arrs.run_forever, args=(stop,)); t.start(); time.sleep(0.5)
     assert t.is_alive() and seen == [] and not os.path.exists(os.path.join(db.DATA, "queue.json"))       # no arrs.json: waits, asks nothing
     stop.set(); arrs._soon.set(); t.join(2); assert not t.is_alive()
+
+
+# ---------- 0.54: boxing and UFC, and pictures on live sport cards ----------
+def test_which_guide_entries_are_fights():
+    yes = {"Live Boxing: Joshua v Fury": "Boxing: Joshua v Fury", "UFC 326: Holloway vs Oliveira 2": "UFC 326: Holloway vs Oliveira 2", "🥊 [MMA] Bellator MMA": "Bellator MMA",
+           "ONE Fight Night 42: Mann vs. Dzhabrailov": "ONE Fight Night 42: Mann vs. Dzhabrailov", "BKFC: Knuckle Up": "BKFC: Knuckle Up", "PFL": "PFL"}
+    for t, want in yes.items(): assert live.fight_title(t) == want, t
+    for t in ("Unboxing Things", "UFC Unfiltered", "UFC Year of the Fighter", "Boxing Day", "Pre-Boxing Day Sale", "UFC Channel", "Boxing TV", "The Great Christmas Light Fight",
+              "Emma: Natural Relief", "UFC Fight Flashback", "Pfl Vault", "Boxing News", "UFC 326 Weigh-ins", "Fight Network", "Fightland"):
+        assert live.fight_title(t) is None, t
+    assert live.fight_title("Usyk v Dubois", "Sports, Boxing") == "Usyk v Dubois" and live.fight_title("Usyk v Dubois", "Sports") is None
+    assert live.is_live("Live Boxing") and not live.is_live("UFC 326") and live.is_live("UFC 326", "Live from Las Vegas")
+
+
+def test_fights_and_pictures_on_live_sport(web, tuner, monkeypatch):
+    from tellynest import livepics
+    n = int(time.time())
+    with db.conn() as c:
+        c.executemany("INSERT INTO live_channels VALUES(?,?,?,?,?,?)", [(20, 20, "401", "Sky Sports Main Event", "Sky Sports", "https://logo/sky.png"), (24, 24, "405", "Dave", "Other", ""),
+                                                                          (26, 26, "407", "DAZN 1", "", "https://logo/dazn.png")])
+        P = lambda ch, a, b, t, sub="", icon="", cat="": c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr, icon, cat) VALUES(?,?,?,?,?,?,?,?)", (ch, n + a, n + b, t, sub, "", icon, cat))
+        P(20, -600, 3000, "Live World Darts Championship", icon="https://img/darts.jpg"); P(26, 3600, 9000, "Live Boxing: Usyk v Dubois", cat="Sports, Boxing", icon="file:///etc/passwd")
+        P(24, 86400, 90000, "UFC 326: Holloway vs Oliveira 2", cat="Sports"); P(24, 90000, 93600, "UFC Unfiltered"); P(24, 2 * 86400, 2 * 86400 + 600, "Usyk v Dubois", cat="Sports, Boxing")
+    ev = web.get("/api/live/sport").json()["events"]
+    got = {e["name"]: (e["kind"], e["fight"], e["live"]) for e in ev}
+    assert got == {"World Darts Championship": ("Darts", False, True), "Boxing: Usyk v Dubois": ("Boxing and UFC", True, True),
+                   "UFC 326: Holloway vs Oliveira 2": ("Boxing and UFC", True, False), "Usyk v Dubois": ("Boxing and UFC", True, False)}   # any channel, live or a replay
+    assert all(e["pic"] is None for e in ev) and ev[0]["logo"] == "https://logo/sky.png"         # nothing made yet: the channel's logo meanwhile
+    with db.conn() as c: assert [r["url"] for r in c.execute("SELECT url FROM live_pics")] == ["https://img/darts.jpg"]       # only http(s) addresses are fetched
+    # the small copy: a real picture, made smaller; anything else is refused
+    big = os.path.join(db.DATA, "big.png"); subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720", "-frames:v", "1", big], check=True)
+    monkeypatch.setattr(livepics, "_get", lambda url: open(big, "rb").read() if url.endswith("darts.jpg") else (_ for _ in ()).throw(ValueError("not a picture")))
+    assert livepics.once() == 1
+    ev = web.get("/api/live/sport").json()["events"]; assert ev[0]["pic"].startswith("/api/live/pic/")
+    r = web.get(ev[0]["pic"]); assert r.status_code == 200 and r.content[:3] == b"\xff\xd8\xff"
+    w = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width", "-of", "csv=p=0", livepics.path(ev[0]["pic"].rsplit("/", 1)[1])], capture_output=True, text=True).stdout.strip()
+    assert w == "320"
+    assert web.get("/api/live/pic/../../etc").status_code == 404 and web.get("/api/live/pic/" + "0" * 20).status_code == 404
+    with db.conn() as c: c.execute("UPDATE users SET live=0 WHERE username='kid'")
+    assert person("kid", "correct-horse2").get(ev[0]["pic"]).status_code == 403
+    # Sportarr's picture comes first, then the guide's; a league poster when there's none
+    json.dump({"events": [{"name": "Usyk v Dubois", "date": time.strftime("%Y-%m-%d", time.localtime(n + 2 * 86400)), "pic": "https://sportarr/usyk.jpg"}],
+               "leagues": {"UFC": "https://sportarr/ufc.jpg"}}, open(os.path.join(db.DATA, "sport_events.json"), "w"))
+    web.get("/api/live/sport")
+    with db.conn() as c: urls = {r["url"] for r in c.execute("SELECT url FROM live_pics")}
+    assert {"https://sportarr/usyk.jpg", "https://sportarr/ufc.jpg"} <= urls
+    # not asked for in 30 days: removed
+    p = livepics.path(ev[0]["pic"].rsplit("/", 1)[1])
+    with db.conn() as c: c.execute("UPDATE live_pics SET used=used-31*86400")
+    livepics.once(); assert not os.path.exists(p)
+    with db.conn() as c: assert c.execute("SELECT COUNT(*) FROM live_pics").fetchone()[0] == 0
+
+
+def test_guide_pictures_and_categories_are_read():
+    import io
+    xml = ('<tv><programme start="20990101100000 +0000" stop="20990101110000 +0000" channel="tk7"><title>Live Boxing</title><category>Sports</category>'
+           '<category>Boxing</category><icon src="https://img/x.jpg"/></programme><programme start="20990101110000 +0000" stop="20990101120000 +0000" channel="tk7">'
+           '<title>Other</title><icon src="javascript:alert(1)"/></programme></tv>')
+    got = list(live.parse_guide(io.BytesIO(xml.encode()), {7: "Seven"}, __import__("calendar").timegm((2099, 1, 1, 9, 0, 0, 0, 0, 0))))
+    assert [(g[3], g[6], g[7]) for g in got] == [("Live Boxing", "https://img/x.jpg", "Sports, Boxing"), ("Other", "", "")]
+
+
+# ---------- 0.55: sport recordings go after a while ----------
+def test_sport_recordings_go_after_a_while(web, rec):
+    n = int(time.time()); day = 86400
+    rows = ((1, "Sky Sports Main Event", "Live Premier League: Arsenal v Spurs", "done", 31), (2, "Sky Sports Main Event", "Live Premier League: Leeds v Hull", "done", 31),
+            (3, "BBC One", "EastEnders", "done", 400), (4, "DAZN 1", "UFC 326: Holloway vs Oliveira 2", "done", 31), (5, "Sky Sports Arena", "Live Darts", "recording", 31),
+            (6, "Sky Sports Main Event", "Live Darts Final", "done", 31), (7, "Sky Sports Mix", "Live Snooker: UK Championship", "done", 28), (8, "Sky Sports Golf", "Live Golf", "done", 31))
+    with db.conn() as c:
+        for i, ch, title, status, age in rows:
+            if i != 8: (rec / f"{i}.mkv").write_text("x")
+            c.execute("INSERT INTO recordings(id,username,channel,chname,title,sub,descr,start,stop,status,path,size) VALUES(?,'boss',?,?,?,'','',?,?,?,?,1000)",
+                      (i, i, ch, title, n - age * day - 60, n - age * day, status, f"{i}.mkv" if i != 8 else "../outside.mkv"))
+    (rec.parent / "outside.mkv").write_text("x")
+    recorder.flag_old()
+    with db.conn() as c: assert [r["id"] for r in c.execute("SELECT id FROM recordings WHERE sport=1 ORDER BY id")] == [1, 2, 4, 5, 6, 7, 8]      # not EastEnders
+    assert recorder.is_sport("Usyk v Dubois", "Channel 5", "Sports, Boxing") and not recorder.is_sport("Live at the Apollo", "Dave")
+    assert web.post("/api/settings", json={"sport_keep": 45}).status_code == 400
+    items = {r["id"]: r for r in web.get("/api/recordings").json()["items"]}
+    assert items[7]["deletes"] == n - 28 * day + 30 * day and items[3]["deletes"] is None and items[5]["deletes"] is None and items[1]["sport"] is True
+    k = person("kid", "correct-horse2"); assert k.post("/api/recordings/2/keep", json={"keep": True}).status_code in (403, 404)
+    assert web.post("/api/recordings/2/keep", json={"keep": True}).json()["kept"] is True
+    assert recorder.warn() == 5 and recorder.warn() == 0                                                     # once each: not the kept one, the non-sport one or the one recording
+    with db.conn() as c: t = c.execute("SELECT text FROM notices WHERE key='rec:7'").fetchone()["text"]
+    assert "Snooker" in t and "Keep" in t
+    s = media.Session("boss", {"id": -6}, None, "copy", 0, 0, None, 0); media.sessions["x"] = s
+    try: assert recorder.sport_tidy() == 2
+    finally: media.sessions.pop("x")
+    assert sorted(os.listdir(rec)) == ["2.mkv", "3.mkv", "5.mkv", "6.mkv", "7.mkv"] and (rec.parent / "outside.mkv").exists()     # kept, not sport, recording, playing, not yet, outside
+    gone = web.get("/api/settings/activity").json()["deleted"]; assert sorted(r["rid"] for r in gone) == [1, 4] and gone[0]["who"] == "boss"
+    web.post("/api/settings", json={"sport_keep": 0}); assert recorder.sport_tidy() == 0 and (rec / "6.mkv").exists()
+    web.post("/api/settings", json={"sport_keep": 7}); assert recorder.sport_tidy() == 2 and sorted(os.listdir(rec)) == ["2.mkv", "3.mkv", "5.mkv"]
+    web.post("/api/recordings/2/keep", json={"keep": False}); assert recorder.sport_tidy() == 1 and not (rec / "2.mkv").exists()
+    settings.save({"dvr": {"keep": 30, "late": 0}}); web.post("/api/recordings/3/keep", json={"keep": True}); recorder.tidy(); assert (rec / "3.mkv").exists()    # Keep holds against the old setting too
+
+
+# ---------- 0.56: search every IPTV channel from the Sports page ----------
+def test_event_channel_names_are_read():
+    from tellynest import chansearch as cs
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    assert cs.event_name("(UK) (Dazn 004) | NHL.TV | Blues @ Capitals (2026 12 20 00:00:15)") == "Blues @ Capitals"
+    assert cs.event_name("EPL 01: Chelsea vs Aston Villa (12.21 3:00PM ET)") == "Chelsea vs Aston Villa"
+    assert cs.event_name("NHL: Dallas vs Winnipeg @ Dec 20 5:00 PM :Sportsnet+ 18") == "Dallas vs Winnipeg"
+    assert cs.event_name("DAZN CA 17: UFC 335: Weigh In (12.11 8:00PM ET)").startswith("UFC 335")
+    now = datetime(2026, 12, 20, 12, tzinfo=ZoneInfo("Europe/London")).timestamp()
+    uk = lambda *a: datetime(*a, tzinfo=ZoneInfo("Europe/London")).timestamp()
+    assert cs._when("(UK) (Dazn 004) | NHL.TV | Blues @ Capitals (2026 12 20 00:00:15)", now) == uk(2026, 12, 20, 0, 0)
+    assert cs._when("EPL 08: Coventry City FC vs. Aston Villa | Sunday, 13 December 2026 16:30", now) == uk(2026, 12, 13, 16, 30) and cs._when("X | 31 February 2026 15:00", now) is None
+    assert cs._when("EPL 01: Chelsea vs Aston Villa (12.21 3:00PM ET)", now) == uk(2026, 12, 21, 20, 0)          # 3 pm Eastern = 8 pm here
+    assert cs._when("NHL: Dallas vs Winnipeg @ Dec 20 5:00 PM :Sportsnet+ 18", now) == uk(2026, 12, 20, 22, 0) and cs._when("Sky Sports Main Event", now) is None
+    assert [cs.country(n) for n in ("(UK) (Dazn 004) | x", "US (ESPN+ 338) | NBA", "UK: Sky Sports Main Event FHD", "Chelsea")] == ["UK", "US", "UK", ""]
+    assert [cs.quality(n) for n in ("Sky Sports 4K", "TNT Sports 1 FHD", "BBC One HD", "Dave SD", "Chelsea")] == ["4K", "FHD", "HD", "SD", ""]
+    n = cs._norm; assert cs._same(n("Knicks vs. Cavaliers"), n("Live NBA: Knicks @ Cavaliers")) and cs._same(n("New York Knicks at Cleveland Cavaliers - NBA Basketball"), n("Knicks v Cavaliers"))
+    assert not cs._same(n("Chelsea v Aston Villa"), n("Retro EFL Cup 15: Chelsea v Spurs")) and not cs._same(n("Chelsea"), n("Chelsea v Spurs")) and cs.country("MSG", "USA | Sports") == "US"
+    assert cs._when("US (Peacock 056) | Knicks vs. Cavaliers (2026 12 21 18:30:10)", now, "US") == uk(2026, 12, 21, 23, 30) and cs.EMPTY.search("EPL 10: No Event Scheduled")
+
+
+@pytest.fixture
+def addon_db(web, tmp_path, monkeypatch):
+    """A small Live TV add-on database: 4 channels for one match (2 switched off, one an event channel) and an unrelated one"""
+    from tnlive import config as tconf, db as tdb
+    monkeypatch.setattr(tconf, "DATA", tmp_path); monkeypatch.setattr(tconf, "DB_PATH", tmp_path / "tuner.db"); tdb.init()
+    monkeypatch.setattr(live, "builtin", lambda: True); monkeypatch.setattr(live, "playlist_url", lambda: "http://127.0.0.1:1/o/K/playlist.m3u")
+    n = int(time.time()); n -= n % 60
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    et = datetime.fromtimestamp(n + 3600, ZoneInfo("America/New_York")); when = f"({et.month}.{et.day} {et.hour % 12 or 12}:{et.minute:02d}{'PM' if et.hour >= 12 else 'AM'} ET)"
+    with tdb.conn() as c:
+        c.execute("INSERT INTO sources(id,name,kind,url,username,password) VALUES(1,'MyProvider','xtream','http://prov.example','LOGINUSER','LOGINPASS')")
+        c.execute("INSERT INTO epg_sources(id,name,url) VALUES(1,'Guide','http://g')")
+        chans = ((11, "US: NBC Sports HD", 1, "nbc"), (12, "UK: Sky Sports Premier League FHD", 1, "skypl"), (13, "UK: Sky Sports Premier League SD", 0, "skypl2"),
+                 (14, "EPL 01: Chelsea vs Aston Villa " + when, 0, None), (15, "UK: BBC One HD", 1, "bbc1"), (16, "No streams: Chelsea TV", 0, None))
+        for cid, name, on, xml in chans:
+            c.execute("INSERT INTO channels(id,name,enabled,epg_source_id,epg_xml_id,created) VALUES(?,?,?,?,?,0)", (cid, name, on, 1 if xml else None, xml))
+            if cid != 16:
+                c.execute("INSERT INTO streams(id,source_id,ext_id,name,url) VALUES(?,1,?,?,?)", (cid, str(cid), name, f"http://prov.example/live/LOGINUSER/LOGINPASS/{cid}.ts"))
+                c.execute("INSERT INTO channel_streams(channel_id,stream_id) VALUES(?,?)", (cid, cid))
+        for xml in ("nbc", "skypl", "skypl2"):
+            c.execute("INSERT INTO programmes(source_id,xml_id,start,stop,title,sub_title,category) VALUES(1,?,?,?,?,'Premier League','Sport')", (xml, n + 3600, n + 9000, "Live: Chelsea v Aston Villa"))
+        c.execute("INSERT INTO programmes(source_id,xml_id,start,stop,title) VALUES(1,'bbc1',?,?,'Chelsea Flower Show')", (n + 8 * 86400, n + 8 * 86400 + 3600))     # too far ahead
+        c.execute("INSERT INTO programmes(source_id,xml_id,start,stop,title) VALUES(1,'bbc1',?,?,'Match of the Day: Chelsea')", (n - 7200, n - 3600))                 # finished
+    with db.conn() as c:                                  # the player's own list: the switched-on ones, one hidden by the admin
+        for cid, name, *_ in chans[:2] + chans[4:5]:
+            c.execute("INSERT OR REPLACE INTO live_channels(id, ord, num, name, grp, logo) VALUES(?,?,?,?,'Sport','')", (cid, cid, str(cid), name))
+    settings.save({"hidden": [11]})
+    yield n
+    from tellynest import chansearch; chansearch._last.clear(); chansearch._grants.clear()
+
+
+def test_search_every_channel(web, addon_db):
+    from tellynest import chansearch
+    n = addon_db
+    r = web.get("/api/live/search", params={"q": "chelsea"}); d = r.json()
+    assert r.status_code == 200 and d["all"] is True and "LOGIN" not in r.text and "prov.example" not in r.text
+    names = [e["name"] for e in d["events"]]; assert names == ["Live: Chelsea v Aston Villa"], names          # guide + event channel in one; not too far ahead, not finished, not without streams
+    e = d["events"][0]; assert e["start"] == n + 3600
+    assert [(c["id"], c["country"], c["quality"], c["guide"], c["mine"]) for c in e["channels"]] == [
+        (12, "UK", "FHD", True, True), (13, "UK", "SD", True, False), (11, "US", "HD", True, False), (14, "", "", False, False)]       # your list, then UK, then the best picture
+    assert web.get("/api/live/search", params={"q": "chelsea"}).status_code == 429                         # one a second
+    chansearch._last.clear(); assert web.get("/api/live/search", params={"q": "ch"}).status_code == 400
+    # someone else: only the channels in the list
+    p = person("kid", "correct-horse2"); d = p.get("/api/live/search", params={"q": "chelsea"}).json()
+    assert d["all"] is False and [c["id"] for e in d["events"] for c in e["channels"]] == [12]
+    # switched off: only an admin may open one, and only then (or with a booked recording) will the add-on stream it
+    from tnlive import addon
+    assert addon.EXTRA is chansearch.extra_ok and not chansearch.extra_ok(13)
+    assert p.post("/api/live/13/play", json={}).status_code == 415
+    ch = chansearch.addon_channel(13); assert ch["name"] == "UK: Sky Sports Premier League SD" and "url" not in ch
+    with pytest.raises(media.CantPlay): live.start("kid", 13, "auto")
+    chansearch.grant(13); assert chansearch.extra_ok(13) and addon._visible(addon._profile()["id"], 13) and not addon._visible(addon._profile()["id"], 16)
+    chansearch._grants.clear(); assert not addon._visible(addon._profile()["id"], 13)
+    p = chansearch.addon_programme(13, n + 3600); assert p["title"] == "Live: Chelsea v Aston Villa" and p["name"].startswith("UK: Sky")
+
+
+# ---------- 0.57: My sports ----------
+def _league_files():
+    L = [("lg-000001", "English Premier League", "Soccer", True), ("lg-000188", "PDC Darts", "Darts", False), ("lg-000079", "UFC", "Combat", False), ("lg-000081", "Boxing", "Combat", False), ("lg-000030", "NBA", "Basketball", True),
+         ("lg-000097", "Australian Big Bash League", "Cricket", True), ("lg-000096", "Indian Premier League", "Cricket", True), ("lg-000003", "Scottish Premier League", "Soccer", True), ("lg-000486", "English Womens Super League", "Soccer", True),
+         ("lg-000700", "Zambia Super League", "Soccer", True), ("bad", "Nope", "Soccer", True)]
+    json.dump({"at": 1, "leagues": [{"id": a, "name": b, "sport": c, "badge": "https://sportarr.net/x.png" if a != "lg-000079" else "javascript:1", "teams": d} for a, b, c, d in L]}, open(os.path.join(db.DATA, "leagues.json"), "w"))
+    T = {"lg-000001": ["Arsenal", "Manchester City", "Manchester United", "Leeds United", "Tottenham Hotspur", "Wolverhampton Wanderers", "West Ham United", "Reading"], "lg-000030": ["Detroit Pistons", "Oklahoma City Thunder"],
+         "lg-000097": ["Sydney Sixers", "Sydney Thunder", "Melbourne Renegades"]}
+    json.dump({k: {"at": 1, "teams": [{"name": t, "badge": ""} for t in v]} for k, v in T.items()}, open(os.path.join(db.DATA, "league_teams.json"), "w"))
+
+
+def test_my_sports_matching(web):
+    from tellynest import mysports
+    _league_files()
+    def who(follows, name, kind, sub="", descr=""): return mysports.matcher(follows)({"name": name, "sub": sub, "descr": descr, "kind": kind})
+    f = lambda i, *t: mysports.follow([], i, list(t))
+    pl, ars = f("lg-000001"), f("lg-000001", "Arsenal")
+    for t in ("Premier League: Leeds v Arsenal", "PL: Leeds v Arsenal", "MNF: Leeds v Spurs", "EPL Football"): assert who(pl, t, "Football") == ["English Premier League"], t
+    for t, k in (("Premier League Darts", "Darts"), ("Scottish Premier League: Hearts v Celtic", "Football"), ("Indian Premier League", "Cricket"), ("EFL: Hull v Derby", "Football"), ("Women's Premier League", "Football")): assert not who(pl, t, k), t
+    assert who(ars, "FA Cup: Arsenal v Hull", "Football") and who(ars, "Premier League", "Football", "Leeds United v Arsenal")                 # the team, in any competition
+    assert not who(ars, "Premier League: Leeds v Spurs", "Football", "", "Arsenal could go top if Spurs lose") and not who(ars, "WSL: Arsenal v Chelsea", "Football")
+    assert who(ars, "Premier League", "Football", "", "Arsenal face Leeds at the Emirates") and not who(ars, "Premier League", "Football", "", "Leeds face Spurs in London")
+    assert who(ars, "Premier League Football", "Football")                                         # it doesn't say who's playing: better shown than missed
+    assert not who(ars, "Arsenal v Leeds", "Darts")
+    for team, ok, no in (("Manchester United", "PL: Man Utd v Spurs", "PL: Man City v Spurs"), ("Leeds United", "PL: Leeds v Spurs", "PL: Newcastle United v Spurs"), ("Tottenham Hotspur", "PL: Spurs v Leeds", "PL: Leeds v Hull"),
+                         ("Wolverhampton Wanderers", "PL: Wolves v Leeds", "PL: Bolton Wanderers v Hull"), ("West Ham United", "PL: West Ham v Leeds", "PL: West Brom v Leeds"), ("Manchester City", "PL: Manchester City v Hull", "PL: Manchester Derby v Hull")):
+        assert who(f("lg-000001", team), ok, "Football"), team
+        assert not who(f("lg-000001", team), no, "Football"), team
+    assert who(f("lg-000030", "Detroit Pistons"), "NBA: Pistons @ Thunder", "NBA") and not who(f("lg-000030", "Detroit Pistons"), "NBA: Mavericks @ Warriors", "NBA")
+    assert who(f("lg-000097", "Sydney Sixers"), "BBL Sydney.S v Melbourne.R", "Cricket") and not who(f("lg-000097", "Sydney Sixers"), "BBL Hobart.H v Sydney.T", "Cricket") and who(f("lg-000097"), "Big Bash", "Cricket")
+    assert who(f("lg-000081"), "Usyk v Dubois", "Boxing and UFC") and not who(f("lg-000081"), "UFC 326: Holloway vs Oliveira", "Boxing and UFC") and who(f("lg-000079"), "UFC 326", "Boxing and UFC")
+    assert who(f("lg-000188"), "World Darts Championship", "Darts") and who(f("lg-000700"), "Zambia Super League", "Football") and not who(f("lg-000700"), "Super League: Basel v Zurich", "Football")
+    assert who(f("lg-000486"), "WSL: Arsenal v Chelsea", "Football") and live.sport_title("Live Big Bash [NEW]") == "Big Bash"
+    assert mysports.matcher([])({"name": "x", "kind": "Football"}) == [] and mysports.clean([{"id": "x"}, 3, {"id": "lg-000001"}]) == []
+
+
+def test_following_leagues(web, tuner, monkeypatch):
+    from tellynest import mysports as _ms; monkeypatch.setattr(_ms, "_own", {"leagues": [], "teams": {}})        # without the built-in list (0.61)
+    from tellynest import mysports
+    assert web.get("/api/sports/leagues").json()["ready"] is False                                  # no Sportarr list: no Add league button
+    assert web.get("/api/live/sport").json()["leagues"] is False
+    _league_files(); n = int(time.time())
+    with db.conn() as c:
+        c.execute("INSERT INTO live_channels VALUES(20,20,'401','Sky Sports Main Event','Sky Sports','')")
+        for a, t in ((-600, "Live World Darts Championship"), (3600, "Live PL: Leeds v Arsenal"), (9000, "Live PL: Hull v Derby")):
+            c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr) VALUES(20,?,?,?,'','')", (n + a, n + a + 1800, t))
+    d = web.get("/api/sports/leagues").json(); assert d["leagues"][0]["name"] == "English Premier League" and "Zambia Super League" not in [x["name"] for x in d["leagues"]] and d["total"] == 10
+    assert [x["name"] for x in web.get("/api/sports/leagues?q=zambia").json()["leagues"]] == ["Zambia Super League"] and len(web.get("/api/sports/leagues?sport=Cricket").json()["leagues"]) == 2
+    assert next(x for x in d["leagues"] if x["name"] == "UFC")["badge"] == ""                       # only https pictures
+    assert len(web.get("/api/sports/leagues/lg-000001/teams").json()["teams"]) == 8 and web.get("/api/sports/leagues/lg-999999/teams").status_code == 404
+    assert web.get("/api/sports/leagues/lg-000003/teams").json() == {"ready": False, "teams": []}    # not fetched yet: the server is asked, once
+    web.get("/api/sports/leagues/lg-000003/teams"); assert json.load(open(os.path.join(db.DATA, "teams-wanted.json"))) == ["lg-000003"]
+    assert all(e["mine"] == [] for e in web.get("/api/live/sport").json()["events"])
+    r = web.post("/api/sports/mine", json={"id": "lg-000001", "teams": ["Arsenal"]}); assert r.json()["following"][0]["teams"] == ["Arsenal"]
+    web.post("/api/account/home", json={"order": [], "hidden": ["soon"]})                             # other choices don't wipe it, and it doesn't wipe them
+    d = web.get("/api/live/sport").json(); assert [e["mine"] for e in d["events"]] == [[], ["English Premier League"], []] and d["following"][0]["name"] == "English Premier League" and d["leagues"] is True
+    web.post("/api/sports/mine", json={"id": "lg-000001"}); assert [bool(e["mine"]) for e in web.get("/api/live/sport").json()["events"]] == [False, True, True]          # the whole league now
+    assert "soon" in web.get("/api/library").json()["menu"]["rows"]["hidden"]
+    for bad in ({"id": "lg-999999"}, {"id": "lg-000001", "teams": ["Real Madrid"]}): assert web.post("/api/sports/mine", json=bad).status_code == 400
+    k = person("kid", "correct-horse2"); assert k.get("/api/live/sport").json()["following"] == []    # each person has their own
+    with db.conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM recordings").fetchone()[0] == 0                       # following never books anything
+        c.execute("UPDATE users SET live=0 WHERE username='kid'")
+    k = person("kid", "correct-horse2")
+    for r in (k.get("/api/sports/leagues"), k.get("/api/sports/leagues/lg-000001/teams"), k.post("/api/sports/mine", json={"id": "lg-000001"})): assert r.status_code == 403
+    web.post("/api/sports/mine", json={"id": "lg-000001", "remove": True}); assert web.get("/api/live/sport").json()["following"] == []
+
+
+def test_guide_titles_lose_the_new_mark():
+    import io
+    from datetime import datetime, timezone
+    n = int(time.time()); ts = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%d%H%M%S +0000")
+    x = "<tv>" + "".join(f'<programme channel="tk1" start="{ts(n + i * 60)}" stop="{ts(n + i * 60 + 60)}"><title>{t}</title></programme>' for i, t in enumerate(("Morning Live [NEW]", "[NEW]", "A New Life"))) + "</tv>"
+    assert [r[3] for r in live.parse_guide(io.BytesIO(x.encode()), {1: "BBC One"}, n)] == ["Morning Live", "A New Life"]
+
+
+def test_sports_switched_off(web, tuner):
+    d = web.get("/api/live/sport").json(); assert d["off"] == [] and "Cricket" in d["kinds"] and "Boxing and UFC" in d["kinds"]
+    assert web.post("/api/sports/off", json={"off": ["Golf", "Cricket", "Golf"]}).json() == {"off": ["Cricket", "Golf"]}
+    web.post("/api/account/home", json={"order": [], "hidden": []}); assert web.get("/api/live/sport").json()["off"] == ["Cricket", "Golf"]      # other choices leave it alone
+    assert web.post("/api/sports/off", json={"off": ["Tiddlywinks"]}).status_code == 400
+    k = person("kid", "correct-horse2"); assert k.get("/api/live/sport").json()["off"] == []                      # just for that person
+    with db.conn() as c: c.execute("UPDATE users SET live=0 WHERE username='kid'")
+    assert person("kid", "correct-horse2").post("/api/sports/off", json={"off": []}).status_code == 403
+    assert web.post("/api/sports/off", json={"off": []}).json() == {"off": []}
+
+
+# ---------- 0.58: a sports folder for each account ----------
+def _sport_guide(n, rows):
+    with db.conn() as c:
+        c.execute("INSERT OR IGNORE INTO live_channels VALUES(20,20,'401','Sky Sports Main Event','Sky Sports','')")
+        for a, b, t in rows: c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr) VALUES(20,?,?,?,'','')", (n + a, n + b, t))
+
+
+def _done(i, user, gb, title="Live PL: Leeds v Hull", hours=2, path=None, sport=1, ch="Sky Sports Main Event"):
+    n = int(time.time()) - 86400 - i * 8000
+    with db.conn() as c:
+        c.execute("INSERT INTO recordings(id,username,channel,chname,title,sub,descr,start,stop,status,path,size,dur,sport) VALUES(?,?,20,?,?,'','',?,?,'done',?,?,?,?)",
+                  (i, user, ch, title, n, n + int(hours * 3600), path or f"{i}.mkv", int(gb * 1e9), hours * 3600, sport))
+
+
+def test_sports_folder_limit(web, rec):
+    H = 3600; n = int(time.time()); _sport_guide(n, [(H, 3 * H, "Live PL: Leeds v Arsenal"), (4 * H, 6 * H, "Live PL: Hull v Derby"), (7 * H, 8 * H, "EFL"), (9 * H, 11 * H, "Live PL: Spurs v Hull")])
+    settings.save({"dvr": {"early": 0, "late": 0}})
+    f = web.get("/api/live/sport").json()["folder"]; assert (f["used"], f["booked"], f["limit"]) == (0, 0, 100 * 10**9) and f["hours"] == 28.6
+    assert web.post("/api/people/boss/sport-folder", json={"gb": 10}).status_code == 200
+    book = lambda a: web.post("/api/recordings", json={"channel": 20, "start": n + a})
+    assert book(H).status_code == 200                                                              # 7 GB of 10
+    f = web.get("/api/live/sport").json()["folder"]; assert f["booked"] == 7 * 10**9 and f["items"][0]["status"] == "scheduled"
+    r = book(4 * H); assert r.status_code == 400 and "3 GB left of 10" in r.json()["detail"]           # booked games count, so nobody books ten at once
+    assert book(7 * H).status_code == 400                                                         # a replay on a sports channel counts too, without "Live" in its name
+    _done(499, "boss", 50, title="EastEnders", sport=0, ch="BBC One"); assert web.get("/api/live/sport").json()["folder"]["used"] == 0     # not sport: not in this folder
+    web.post(f"/api/recordings/{f['items'][0]['id']}/remove", json={}); assert book(4 * H).status_code == 200         # cancelled: room again
+    _done(5000, "boss", 9.5); r = book(9 * H); assert r.status_code == 400 and "full (10 GB)" in r.json()["detail"]
+    web.post("/api/people/boss/sport-folder", json={"gb": 0}); assert book(9 * H).status_code == 200 and web.get("/api/live/sport").json()["folder"]["hours"] is None      # no limit
+    assert web.get("/api/people").json()["people"][0]["sport"]["used"] == int(9.5e9)
+    for bad in (-1, 10001): assert web.post("/api/people/boss/sport-folder", json={"gb": bad}).status_code == 422
+    assert web.post("/api/people/nobody/sport-folder", json={"gb": 5}).status_code == 404
+    k = person("kid", "correct-horse2"); assert k.post("/api/people/kid/sport-folder", json={"gb": 0}).status_code == 403       # only admins change it
+    assert k.get("/api/live/sport").json()["folder"] is None                                        # can't record: no folder shown
+    with db.conn() as c: c.execute("UPDATE users SET record=1 WHERE username='kid'")
+    f = person("kid", "correct-horse2").get("/api/live/sport").json()["folder"]; assert f["used"] == 0 and f["items"] == [] and f["limit"] == 100 * 10**9         # their own, not anyone else's
+
+
+def test_sports_folder_size_is_measured(web, rec):
+    for i in range(3): _done(600 + i, "boss", 12, hours=2)
+    with db.conn() as c: assert recorder._rate(c) == 6e9
+    for i in range(3): _done(700 + i, "boss", .1, title="EastEnders", sport=0, ch="BBC One")
+    with db.conn() as c: assert recorder._rate(c) == 6e9
+
+
+def test_series_waits_for_room(web, rec):
+    H = 3600; n = int(time.time()); _sport_guide(n, [(H, 3 * H, "Live World Darts Championship"), (20 * H, 22 * H, "Live World Darts Championship")])
+    settings.save({"dvr": {"early": 0, "late": 0}}); web.post("/api/people/boss/sport-folder", json={"gb": 10})
+    assert web.post("/api/recordings", json={"channel": 20, "start": n + H, "series": True}).status_code == 200; recorder.match_rules()
+    q = lambda: [r["status"] for r in web.get("/api/recordings").json()["items"]]
+    assert q() == ["scheduled"] and sum("isn't booked" in x["text"] for x in web.get("/api/notices").json()["items"]) == 1        # said once
+    web.post("/api/people/boss/sport-folder", json={"gb": 50}); recorder.match_rules(); assert q() == ["scheduled", "scheduled"]
+
+
+def test_sport_goes_in_its_own_folder(web, rec):
+    recorder.make_folders(); assert sorted(os.listdir(rec / "Sport")) == ["boss", "kid"]
+    for bad, good in (("../x", "_x"), ("a/b", "a_b"), ("..", "_"), ("sam.b99", "sam.b99")): assert recorder.folder(bad) == "Sport/" + good
+    p = on_now(web)[0]; assert web.post("/api/recordings", json={"channel": 7, "start": p["start"]}).status_code == 200
+    with db.conn() as c: c.execute("UPDATE recordings SET sport=1")
+    ends_in(7); r = wait(web, "done"); assert r["size"] > 0
+    files = os.listdir(rec / "Sport" / "boss"); assert len(files) == 1 and files[0].endswith(".mkv") and not [x for x in os.listdir(rec) if x.endswith(".mkv")]
+    f = web.get("/api/live/sport").json()["folder"]; assert f["used"] == r["size"] and f["items"][0]["id"] == r["id"]
+    assert web.post(f"/api/recordings/{r['id']}/remove", json={}).status_code == 200 and os.listdir(rec / "Sport" / "boss") == [] and web.get("/api/live/sport").json()["folder"]["used"] == 0
+
+
+def test_full_folder_does_not_start_a_game(web, rec):
+    _done(800, "boss", 20); web.post("/api/people/boss/sport-folder", json={"gb": 20}); p = on_now(web)[0]
+    web.post("/api/recordings", json={"channel": 7, "start": p["start"]})
+    with db.conn() as c: c.execute("UPDATE recordings SET sport=1")
+    end = time.time() + 20
+    while time.time() < end:
+        recorder.tick(); l = [r for r in web.get("/api/recordings").json()["items"] if r["id"] != 800]
+        if l and l[0]["status"] == "failed": break
+        time.sleep(.1)
+    assert l[0]["status"] == "failed" and "full" in l[0]["error"] and any("wasn't recorded" in x["text"] for x in web.get("/api/notices").json()["items"])
+    with db.conn() as c: assert c.execute("SELECT status FROM recordings WHERE id=800").fetchone()[0] == "done"         # nothing is deleted to make room
+
+
+def test_sports_folder_finds_every_recording(web, rec):
+    _done(900, "BOSS", 3); _done(901, "boss", 2, title="NFL Football", sport=0); _done(902, "boss", 4, title="UFC 326", ch="Channel 5"); _done(903, "kid", 9)
+    with db.conn() as c: c.execute("INSERT INTO users(username, salt, hash, iterations, role, created, parent, display) SELECT 'boss~a', salt, hash, iterations, 'viewer', 0, 'boss', 'A' FROM users WHERE username='boss'")
+    _done(904, "Boss~A", 1); f = web.get("/api/live/sport").json()["folder"]
+    assert f["used"] == 10 * 10**9 and sorted(x["id"] for x in f["items"]) == [900, 901, 902, 904]      # any capitals, replays, fights anywhere, the account's profiles; nobody else's
+    nfl = next(x for x in f["items"] if x["id"] == 901); assert nfl["sport"] is False and nfl["deletes"] is None      # counted, but the daily job still leaves it alone
+
+
+# ---------- 0.59: two people, one recording ----------
+def _recorder(name):
+    with db.conn() as c:        # an account like kid's, with the same password
+        c.execute("INSERT INTO users(username, salt, hash, iterations, role, created) SELECT ?, salt, hash, iterations, role, 0 FROM users WHERE username='kid' AND NOT EXISTS(SELECT 1 FROM users WHERE username=?)", (name, name))
+    person(name, "correct-horse2")
+    with db.conn() as c: c.execute("UPDATE users SET record=1, live=1 WHERE username=?", (name,))
+    return person(name, "correct-horse2")
+
+
+def _recs(w): return [r for r in w.get("/api/recordings").json()["items"]]
+
+
+def test_same_programme_is_recorded_once_and_shared(web, rec):
+    k = _recorder("kid"); p = on_now(web)[0]; b = {"channel": 7, "start": p["start"]}
+    assert web.post("/api/recordings", json=b).json()["shared"] is None and not on_now(k)[0]["rec"] and _recs(k) == []       # someone else's booking doesn't show...
+    r = k.post("/api/recordings", json=b); assert r.status_code == 200 and r.json()["shared"] == "boss" and on_now(k)[0]["rec"]       # ...pressing Record joins it
+    assert k.post("/api/recordings", json=b).status_code == 400 and web.post("/api/recordings", json=b).status_code == 400
+    with db.conn() as c: assert c.execute("SELECT COUNT(*) FROM recordings").fetchone()[0] == 1
+    ends_in(7); r = wait(web, "done"); m = _recs(k)[0]; assert m["id"] == r["id"] and m["with"] == ["boss"] and r["with"] == ["kid"] and r["mine"]
+    files = lambda: [f for d, _, l in os.walk(rec) for f in l if f.endswith(".mkv")]; assert len(files()) == 1
+    d = k.post(f"/api/play/{-r['id']}", json={"quality": "480"}); assert d.status_code == 200, d.text
+    k.post(f"/api/progress/{-r['id']}", json={"pos": 40, "dur": 100}); k.post(f"/api/stop/{d.json()['sid']}"); assert _recs(k)[0]["pos"] == 40 and _recs(web)[0]["pos"] == 0       # each their own place
+    assert web.post(f"/api/recordings/{r['id']}/remove", json={}).json()["still"] == ["kid"] and len(files()) == 1            # the owner deletes: the other still has it
+    m = _recs(k)[0]; assert m["with"] == [] and m["pos"] == 40 and not _recs(web)[0]["mine"]                                  # the admin still sees it, as kid's
+    assert k.post(f"/api/recordings/{r['id']}/remove", json={}).json()["still"] == [] and files() == [] and _recs(k) == []     # the last one: the file goes
+
+
+def test_shared_sport_counts_for_both_and_needs_room(web, rec):
+    H = 3600; n = int(time.time()); _sport_guide(n, [(H, 3 * H, "Live PL: Leeds v Arsenal"), (4 * H, 6 * H, "Live PL: Hull v Derby")]); settings.save({"dvr": {"early": 0, "late": 0}})
+    k = _recorder("kid"); use = lambda w: w.get("/api/live/sport").json()["folder"]; web.post("/api/people/kid/sport-folder", json={"gb": 10})
+    for a in (H, 4 * H): assert web.post("/api/recordings", json={"channel": 20, "start": n + a}).status_code == 200
+    assert k.post("/api/recordings", json={"channel": 20, "start": n + H}).json()["shared"] == "boss"
+    assert use(k)["booked"] == 7 * 10**9 and use(web)["booked"] == 14 * 10**9 and use(k)["items"][0]["with"] == ["boss"]
+    r = k.post("/api/recordings", json={"channel": 20, "start": n + 4 * H}); assert r.status_code == 400 and "left of 10" in r.json()["detail"]       # sharing isn't a way round the limit
+    i = use(k)["items"][0]["id"]; assert web.post(f"/api/recordings/{i}/remove", json={}).json()["still"] == ["kid"]
+    assert use(k)["booked"] == 7 * 10**9 and use(web)["booked"] == 7 * 10**9
+    with db.conn() as c: assert c.execute("SELECT status, username FROM recordings WHERE id=?", (i,)).fetchone()[:] == ("scheduled", "kid")
+    assert k.post(f"/api/recordings/{i}/remove", json={}).json()["still"] == [] and use(k)["booked"] == 0
+    assert web.post("/api/recordings", json={"channel": 20, "start": n + H}).status_code == 200 and _recs(k) == []            # booked again: not back on kid's list
+
+
+def test_two_people_follow_the_same_series(web, rec):
+    H = 3600; n = int(time.time()); k = _recorder("kid")
+    with db.conn() as c:
+        for i in range(3): c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr) VALUES(7,?,?,'Come Dancing',?,'')", (n + (200 + i) * H, n + (201 + i) * H, f"Week {i}"))
+    ask = lambda w: w.post("/api/recordings", json={"channel": 7, "start": n + 200 * H, "series": True}); weeks = lambda w: sorted(r["sub"] for r in _recs(w) if r["mine"] and r["status"] == "scheduled")
+    assert ask(web).status_code == 200 and ask(k).status_code == 200
+    with db.conn() as c: assert c.execute("SELECT COUNT(*) FROM recordings").fetchone()[0] == 3 and c.execute("SELECT COUNT(*) FROM rec_rules").fetchone()[0] == 2
+    assert weeks(web) == weeks(k) == ["Week 0", "Week 1", "Week 2"]
+    w1 = next(r["id"] for r in _recs(k) if r["sub"] == "Week 1"); k.post(f"/api/recordings/{w1}/remove", json={}); recorder.match_rules()
+    assert weeks(k) == ["Week 0", "Week 2"] and len(weeks(web)) == 3                                    # taken off one list: the series doesn't put it back
+    rule = web.get("/api/recordings").json()["rules"]; mine = next(r["id"] for r in rule if r["username"] == "boss")
+    assert web.post(f"/api/rules/{mine}/remove", json={}).status_code == 200; recorder.match_rules()
+    assert weeks(web) == [] and weeks(k) == ["Week 0", "Week 2"]                                      # boss stops the series: kid's carries on
+    assert web.post("/api/people/kid/delete", json={}).status_code == 200
+    with db.conn() as c: assert c.execute("SELECT COUNT(*) FROM recordings WHERE status='scheduled'").fetchone()[0] == 0 and c.execute("SELECT COUNT(*) FROM rec_shares WHERE username='kid'").fetchone()[0] == 0
+
+
+def test_shared_keep_full_folder_and_strangers(web, rec):
+    k = _recorder("kid"); s = _recorder("stranger"); _done(950, "boss", 2); (rec / "950.mkv").write_text("x")
+    with db.conn() as c: c.execute("INSERT INTO rec_shares VALUES(950,'kid',0)"); c.execute("UPDATE recordings SET start=start-40*86400, stop=stop-40*86400 WHERE id=950")
+    for path, body in (("recordings/950/keep", {"keep": True}), ("recordings/950/remove", {}), ("play/-950", {"quality": "480"})): assert s.post("/api/" + path, json=body).status_code == 404
+    k.post("/api/recordings/950/keep", json={"keep": True}); web.post("/api/recordings/950/keep", json={"keep": True}); web.post("/api/recordings/950/keep", json={"keep": False})
+    b = _recs(web)[0]; assert not b["kept"] and b["held"] and b["deletes"] is None and _recs(k)[0]["kept"]
+    recorder.sport_tidy(); assert (rec / "950.mkv").exists()                                          # one of them keeps it: it stays
+    k.post("/api/recordings/950/remove", json={}); assert _recs(web)[0]["deletes"]; recorder.sport_tidy(); assert not (rec / "950.mkv").exists()
+
+
+def test_full_folder_only_drops_that_person(web, rec):
+    k = _recorder("kid"); _done(960, "boss", 20); p = on_now(web)[0]; b = {"channel": 7, "start": p["start"]}
+    assert web.post("/api/recordings", json=b).status_code == 200 and k.post("/api/recordings", json=b).status_code == 200
+    web.post("/api/people/boss/sport-folder", json={"gb": 20})
+    with db.conn() as c: c.execute("UPDATE recordings SET sport=1"); c.execute("UPDATE recordings SET stop=? WHERE id<>960", (int(time.time()) + 7,))
+    end = time.time() + 40
+    while time.time() < end and [r["status"] for r in _recs(k)] != ["done"]: recorder.tick(); time.sleep(.1)
+    r = _recs(k)[0]; assert r["status"] == "done" and r["with"] == [] and any("wasn't recorded" in x["text"] for x in web.get("/api/notices").json()["items"])
+
+
+def test_old_series_table_is_upgraded(web):
+    with db.conn() as c:
+        c.execute("DROP TABLE rec_rules"); c.execute("CREATE TABLE rec_rules(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, channel INTEGER NOT NULL, chname TEXT NOT NULL, title TEXT NOT NULL,\n  UNIQUE(channel, title))")
+        c.execute("INSERT INTO rec_rules VALUES(5,'boss',7,'One','Come Dancing')")
+    db.init(); db.init()
+    with db.conn() as c:
+        c.execute("INSERT INTO rec_rules(username,channel,chname,title) VALUES('kid',7,'One','Come Dancing')")
+        assert [tuple(r)[:3] for r in c.execute("SELECT * FROM rec_rules")] == [(5, "boss", 7), (6, "kid", 7)]
+
+
+# ---------- 0.60: the Sports page's banner ----------
+def test_sports_banner(web, rec, monkeypatch):
+    from tellynest import livepics, sportart
+    H = 3600; n = int(time.time()); at = lambda s: {"dateEvent": time.strftime("%Y-%m-%d", time.gmtime(n + s)), "strTime": time.strftime("%H:%M:%S", time.gmtime(n + s))}
+    json.dump({"leagues": [{"id": "lg-000081", "name": "Boxing", "sport": "Combat", "badge": "https://b/b.png", "teams": False}, {"id": "lg-000079", "name": "UFC", "sport": "Combat", "badge": "", "teams": False},
+                           {"id": "lg-000202", "name": "EFL Cup", "sport": "Soccer", "badge": "", "teams": True}, {"id": "lg-000999", "name": "Marbles", "sport": "Other", "badge": "", "teams": False}]}, open(f"{db.DATA}/leagues.json", "w"))
+    json.dump({"lg-000202": {"at": n, "teams": [{"name": "Sheffield Wednesday", "badge": "", "tsdb": "133837"}, {"name": "Hull City", "badge": "", "tsdb": "1"}]}}, open(f"{db.DATA}/league_teams.json", "w"))
+    asked, img = [], "https://r2.thesportsdb.com/images/media/"
+    def get(path):
+        asked.append(path)
+        return {"lookupleague.php?id=4445": {"leagues": [{"strLeague": "Boxing", "strFanart1": img + "league/box1.jpg", "strFanart2": "http://192.168.0.1/x.jpg"}]}, "lookupleague.php?id=4443": {"leagues": [{"strLeague": "Cricket", "strFanart1": img + "league/cricket.jpg"}]},
+                "eventsnextleague.php?id=4445": {"events": [{"strEvent": "Jake Paul vs C\u00e9dric Doumb\u00e9", "strThumb": img + "event/paul.jpg"} | at(50 * H), {"strEvent": "Old v Gone"} | at(-50 * H), {"strEvent": "Bad"}]},
+                "lookupteam.php?id=133837": {"teams": [{"strFanart1": img + "team/sw.jpg"}]}, "eventsnext.php?id=133837": {"events": [{"strEvent": "Burton Albion vs Sheffield Wednesday"} | at(90 * H) | {"strTime": "00:00:00"}]}}.get(path, {})
+    monkeypatch.setattr(sportart, "_get", get)
+    assert web.get("/api/live/sport").json()["banner"] == [] and sportart.due(n) == ("UFC", "photos")       # follows nothing: no banner, only the stock photos for fights
+    for lid, t in (("lg-000202", ["Sheffield Wednesday"]), ("lg-000081", []), ("lg-000079", []), ("lg-000999", [])): assert web.post("/api/sports/mine", json={"id": lid, "teams": t}).status_code == 200
+    while (job := sportart.due(n)) and len(asked) < 20: sportart.fetch(*job, n)
+    assert len(asked) == len(set(asked)) and "eventsnextleague.php?id=4443" not in asked and sportart.due(n) is None and sportart.due(n + 13 * H)[1] == "next"
+    b = web.get("/api/live/sport").json()["banner"]
+    assert [(x["title"], x["league"]) for x in b] == [("Burton Albion vs Sheffield Wednesday", "Sheffield Wednesday"), ("Jake Paul vs C\u00e9dric Doumb\u00e9", "Boxing"), ("UFC", "UFC"), ("Marbles", "Marbles")]
+    assert not b[0]["timed"] and b[1]["timed"] and b[1]["channels"] == [] and b[2]["start"] == 0 and all(x["pic"] is None for x in b)
+    with db.conn() as c: assert {r["url"] for r in c.execute("SELECT url FROM live_pics WHERE wide=1")} == {img + x for x in ("team/sw.jpg", "event/paul.jpg", "league/box1.jpg")}      # not the cricket photo (another league's number), nor an address elsewhere
+    big = os.path.join(db.DATA, "big.png"); subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080", "-frames:v", "1", big], check=True)
+    monkeypatch.setattr(livepics, "_get", lambda url: open(big, "rb").read()); livepics.once()
+    # once it's in the TV guide, it has its channel and can be recorded
+    with db.conn() as c:
+        c.execute("INSERT INTO live_channels VALUES(26,26,'407','DAZN 1','','')")
+        c.execute("INSERT INTO live_prog(channel,start,stop,title,sub,descr,cat) VALUES(26,?,?,'Live Boxing: Paul v Doumb\u00e9','','','Sports, Boxing')", (n + 50 * H, n + 54 * H))
+        c.execute("INSERT INTO live_prog(channel,start,stop,title,sub,descr,cat) VALUES(26,?,?,'UFC','Max Holloway v Charles Oliveira','','Sports')", (n - H, n + H))
+    b = web.get("/api/live/sport").json()["banner"]; assert [x["title"] for x in b] == ["Burton Albion vs Sheffield Wednesday", "Jake Paul vs C\u00e9dric Doumb\u00e9", "Max Holloway v Charles Oliveira", "Marbles"]
+    assert b[1]["channels"][0]["name"] == "DAZN 1" and b[1]["poster"] and b[1]["live"] and b[0]["pic"] and not b[0]["poster"]
+    r = web.get(b[1]["pic"]); assert r.status_code == 200
+    w = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width", "-of", "csv=p=0", livepics.path(b[1]["pic"].rsplit("/", 1)[1])], capture_output=True, text=True).stdout.strip(); assert w == "1280"
+    # the list: a stock photo until the event has a picture of its own
+    ev = {e["name"]: e for e in web.get("/api/live/sport").json()["events"]}; livepics.once(); ev = {e["name"]: e for e in web.get("/api/live/sport").json()["events"]}
+    assert ev["Boxing: Paul v Doumb\u00e9"]["pic"].startswith("/api/live/pic/") and ev["UFC"]["pic"] is None               # boxing has a photo; UFC's number was wrong here, so none
+    with db.conn() as c: c.execute("UPDATE live_prog SET icon='https://img/own.jpg' WHERE title LIKE 'Live Boxing%'")
+    was = ev["Boxing: Paul v Doumb\u00e9"]["pic"]; web.get("/api/live/sport"); livepics.once()
+    assert next(e for e in web.get("/api/live/sport").json()["events"] if e["name"].startswith("Boxing"))["pic"] not in (None, was)       # its own takes over
+
+
+def test_keep_before_it_is_recorded(web, rec):
+    p = on_now(web)[0]; assert web.post("/api/recordings", json={"channel": 7, "start": p["start"]}).status_code == 200
+    with db.conn() as c: c.execute("UPDATE recordings SET sport=1")
+    r = web.get("/api/recordings").json()["items"][0]; assert r["status"] == "scheduled" and r["sport"] and not r["kept"]
+    assert web.post(f"/api/recordings/{r['id']}/keep", json={"keep": True}).json()["kept"] is True
+    ends_in(7); r = wait(web, "done"); assert r["kept"] and r["deletes"] is None                     # still kept once it's recorded
+    with db.conn() as c: c.execute("UPDATE recordings SET start=start-40*86400, stop=stop-40*86400")
+    assert recorder.warn() == 0 and recorder.sport_tidy() == 0 and web.get("/api/recordings").json()["items"]
+    web.post(f"/api/recordings/{r['id']}/keep", json={"keep": False}); assert recorder.sport_tidy() == 1
+
+
+def test_iptv_login_stays_out_of_the_log(web, caplog):
+    import httpx, logging
+    for n in ("httpx", "httpcore"): assert not logging.getLogger(n).isEnabledFor(logging.INFO)
+    root = logging.getLogger(); old = root.level; root.setLevel(logging.INFO); root.addHandler(caplog.handler)
+    try: httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200))).get("http://iptv.example/live/someone/secretpass/1.ts")
+    finally: root.removeHandler(caplog.handler); root.setLevel(old)
+    assert "secretpass" not in caplog.text
+
+
+# ---------- 0.61: Connect Sportarr, the Sports calendar, where to watch, sports only ----------
+def test_same_game_never_a_near_miss():
+    from tellynest import mysports as m
+    g = lambda name, title, descr="", fight=False: m.same_game(name, m.sides(name, fight), title, descr)
+    assert g("Burton Albion vs Sheffield Wednesday", "Live EFL Burton v Sheff Wed") and g("Burton Albion vs Sheffield Wednesday", "(UK) (Dazn 074) | League One | Burton vs. Sheffield Wednesday (2026 12 26 15:00:05)")
+    assert g("Manchester United vs Leeds United", "Live: Man Utd v Leeds") and g("Aston Villa vs Leeds United", "Live Premier League", "Aston Villa host Leeds at Villa Park.")
+    for name, title in (("Leeds United vs Manchester City", "Live: Newcastle United v Hull City"), ("Manchester United vs Leeds United", "Live: Manchester City v Leeds"), ("Manchester United vs Leeds United", "Manchester v Leeds"),
+                        ("Sheffield United vs Burton Albion", "Live: Sheffield Wednesday v Burton"), ("Chelsea vs Arsenal", "Live WSL: Chelsea Women v Arsenal Women"), ("Chelsea vs Arsenal", "Chelsea U21 v Arsenal U21"),
+                        ("Chelsea vs Arsenal", "Chelsea v Spurs"), ("Bristol City vs Leeds United", "Bristol v Leeds"), ("Unknown Rovers vs Leeds United", "Bristol Rovers v Leeds United")):
+        assert not g(name, title), (name, title)
+    assert not g("Aston Villa vs Leeds United", "Live: Chelsea v Spurs", "After Aston Villa beat Leeds, two more meet.")        # the title names another game
+    assert g("Jake Paul vs Cédric Doumbé", "Live Boxing: Paul v Doumbe", fight=True) and not g("Jake Paul vs Cédric Doumbé", "Live Boxing: Logan Paul v Mayweather", fight=True) and m.sides("PDC World Championship") is None
+
+
+def _follow(user, *rows):
+    with db.conn() as c: c.execute("INSERT OR REPLACE INTO menus(username, value) VALUES(?,?)", (user, json.dumps({"sports": [dict(id=i, name=n, sport=s, badge="", teams=t, sides=True) for i, n, s, t in rows]})))
+
+
+def test_builtin_leagues_need_live_tv(web, tuner):
+    from tellynest import mysports
+    d = web.get("/api/sports/leagues").json(); assert d["ready"] and any(x["name"] == "English Premier League" for x in d["leagues"]) and web.get("/api/library").json()["leagues"] is True
+    epl = next(x["id"] for x in d["leagues"] if x["name"] == "English Premier League"); t = web.get(f"/api/sports/leagues/{epl}/teams").json(); assert t["ready"] and any(x["name"] == "Arsenal" for x in t["teams"])
+    assert web.post("/api/sports/mine", json={"id": epl, "teams": ["Arsenal"]}).status_code == 200
+    json.dump({"leagues": [{"id": "lg-000777", "name": "Sportarr's own", "sport": "Other", "badge": "", "teams": False}]}, open(f"{db.DATA}/leagues.json", "w"))
+    assert [x["name"] for x in mysports.leagues()] == ["Sportarr's own"]; os.unlink(f"{db.DATA}/leagues.json")
+    os.unlink(f"{db.DATA}/livetv.json"); assert mysports.leagues() == [] and web.get("/api/library").json()["leagues"] is False
+
+
+def test_recordings_stay_without_live_tv(web, tmp_path, monkeypatch):
+    monkeypatch.setattr(recorder, "DIR", str(tmp_path / "rec")); os.makedirs(tmp_path / "rec")
+    kid = TestClient(main.app); kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"})
+    with db.conn() as c: c.execute("UPDATE users SET record=1, live=1")
+    assert web.get("/api/library").json()["recs"] is False
+    subprocess.run(["cp", f"{library.MEDIA}/movies/Test Film (2020) {{tmdb-1}}/Test Film (2020) [WEBDL-1080p][h264].mkv", str(tmp_path / "rec/a.mkv")], check=True)
+    with db.conn() as c: c.execute("INSERT INTO recordings(id,username,channel,chname,title,sub,descr,start,stop,status,path,size,dur,sport) VALUES(5,'boss',-1,'TV','Final','','',1,2,'done','a.mkv',10,60,1)")
+    L = web.get("/api/library").json(); assert L["recs"] is True and L["record"] is False and L["live"] is False and kid.get("/api/library").json()["recs"] is False
+    assert [i["title"] for i in web.get("/api/recordings").json()["items"]] == ["Final"] and kid.get("/api/recordings").json()["items"] == []
+    p = web.post("/api/play/-5", json={"quality": "auto", "caps": {}}); assert p.status_code == 200, p.text
+    assert web.post("/api/recordings", json={"channel": 7, "start": 1}).status_code == 503
+
+
+def test_sports_calendar(web, tuner, monkeypatch):
+    from tellynest import fixtures, mysports, sportart
+    n = int(time.time()); n -= n % 3600; H = 3600; epl = next(x["id"] for x in mysports.leagues() if x["name"] == "English Premier League")
+    assert web.get("/api/sports/calendar").json()["games"] == []
+    _follow("boss", (epl, "English Premier League", "Soccer", [])); asked = []
+    ev = lambda name, at, r, lid=4328, ids=("1", "2"), t=None, **k: {"strEvent": name, "dateEvent": time.strftime("%Y-%m-%d", time.gmtime(at)), "strTime": t or time.strftime("%H:%M:%S", time.gmtime(at)), "intRound": str(r), "strSeason": "2026-2027",
+                                                                     "idLeague": str(lid), "idHomeTeam": ids[0], "idAwayTeam": ids[1], "strHomeTeam": name.split(" vs ")[0], "strAwayTeam": name.split(" vs ")[1], "strLeague": "x"} | k
+    at = n + 30 * H + (H if time.gmtime(n + 30 * H).tm_hour == 0 else 0)
+    def get(path):
+        asked.append(path)
+        if path == "lookupleague.php?id=4328": return {"leagues": [{"strLeague": "English Premier League"}]}
+        if path.startswith("eventsnextleague"): return {"events": [ev("Aston Villa vs Leeds United", at, 17)]}
+        if "eventsround" in path and "&r=17" in path: return {"events": [ev("Aston Villa vs Leeds United", at, 17), ev("Chelsea vs Arsenal", at, 17), ev("Fulham vs Everton", at, 17, strStatus="Match Postponed")]}
+        if "eventsround" in path and "&r=18" in path: return {"events": [ev("Everton vs Fulham", at + 7 * 86400, 18, t="00:00:00")]}
+        return {}
+    monkeypatch.setattr(sportart, "_get", get); assert "English Premier League" in fixtures.looking(mysports.clean([{"id": epl, "name": "English Premier League", "sport": "Soccer", "teams": []}]))
+    while (job := sportart.due(n)) and len(asked) < 60: sportart.fetch(*job, n)
+    assert len(asked) < 60 and len(asked) == len(set(asked)) and sum("eventsround" in a for a in asked) == sportart.ROUNDS and sportart.due(n) is None
+    with db.conn() as c:
+        c.execute("INSERT INTO live_channels(id, ord, num, name, grp, logo) VALUES(70,1,'1','Sky Sports Main Event','Sport','')"); c.execute("INSERT INTO live_channels(id, ord, num, name, grp, logo) VALUES(71,2,'2','Sky Sports Football','Sport','')")
+        for ch, a, b, t in ((70, at - 1800, at + 2 * H, "Live Premier League: Aston Villa v Leeds"), (71, at - 4 * H, at - 2 * H, "Live Premier League: Chelsea v Arsenal"), (71, at + 5 * H, at + 7 * H, "Live Premier League: Spurs v Wolves")):
+            c.execute("INSERT INTO live_prog(channel,start,stop,title,sub,descr,cat,icon) VALUES(?,?,?,?,'','','','')", (ch, a, b, t))
+    d = web.get("/api/sports/calendar").json(); g = {x["name"]: x for x in d["games"]}
+    assert set(g) >= {"Aston Villa vs Leeds United", "Chelsea vs Arsenal", "Everton vs Fulham"} and "Fulham vs Everton" not in g and d["looking"] == []
+    assert [c["id"] for c in g["Aston Villa vs Leeds United"]["channels"]] == [70] and g["Aston Villa vs Leeds United"]["start"] == at
+    assert g["Chelsea vs Arsenal"]["channels"] == [] and g["Everton vs Fulham"]["timed"] is False                      # on at another time: never offered to record
+    assert any("Spurs" in x and g[x]["from"] == "guide" for x in g)                                                     # in the guide, not in the fixtures: still there
+    assert len([x for x in d["games"] if "Villa" in x["name"]]) == 1 and [x["start"] for x in d["games"]] == sorted(x["start"] for x in d["games"])
+
+
+def test_team_follow_gets_its_whole_season(web, tuner, monkeypatch):
+    from tellynest import mysports, sportart
+    n = int(time.time()); cup = next(x for x in mysports.leagues() if x["name"] == "EFL Cup"); sw = next(t for t in mysports.known()[cup["id"]] if t["name"] == "Sheffield Wednesday")
+    _follow("boss", (cup["id"], "EFL Cup", "Soccer", ["Sheffield Wednesday"])); T = sw["tsdb"]
+    def ev(a, b, r, d): at = n + d * 86400; return {"strEvent": f"{a} vs {b}", "dateEvent": time.strftime("%Y-%m-%d", time.gmtime(at)), "strTime": "15:00:00", "intRound": str(r), "strSeason": "2026-2027", "idLeague": "4396", "idHomeTeam": "9" if a != sw["name"] else T, "idAwayTeam": T if b == sw["name"] else "8", "strHomeTeam": a, "strAwayTeam": b}
+    def get(path):
+        if path == f"eventsnext.php?id={T}": return {"events": [ev("Burton Albion", sw["name"], 21, 4)]}
+        if "eventsround.php?id=4396" in path and "r=22" in path: return {"events": [ev(sw["name"], "Bolton Wanderers", 22, 8), ev("Reading", "Barnsley", 22, 8)]}
+        return {}
+    monkeypatch.setattr(sportart, "_get", get)
+    for _ in range(40):
+        if not (job := sportart.due(n)): break
+        sportart.fetch(*job, n)
+    assert [x["name"] for x in web.get("/api/sports/calendar").json()["games"]] == ["Burton Albion vs Sheffield Wednesday", "Sheffield Wednesday vs Bolton Wanderers"]
+
+
+def test_where_to_watch(web, addon_db):
+    from tellynest import chansearch
+    n = addon_db; q = {"name": "Chelsea vs Aston Villa", "at": n + 3600}
+    d = web.get("/api/sports/where", params=q); assert d.status_code == 200, d.text
+    assert [c["id"] for c in d.json()["channels"]] == [12, 13, 11, 14] and "LOGIN" not in d.text and web.get("/api/sports/where", params=q).status_code == 429      # his list first, then UK; the event channel by its name
+    chansearch._last.clear(); assert web.get("/api/sports/where", params={**q, "at": n + 30 * 3600}).json()["channels"] == []                                          # the same two, another day
+    chansearch._last.clear(); assert web.get("/api/sports/where", params={**q, "name": "Chelsea vs Everton"}).json()["channels"] == []
+    kid = TestClient(main.app); kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"})
+    with db.conn() as c: c.execute("UPDATE users SET live=1 WHERE username='kid'")
+    assert [c["id"] for c in kid.get("/api/sports/where", params=q).json()["channels"]] == [12]                                                                       # only the list everyone has
+    assert kid.post("/api/live/13/check").status_code == 404 and kid.post("/api/live/11/check").status_code == 404
+    with db.conn() as c: c.execute("UPDATE users SET live=0 WHERE username='kid'")
+    chansearch._last.clear(); assert kid.get("/api/sports/where", params=q).status_code == 403 and kid.post("/api/live/12/check").status_code == 403 and web.get("/api/sports/where", params={**q, "at": 5}).status_code == 400
+
+
+def test_channel_check_leaves_a_connection_free(web, tuner, monkeypatch):
+    from tellynest import chancheck
+    chancheck._known.clear(); settings.save({"streams": 4}); waits = []; real = time.sleep; monkeypatch.setattr(chancheck.time, "sleep", lambda s: (waits.append(s), real(.01)))
+    r = web.post("/api/live/7/check").json(); assert r["state"] == "ok" and r["height"] == 180, r
+    opened = []; real_open = chancheck.urllib.request.urlopen; monkeypatch.setattr(chancheck.urllib.request, "urlopen", lambda *a, **k: (opened.append(1), real_open(*a, **k))[1])
+    assert web.post("/api/live/7/check").json()["state"] == "ok" and not opened                         # believed for a few minutes
+    chancheck._known.clear(); monkeypatch.setattr(chancheck.time, "time", (lambda t0: (lambda: t0() + 1.0 * len(waits)))(time.time))
+    settings.save({"streams": 1}); assert web.post("/api/live/7/check").json()["state"] == "busy" and not opened       # it would be the last one
+    settings.save({"streams": 4}); now = int(chancheck.time.time())
+    with db.conn() as c: c.execute("INSERT INTO recordings(username,channel,chname,title,sub,descr,start,stop,status,path,size,dur,sport) VALUES('boss',8,'x','x','','',?,?,'scheduled','',0,0,0)", (now + 60, now + 600))
+    assert web.post("/api/live/7/check").json()["state"] == "busy" and not opened                       # a recording is about to start
+    with db.conn() as c: c.execute("DELETE FROM recordings")
+    monkeypatch.setattr(live, "stream_url", lambda cid: "http://127.0.0.1:9/none.ts"); assert web.post("/api/live/8/check").json() == {"state": "bad"} and opened
+
+
+def test_sports_only_is_wider_but_deletes_nothing_more():
+    for n in ("Sky Sports News", "ESPN 2 HD", "DAZN 1", "beIN SPORTS 3", "TSN 4", "UK: TNT Sports 1", "MUTV", "NFL Network"): assert live.sporty(n), n
+    for n, g in (("BBC One", "News & Sport"), ("HBO 2", ""), ("24/7 Rocky Movies", "Sports"), ("Sky Cinema Action", "Movies"), ("Transport TV", ""), ("Sky News", "News")): assert not live.sporty(n, g), n
+    assert live.sporty("Racecourse 3", "UK Sports") and not live.is_sport_channel("ESPN 2 HD") and not recorder.is_sport("Live Baseball", "ESPN 2 HD")       # still never auto-deleted
+
+
+@pytest.fixture
+def sportarr(web):
+    """A pretend Sportarr with made-up logins, and a pretend IPTV provider"""
+    import http.server
+    from urllib.parse import urlsplit, parse_qs
+    st = {"auth": 1, "leagues": 60, "asked": [], "key": "k" * 32}
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            u = urlsplit(self.path); st["asked"].append(u.path); me = f"http://127.0.0.1:{srv.server_port}"
+            if u.path == "/player_api.php": d = {"user_info": {"auth": st["auth"] if parse_qs(u.query) == {"username": ["us er@x"], "password": ["pa/ss+1"]} else 0, "status": "Active", "max_connections": "4"}}
+            elif self.headers.get("X-Api-Key") != st["key"]: self.send_response(401); self.end_headers(); return
+            else: d = {"/api/system/status": {"appName": "Sportarr", "version": "4.1"}, "/api/leagues/all": [{"idLeague": f"lg-{i:06d}", "strLeague": f"League {i}", "strSport": "Soccer", "strBadge": "javascript:1" if i == 1 else "https://b/x.png", "strSportFormat": "TeamvsTeam"} for i in range(1, st["leagues"] + 1)],
+                       "/api/leagues/external/lg-000005/teams": [{"strTeam": "Reds", "tsdbId": 77, "strTeamBadge": None}, {"strTeam": "Blues", "tsdbId": None}],
+                       "/api/events": [{"title": "Reds vs Blues", "leagueName": "League 5", "homeTeamName": "Reds", "awayTeamName": "Blues", "eventDate": time.strftime("%Y-%m-%dT%H:%M:00Z", time.gmtime(time.time() + 86400 + 61))}, {"title": "Old", "leagueName": "League 5", "eventDate": "1966-07-30T14:00:00Z"}, {"title": None}],
+                       "/api/iptv/sources": [{"id": 6, "name": "Mine", "type": "Xtream", "url": me, "username": "us er@x", "hasPassword": True, "maxStreams": 2}, {"id": 7, "name": "List", "type": "M3U", "url": me + "/list.m3u?token=zzz", "username": None, "maxStreams": 1}],
+                       "/api/epg/sources": [{"id": 1, "iptvSourceId": 7, "url": me + "/guide.xml?token=yyy"}, {"id": 2, "iptvSourceId": 6, "url": me + "/xmltv.php?username=x&password=***"}],
+                       "/api/iptv/channels": [{"sourceId": 7, "streamUrl": me + "/live/us%20er%40x/WRONG/1.ts"}, {"sourceId": 6, "streamUrl": me + "/live/us%20er%40x/pa%2Fss%2B1/2.ts"}]}.get(u.path)
+            b = json.dumps(d).encode(); self.send_response(200 if d is not None else 404); self.end_headers(); self.wfile.write(b)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); srv.daemon_threads = True; threading.Thread(target=srv.serve_forever, daemon=True).start()
+    st["url"] = f"http://127.0.0.1:{srv.server_port}"; yield st; srv.shutdown()
+
+
+def test_connect_sportarr(web, sportarr, caplog, monkeypatch):
+    from tellynest import mysports, sportarr as sa
+    monkeypatch.setattr(mysports, "_own", {"leagues": [], "teams": {}}); P = "/api/settings/sportarr"; kid = TestClient(main.app); kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"})
+    assert all(r.status_code == 403 for r in (kid.get(P), kid.post(P, json={"url": "", "key": ""}), kid.post(P + "/test", json={"url": "http://x"}), kid.get(P + "/iptv"), kid.post(P + "/iptv", json={"id": 6})))
+    assert web.get(P, headers={main.OUTSIDE: "1"}).status_code in (403, 404)                             # only at home
+    assert web.post(P + "/test", json={"url": sportarr["url"], "key": "w" * 32}).json()["ok"] is False and web.post(P, json={"url": sportarr["url"], "key": "w" * 32}).status_code == 400 and not os.path.exists(f"{db.DATA}/sportarr.json")
+    r = web.post(P, json={"url": sportarr["url"], "key": sportarr["key"]}); assert r.status_code == 200 and r.json()["leagues"] == 60 and sportarr["key"] not in r.text + web.get(P).text
+    assert oct(os.stat(f"{db.DATA}/sportarr.json").st_mode)[-3:] == "600" and next(x for x in mysports.leagues() if x["id"] == "lg-000001")["badge"] == ""
+    assert mysports.teams("lg-000005") is None and sa.wanted_once() == 1 and [t["name"] for t in mysports.teams("lg-000005")] == ["Blues", "Reds"]
+    e = json.load(open(f"{db.DATA}/sportarr_events.json"))["events"]; assert [x["name"] for x in e] == ["Reds vs Blues"]
+    from tellynest import fixtures; assert [g["name"] for g in fixtures.games(mysports.clean([{"id": "lg-000005", "name": "League 5", "sport": "Soccer", "teams": ["Reds"]}]), [])] == ["Reds vs Blues"]
+    sportarr["leagues"] = 3; assert "old list" in web.post(P, json={"url": sportarr["url"], "key": ""}).json()["error"] and len(mysports.leagues()) == 60
+    n = backup.make(); import gzip; assert sportarr["key"] not in gzip.open(backup.path(n if isinstance(n, str) else n["name"]), "rt").read()
+    open(f"{db.DATA}/host-jobs", "w").close(); assert web.post(P, json={"url": sportarr["url"], "key": ""}).status_code == 403 and web.get(P).json()["host"]; os.unlink(f"{db.DATA}/host-jobs")
+    assert web.post(P, json={"url": "", "key": ""}).json()["key"] is False and not os.path.exists(f"{db.DATA}/sportarr.json") and sportarr["key"] not in caplog.text
+
+
+def test_bring_iptv_over_from_sportarr(web, sportarr, addon_db, monkeypatch, caplog):
+    import logging; caplog.set_level(logging.DEBUG)
+    from tnlive import addon, db as tdb
+    P = "/api/settings/sportarr"; assert web.get(P + "/iptv").status_code == 409                         # the tuner isn't running
+    monkeypatch.setitem(addon.state, "started", True); assert web.get(P + "/iptv").status_code == 400     # not connected yet
+    web.post(P, json={"url": sportarr["url"], "key": sportarr["key"]}); l = web.get(P + "/iptv"); assert [(x["name"], x["kind"], x["have"]) for x in l.json()] == [("Mine", "xtream", None), ("List", "m3u", None)] and "us er" not in l.text and "zzz" not in l.text
+    def count():
+        with tdb.conn() as c: return c.execute("SELECT count(*) FROM sources").fetchone()[0]
+    sportarr["auth"] = 0; r = web.post(P + "/iptv", json={"id": 6}); assert r.status_code == 400 and "isn't active" in r.json()["detail"] and count() == 1
+    sportarr["auth"] = 1; r = web.post(P + "/iptv", json={"id": 6}); assert r.status_code == 200 and r.json() == {"name": "Mine", "max": 4, "guides": 1, "on": False}, r.text
+    with tdb.conn() as c: s = dict(c.execute("SELECT * FROM sources WHERE name='Mine'").fetchone())
+    assert (s["username"], s["password"], s["max_streams"], s["kind"]) == ("us er@x", "pa/ss+1", 4, "xtream")
+    assert web.post(P + "/iptv", json={"id": 6}).status_code == 400 and count() == 2 and web.get(P + "/iptv").json()[0]["have"] == "Mine"          # never twice
+    assert web.post(P + "/iptv", json={"id": 7}).status_code == 200 and web.post(P + "/iptv", json={"id": 99}).status_code == 400
+    with tdb.conn() as c: g = [r["url"] for r in c.execute("SELECT url FROM epg_sources WHERE id>1 ORDER BY id")]
+    assert [x.split("/", 3)[3] for x in g] == ["xmltv.php?username=us+er%40x&password=pa%2Fss%2B1", "guide.xml?token=yyy"]
+    assert not any(x in caplog.text for x in ("pa/ss", "pa%2Fss", "zzz", "yyy", sportarr["key"]))
+
+
+def test_channel_check_knows_a_4k_channel(web, tuner, tmp_path, monkeypatch):
+    """A strong 4K stream, joined just after a full frame, 5 seconds from the next one: a second of it isn't enough to see a picture"""
+    import http.server
+    from tellynest import chancheck
+    f = tmp_path / "uhd.ts"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=25:d=7", "-vf", "noise=alls=60:allf=t", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "125", "-keyint_min", "125", "-sc_threshold", "0",
+                    "-x264-params", "repeat-headers=1", "-b:v", "25M", "-maxrate", "25M", "-bufsize", "25M", "-f", "mpegts", str(f)], check=True)
+    d = f.read_bytes(); cut = len(d) // 12 // 188 * 188
+    assert chancheck._look(d[cut:cut + 2_500_000]) is None                                    # what the first version looked at
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            self.send_response(200); self.end_headers()
+            try:
+                for i in range(cut, len(d), 65536): self.wfile.write(d[i:i + 65536])
+            except OSError: pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    chancheck._known.clear(); settings.save({"streams": 4}); monkeypatch.setattr(live, "stream_url", lambda cid: f"http://127.0.0.1:{srv.server_port}/x.ts")
+    r = web.post("/api/live/7/check").json(); srv.shutdown(); assert r == {"state": "ok", "height": 2160, "fps": 25}
+
+
+def test_says_when_a_folder_cannot_be_written(env, monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DATA", str(tmp_path)); monkeypatch.setattr(media, "WORK", str(tmp_path)); main.can_write()
+    monkeypatch.setattr(db, "DATA", str(tmp_path / "gone"))
+    with pytest.raises(RuntimeError, match="can't write to .*gone.*chown"): main.can_write()
+
+
+def test_no_card_goes_straight_to_the_processor(env, monkeypatch, tmp_path):
+    """Trying a card that isn't there took 11 seconds at every channel change"""
+    e = live.LiveSession.engines
+    monkeypatch.setattr(media, "CARD", (str(tmp_path / "none"),)); assert e(None) == ["cpu"]
+    monkeypatch.setattr(media, "CARD", (str(tmp_path),)); assert e(None) == ["gpu", "nvenc", "cpu"]

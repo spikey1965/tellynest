@@ -1,8 +1,17 @@
 # Tellynest
 
-Your own films, TV shows and live TV in one place, on a browser, a phone or an Apple TV. It's like Plex, but it runs entirely in your house, with no account anywhere else and nothing phoning home.
+Your own films, TV shows and live TV in one place, on a browser, a phone or an Apple TV. It's like Plex, but it runs in your house, needs no account anywhere else, and sends no usage data to anyone.
 
-> **Not released yet.** This is the code as it runs at home. It works, but there are no ready-made images yet, so you build it yourself (one command). Expect rough edges.
+> **Not released yet.** This is the code as it runs at home. It works, but there are no ready-made images yet, so the first start builds one, which takes a few minutes. Expect rough edges.
+
+![The TV guide](docs/guide.png)
+
+<details><summary>More pictures</summary>
+
+![First-run setup: choosing folders](docs/setup.png)
+![Where to watch: channels tested for a game](docs/where-to-watch.png)
+
+</details>
 
 ## What it does
 
@@ -10,7 +19,7 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 - **Plays anything.** It sends the file as it is when the device can play it, and converts it on the fly when it can't. An NVIDIA card makes this quick; without one it uses the processor.
 - **4K HDR and surround** on the Apple TV. Phones and browsers get 1080p and stereo, which is what they can play.
 - **Automatic quality** that drops down when the connection is slow, with a choice of 1080p, 720p and 480p.
-- **Live TV and a TV guide** from an M3U playlist and an XMLTV guide, including a picture-in-the-corner guide. You can record a programme or a whole series.
+- **Live TV and a TV guide** from your own IPTV subscription (Xtream login or M3U playlist, with an XMLTV guide), including a picture-in-the-corner guide. You can record a programme or a whole series. No IPTV? Then live TV simply doesn't show.
 - **Accounts for the family**, each with their own libraries, watch history, watchlist and number of screens. You invite people with a link.
 - **Continue watching**, with Mark watched and Remove, and a Mark watched button next to Play.
 - **Seasons and episodes with pictures**: a poster card for each season and a picture for each episode.
@@ -24,7 +33,10 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 - **Movie night**: pick who's watching, everyone says yes or no to films on their own phone, and it shows the ones you all said yes to.
 - **Download progress** on posters, and a bell when something you asked for is ready.
 - **"Something's wrong"** on any film or episode. You can check the file, or have Radarr or Sonarr fetch a new copy.
-- **Live sport from the TV guide**, with Watch live and Record.
+- **Live sport from the TV guide**, with Watch live and Record. Each person follows their own leagues and teams.
+- **Sports calendar**: the coming games of the teams and leagues you follow.
+- **Where to watch**: every channel you have that's showing a game, tested to see which ones work. If the channel you're watching fails, it moves to the next.
+- **A sports folder for each person** (100 GB), with a Keep button. Sport recordings nobody keeps are deleted after 30 days, which you can change.
 - **Chromecast** (Chrome on Android and computers) and **AirPlay** (Safari on iPhone and iPad).
 - **Apple TV app** in `appletv/`, built with Xcode.
 
@@ -39,19 +51,47 @@ media/TV Shows/Show Name (2021)/Season 01/Show Name (2021) - S01E01 - Title.mkv
 
 The folder names don't matter: the setup asks which is which. `{tmdb-123}` or `{tvdb-123}` in a folder name helps it find the right details.
 
-1. Build the image: `docker build -t tellynest:latest .`
-2. Edit `compose.yaml`: point `/media` at the folder that holds your films and TV folders, and set `user:` to whoever owns `./config`.
-3. Start it: `docker compose up -d`
-4. Get the setup code: `docker logs tellynest` shows a line with "setup code". Only someone who can see the server's log can set it up, so nobody else on your network can claim it.
-5. Open `http://<server>:8799`. The setup takes about a minute:
+1. Get the code: `git clone https://github.com/spikey1965/tellynest.git && cd tellynest`
+2. Make its folders and give them to the user it runs as: `mkdir -p config transcode recordings && sudo chown 1000:1000 config transcode recordings`. If you skip this, Docker makes them as root and Tellynest can't start.
+3. Edit `compose.yaml`: change `/path/to/media` to the folder that holds your films and TV folders. If you want it to run as someone other than `1000:1000`, change `user:` and use the same numbers in step 2.
+4. Start it: `docker compose up -d`. The first time, it builds the image.
+5. Get the setup code: `docker logs tellynest` shows a line with "setup code". Only someone who can see the server's log can set it up, so nobody else on your network can claim it.
+6. Open `http://<server>:8799`. The setup takes about a minute:
    - **Your account**: the setup code, then your username and password. You're the admin.
    - **Media folders**: it looks in `/media` and suggests which folder is films, TV, and 4K. Change anything it got wrong.
    - **Radarr and Sonarr** (optional): their address and API key. With these you get posters and descriptions, "Downloading 45%" badges, and "Something's wrong" can fetch a new copy. You can add them later in **Settings > Radarr & Sonarr**.
+   - **Sportarr** (optional): see below.
    - **Done.** Films and shows appear as it finds them.
 
-On a test machine it took 8 seconds from `docker compose up` to a film playing, not counting the typing. The setup only appears while there are no accounts. Once you've made yours, it's gone.
+The setup only appears while there are no accounts. Once you've made yours, it's gone.
 
 Live TV, users, quality and backups are all in **Settings**.
+
+## Live TV
+
+In **Settings > Live TV & DVR**, open **Add a source** and type your provider's Xtream login or M3U address. An Xtream provider's TV guide comes with it. For M3U, add the guide's address under **Guides**. Set how many connections your subscription allows, there and under **Recording**.
+
+Channels arrive switched off, because providers often have thousands. Under **Channels > Groups**, turn on the ones you want. Everyone watching the same channel shares one connection.
+
+Live sport is found by channel name, and for now that means UK channels: Sky Sports, TNT Sports, Premier Sports, Eurosport and a few more. ESPN, beIN and DAZN play like any other channel, but their games aren't listed under Live sport on TV yet.
+
+Tellynest comes with no channels and no provider. You need your own subscription.
+
+## Sportarr (optional)
+
+[Sportarr](https://github.com/Sportarr/Sportarr) isn't needed: 47 popular leagues are built in, and sport shows up once you have live TV. If you do run it, type its address and API key once in **Settings > Sportarr**. That brings over all its leagues, teams, badges and coming games. **Bring it over** also copies the IPTV provider that's set up there, login and TV guide included. Tellynest only reads from Sportarr and never changes it.
+
+## What it contacts outside your house
+
+There's no account, telemetry or update check. It does fetch these:
+
+- your own IPTV provider and TV guide, if you add them
+- TheSportsDB, for coming games and sport pictures, once you have live TV or someone follows a league
+- YouTube, if you press a trailer that isn't on your server
+- pictures from wherever your guide, TheSportsDB or Sportarr keep them. Your browser loads some of these itself.
+- Google's Chromecast script, loaded by browsers that can cast
+- TMDB, if you run the optional scripts below. The connection check in Settings also sees whether TMDB answers.
+- your own Gotify, Library Doctor, Radarr, Sonarr and Sportarr, if you connect them
 
 ## Extras that run on the server
 
@@ -73,14 +113,18 @@ Keep port 8799 on your home network. For watching away, put a reverse proxy in f
 
 ## Apple TV
 
-Open `appletv/MediaBuildPlayer.xcodeproj` in Xcode. Change `playerAddress` at the top of `App.swift` to your server, pick your own team and bundle ID, and run it on the Apple TV. With a free Apple account the app needs re-signing every 7 days.
+Open `appletv/MediaBuildPlayer.xcodeproj` in Xcode. The app is behind the website: it doesn't have the sports calendar, Where to watch or the sports folders yet, and its newest code hasn't been built and tried on an Apple TV.
+
+Change `playerAddress` at the top of `App.swift` to your server, pick your own team and bundle ID, and run it on the Apple TV. With a free Apple account the app needs re-signing every 7 days.
 
 ## Tests
 
-`tools/test.sh` runs about 130 tests in a throwaway container (no media or GPU needed).
+`tools/test.sh` runs 198 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
 
 ## Licence
 
 AGPL-3.0-or-later. If you change it and let other people use it, you share your changes with them.
+
+League names, teams and badges come from Sportarr and TheSportsDB. This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 Built with help from Claude (Anthropic).

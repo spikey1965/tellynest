@@ -17,6 +17,7 @@ from . import auth, db, settings
 
 log = logging.getLogger("tellynest.media")
 WORK = os.environ.get("TELLYNEST_TRANSCODE", "/transcode")
+CARD = ("/dev/nvidiactl", "/dev/dxg")           # Linux, and Docker on Windows
 MAX_SESSIONS = int(os.environ.get("TELLYNEST_MAX_SESSIONS", "6"))
 IDLE = 60                       # seconds without a request or a heartbeat
 AHEAD_SEGS, AHEAD_BYTES = 15, 300_000_000
@@ -188,6 +189,11 @@ def pace(f, p):
     return int((f["size"] or 0) * 8 / max(p["duration"], 1) / 1000)
 
 
+def card():
+    """Is there an NVIDIA card in this container? Without one, trying it first only makes every start slower."""
+    return any(os.path.exists(x) for x in CARD)
+
+
 def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False, surround=False, burn=None):
     """engine: gpu (decode + encode on the card), nvenc (CPU decode), cpu"""
     v = p["video"]
@@ -311,7 +317,7 @@ class Session:
         if self.mode == "copy":
             return ["copy"]
         gpu_ok = v["codec"] in CUDA and not (v["codec"] == "h264" and "10" in v["pix"])
-        return (["gpu"] if gpu_ok else []) + ["nvenc", "cpu"]
+        return ((["gpu"] if gpu_ok else []) + ["nvenc"] if card() else []) + ["cpu"]
 
     def args(self, engine):
         at = self.start + 0.01 if self.mode == "copy" and self.start else self.start

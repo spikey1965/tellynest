@@ -59,7 +59,7 @@ def playlist_url():
 def use_builtin(on):
     """Switch live TV between the built-in tuner and the Tunerkit address. The Tunerkit address is kept, to go back to."""
     if on and not _tuner():
-        raise ValueError("The Live TV add-on isn't unlocked.")
+        raise ValueError("The built-in tuner isn't running.")
     d = _saved() | {"builtin": bool(on)}
     path = os.path.join(db.DATA, "livetv.json")
     with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -135,9 +135,13 @@ def parse_guide(fh, names, now):
             cid = int(m[1]) if m else None
             if cid in names:
                 a, b = when(el.get("start")), when(el.get("stop"))
-                title = (el.findtext("title") or "").strip()
+                title = NEW.sub("", (el.findtext("title") or "").strip())
                 if b > now - 3600 and a < now + GUIDE_AHEAD and title and title != names[cid]:
-                    yield cid, a, b, title, el.findtext("sub-title") or "", (el.findtext("desc") or "")[:600]
+                    icon = el.find("icon")
+                    icon = icon.get("src", "") if icon is not None else ""
+                    cats = ", ".join(dict.fromkeys((x.text or "").strip() for x in el.findall("category") if (x.text or "").strip()))[:200]
+                    yield (cid, a, b, title, el.findtext("sub-title") or "", (el.findtext("desc") or "")[:600],
+                           icon[:1000] if icon.startswith(("http://", "https://")) else "", cats)
             root.clear()
 
 
@@ -149,6 +153,11 @@ def refresh():
         try:
             with urllib.request.urlopen(url, timeout=30) as r:
                 chans = parse_m3u(r.read(20_000_000).decode("utf-8", "replace"))
+            if not chans and builtin():           # a new IPTV source: nothing has been switched on yet, which isn't a fault
+                with db.conn() as c:
+                    c.execute("DELETE FROM live_channels"); c.execute("DELETE FROM live_prog")
+                state.update(last=int(time.time()), error="No channels are switched on yet. An admin can turn them on in Settings > Live TV & DVR, under Channels.")
+                return
             if not chans:
                 raise ValueError("the channel list is empty")
             with db.conn() as c:
@@ -158,11 +167,11 @@ def refresh():
                 progs = list(parse_guide(g, {x[0]: x[3] for x in chans}, time.time()))
             with db.conn() as c:
                 c.execute("DELETE FROM live_prog")
-                c.executemany("INSERT OR IGNORE INTO live_prog VALUES(?,?,?,?,?,?)", progs)
+                c.executemany("INSERT OR IGNORE INTO live_prog(channel, start, stop, title, sub, descr, icon, cat) VALUES(?,?,?,?,?,?,?,?)", progs)
             state.update(last=int(time.time()), error=None)
             log.info("live TV: %s channels, %s programmes", len(chans), len(progs))
         except Exception as e:          # keep showing the last good list
-            state["error"] = "Tunerkit can't be reached, so this list may be out of date."
+            state["error"] = ("The channel list couldn't be updated" if builtin() else "Tunerkit can't be reached") + ", so this list may be out of date."
             log.warning("live TV refresh: %s: %s", type(e).__name__, clean(e))
 
 
@@ -173,23 +182,29 @@ def refresh_forever(stopped):
             return
 
 
+def booked(c, user):
+    """What this person has booked. Someone else's booking doesn't show, so they can press Record and share it."""
+    from . import recorder
+    return {tuple(r) for r in c.execute(f"SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording') AND {recorder.MINE}", {"u": user})}
+
+
 def channels(user):
     now = int(time.time())
     with db.conn() as c:
         favs = {r[0] for r in c.execute("SELECT channel FROM live_fav WHERE username=?", (user,))}
-        booked = {tuple(r) for r in c.execute("SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording')")}
+        bk = booked(c, user)
         guide = {}
         for r in c.execute("SELECT * FROM live_prog WHERE stop>? AND start<? ORDER BY channel, start", (now, now + 12 * 3600)):
             g = guide.setdefault(r["channel"], [])
             if len(g) < 2:
-                g.append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in booked})
+                g.append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in bk})
         out, off = [], set(settings.get("hidden", c))
         for r in c.execute("SELECT * FROM live_channels ORDER BY ord"):
             if r["id"] in off:
                 continue
             g = guide.get(r["id"], [])
             on = g[0] if g and g[0]["start"] <= now else None
-            out.append({"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "logo": r["logo"],
+            out.append({"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "logo": r["logo"], "sport": sporty(r["name"], r["grp"]),
                         "fav": r["id"] in favs, "now": on, "next": (g[1] if len(g) > 1 else None) if on else (g[0] if g else None)})
     return {"channels": out, "error": state["error"], "time": now}
 
@@ -198,6 +213,19 @@ def channels(user):
 # Only titles that start with "Live" count: the guides list repeats and old matches as "A v B" too, so that's the one reliable sign.
 SPORT_CH = re.compile(r"(?i)sky sports|tnt sport|premier sports|eurosport|^mutv$|^lfctv$")
 NOT_SPORT_CH = re.compile(r"(?i)^sky sports news|irish version|uk version")
+# 0.61: which channels "Sports only" shows in Live TV. Only for showing: what counts as a sport recording (and is deleted after a while) stays with SPORT_CH
+SPORTY = re.compile(r"(?i)\bsports?\b|sportsnet|sportv|\bespn|eurosport|\bdazn|\bbein\b|\btsn\b|\bufc\b|\bwwe\b|\baew\b|\bnfl\b|\bnba\b|\bnhl\b|\bmlb\b|motogp|\bf1\b|setanta|supersport|premier league|\befl\b|laliga|"
+                    r"bundesliga|serie a\b|\bboxing\b|\bfight\b|\bgolf\b|\btennis\b|\bcricket\b|\brugby\b|\bracing\b|\bdarts\b|\bmutv\b|\blfctv\b|\bstadium\b")
+NOT_SPORTY = re.compile(r"(?i)24/7|\bkids?\b|\bmovies?\b|\bcinema\b|\bradio\b|\bfood\b")
+
+
+def sporty(name, group=""):
+    """By its name, or because the provider's group is only for sport ("UK Sports", not "News & Sport")"""
+    if NOT_SPORTY.search(name or ""):
+        return False
+    return bool(SPORTY.search(name or "") or re.search(r"(?i)\bsports?\b", group or "") and not re.search(r"(?i)news|entertain|general|movie|kids|&|\band\b", group or ""))
+
+
 NOT_EVENT = re.compile(r"(?i)highlight|hlts|classics|reload|magazine|review|preview|rewind|replay|\bshow\b|wrap|news|insiders|fantasy|good morning|build.?up|countdown|reaction")
 KINDS = (("Darts", r"darts"), ("Cricket", r"cricket|\bodi\b|\bt20\b|\btest\b|\bbbl\b|\bipl\b|ashes"), ("NFL", r"\bnfl\b"), ("NBA", r"\bnba\b"),
          ("Ice hockey", r"\bnhl\b|\beihl\b|ice hockey"), ("Rugby", r"rugby|\burc\b|top 14|premiership rugby|six nations|super league"),
@@ -213,62 +241,141 @@ def sport_kind(text):
     return "Sport"
 
 
+NEW = re.compile(r"(?i)\s*\[new\]\s*$")          # some guides end a title with it
+
+
 def sport_title(title):
     """'Live World Darts Championship' -> 'World Darts Championship', or None when it isn't live sport"""
     m = re.match(r"(?i)live\b:?\s*(.+)", (title or "").strip())
     if not m or NOT_EVENT.search(m[1]):
         return None
-    return m[1]
+    return NEW.sub("", m[1])
+
+
+# ---------- 0.54: boxing and UFC/MMA, on any channel, live or not ----------
+FIGHT = "Boxing and UFC"
+FIGHT_CAT = re.compile(r"(?i)\bboxing\b|mixed martial arts|martial arts|\bmma\b|\bufc\b")
+FIGHT_TITLE = re.compile(r"(?i)(?<!un)\bboxing\b|fight night|\bufc\b|bellator|\bpfl\b|\bone (fight night|championship|friday fights)\b|bare knuckle|\bbkfc\b|\bmma\b|\bfight card")
+NOT_FIGHT = re.compile(r"(?i)unboxing|unfiltered|year of the fighter|road to the title|\bbjj\b|embedded|countdown|\btalk\b|podcast|news|highlight|\bhlts\b|classics|"
+                       r"preview|weigh.?ins?\b|press conference|best of|top \d+|greatest|\bshow\b|magazine|documentary|behind the|\bwwe\b|wrestling|kickboxing class|workout|fitness|"
+                       r"boxing day|\bchannel\b|\btv$|fight pass|vault|lineage|recharged|reloaded|specials|\bsale\b|food fight|light fight|ultimate fighter|flashback")
+
+
+def fight_title(title, cat=""):
+    """The fight's name when a guide entry is a boxing or UFC/MMA event, else None. 'Live' at the start is taken off."""
+    t = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "", (title or "")).strip()
+    t = re.sub(r"(?i)^live\b:?\s*", "", t).strip()
+    t = NEW.sub("", re.sub(r"^\[[^\]]*\]\s*", "", t)).strip()
+    if not t or NOT_FIGHT.search(t) or not (FIGHT_TITLE.search(t) or FIGHT_CAT.search(cat or "") and re.search(r"(?i)\bvs?\.?\b|fight|\bcard\b|\bnight\b|\d", t)):
+        return None
+    return t
+
+
+def is_live(title, sub="", descr=""):
+    return bool(re.match(r"(?i)\W*live\b", title or "") or re.match(r"(?i)\W*live\b", descr or "") or re.search(r"(?i)\blive\b", sub or ""))
+
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+def _sportarr():
+    """Upcoming Sportarr events with a picture, and league posters: written by the server's import_metadata.py (sport_events.json)."""
+    try:
+        with open(os.path.join(db.DATA, "sport_events.json")) as f:
+            d = json.load(f)
+        return [e for e in d.get("events", []) if isinstance(e, dict)], {k: v for k, v in (d.get("leagues") or {}).items() if isinstance(v, str)}
+    except (OSError, ValueError, AttributeError):
+        return [], {}
 
 
 def is_sport_channel(name):
     return bool(SPORT_CH.search(name or "")) and not NOT_SPORT_CH.search(name or "")
 
 
-def sport(user, admin=False, ahead=7 * 86400):
-    """Live sport on the channels this server shows: what's on now and coming up, one entry per event (simulcasts joined)."""
+def sport(user, admin=False, ahead=7 * 86400, follows=()):
+    """Live sport on the channels this server shows: what's on now and coming up, one entry per event (simulcasts joined).
+    0.54: boxing and UFC/MMA from any channel too (live or not, "live" says which), and a picture for every card."""
+    from . import livepics, mysports
     now = int(time.time())
     off = set(settings.get("hidden"))
+    whose = mysports.matcher(follows)
+    sa_events, sa_leagues = _sportarr()
     with db.conn() as c:
-        booked = {tuple(r) for r in c.execute("SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording')")}
+        bk = booked(c, user)
+        leagues = [(_norm(r["title"]), r["id"]) for r in c.execute("SELECT t.id, t.title FROM titles t WHERE t.kind='show' AND EXISTS(SELECT 1 FROM files f WHERE f.title_id=t.id AND f.root='sports')")]
         out = {}
         for r in c.execute("""SELECT p.*, ch.name chname, ch.logo FROM live_prog p JOIN live_channels ch ON ch.id=p.channel
-                              WHERE p.stop>? AND p.start<? AND p.title LIKE 'live%' ORDER BY p.start, ch.ord""", (now, now + ahead)):
-            name = sport_title(r["title"])
-            if not name or r["channel"] in off or not is_sport_channel(r["chname"]):
+                              WHERE p.stop>? AND p.start<? ORDER BY p.start, ch.ord""", (now, now + ahead)):
+            if r["channel"] in off:
+                continue
+            name, fight = (sport_title(r["title"]) if r["title"][:4].lower() == "live" and is_sport_channel(r["chname"]) else None), False
+            if not name or FIGHT_TITLE.search(name):
+                f = fight_title(r["title"], r["cat"])
+                name, fight = (f, True) if f else (name, False)
+            if not name:
                 continue
             # the same event on another channel, or its next part, joins up when it overlaps or follows on within 15 minutes
             e = next((x for x in out.setdefault(name.lower(), []) if x["start"] <= r["start"] <= x["stop"] + 900), None)
             if not e:
-                e = {"name": name, "sub": r["sub"] if r["sub"] != name else "", "descr": r["descr"], "kind": sport_kind(f"{name} {r['chname']}"),
-                     "start": r["start"], "stop": r["stop"], "channels": []}
+                e = {"name": name, "sub": r["sub"] if r["sub"] != name else "", "descr": r["descr"], "kind": FIGHT if fight else sport_kind(f"{name} {r['chname']}"),
+                     "start": r["start"], "stop": r["stop"], "channels": [], "fight": fight, "live": not fight or is_live(r["title"], r["sub"], r["descr"]),
+                     "pic": None, "_urls": []}
                 out[name.lower()].append(e)
+            if r["icon"]:
+                e["_urls"].append(r["icon"])
             e["stop"] = max(e["stop"], r["stop"])
             ch = next((x for x in e["channels"] if x["id"] == r["channel"]), None)
             if ch:
-                ch["stop"] = max(ch["stop"], r["stop"]); ch["rec"] = ch["rec"] or (r["channel"], r["start"]) in booked
+                ch["stop"] = max(ch["stop"], r["stop"]); ch["rec"] = ch["rec"] or (r["channel"], r["start"]) in bk
             else:
-                e["channels"].append({"id": r["channel"], "name": r["chname"], "logo": r["logo"], "start": r["start"], "stop": r["stop"], "rec": (r["channel"], r["start"]) in booked})
-        mine = "" if admin else " AND username=?"
-        done = [dict(x) for x in c.execute(f"SELECT id, title, sub, chname, start, stop, dur FROM recordings WHERE status='done'{mine} ORDER BY start DESC LIMIT 200",
-                                           () if admin else (user,))]
-    recorded = [x | {"name": sport_title(x["title"]), "kind": sport_kind(f"{x['title']} {x['chname']}")} for x in done
-                if sport_title(x["title"]) and is_sport_channel(x["chname"])][:30]
-    return {"events": sorted((e for l in out.values() for e in l), key=lambda e: e["start"]), "recorded": recorded, "time": now}
+                e["channels"].append({"id": r["channel"], "name": r["chname"], "logo": r["logo"], "start": r["start"], "stop": r["stop"], "rec": (r["channel"], r["start"]) in bk})
+        from . import recorder
+        mine = "" if admin else f" AND {recorder.MINE}"
+        done = [dict(x) for x in c.execute(f"SELECT id, title, sub, chname, start, stop, dur, status, sport, kept, kept_by, username FROM recordings WHERE status='done'{mine} ORDER BY start DESC LIMIT 200",
+                                           {"u": user})]
+        for x in done:
+            x.update(recorder._shared(c, x, user)); x.pop("kept_by")
+        events = sorted((e for l in out.values() for e in l), key=lambda e: e["start"])
+        for e in events:            # the picture: Sportarr's event, the guide's, the league's poster, the channel's logo
+            n, d = _norm(e["name"]), time.strftime("%Y-%m-%d", time.localtime(e["start"]))
+            sa = next((x.get("pic") for x in sa_events if x.get("date") == d and x.get("pic") and (_norm(x.get("name")) in n or n in _norm(x.get("name")))), None)
+            for u in filter(None, [sa, *e.pop("_urls")]):
+                pid = livepics.want(c, u, now)
+                if pid:
+                    e["pic"] = f"/api/live/pic/{pid}"
+                    break
+            if not e["pic"]:
+                lg = next((tid for t, tid in leagues if t and t in n), None)
+                lu = next((u for k, u in sa_leagues.items() if _norm(k) and _norm(k) in n), None)
+                if lg:
+                    e["pic"] = f"/api/art/{lg}/poster"
+                elif lu and (pid := livepics.want(c, lu, now)):
+                    e["pic"] = f"/api/live/pic/{pid}"
+            e["logo"] = e["channels"][0]["logo"] if e["channels"] else ""
+            e["mine"] = whose(e)            # 0.57: the leagues this person follows that it belongs to
+    recorded = []
+    for x in done:
+        name = sport_title(x["title"]) if is_sport_channel(x["chname"]) else None
+        f = fight_title(x["title"]) if not name or FIGHT_TITLE.search(name) else None
+        if name or f:
+            recorded.append(x | {"name": f or name, "kind": FIGHT if f else sport_kind(f"{x['title']} {x['chname']}"), "deletes": None if x["held"] else recorder.deletes_at(x),
+                                 "sport": bool(x["sport"])})
+    return {"events": events, "recorded": recorded[:30], "time": now}
 
 
-def grid(start=0):
+def grid(start=0, user=""):
     """Three hours of every channel's guide, from a half hour. The channels themselves come from channels()."""
     now = int(time.time())
     off = set(settings.get("hidden"))
     start = (min(max(start, now - 3 * 3600), now + 8 * 86400) if start else now) // 1800 * 1800
     stop, rows = start + 3 * 3600, {}
     with db.conn() as c:
-        booked = {tuple(r) for r in c.execute("SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording')")}
+        bk = booked(c, user)
         for r in c.execute("SELECT * FROM live_prog WHERE stop>? AND start<? ORDER BY channel, start", (start, stop)):
             if r["channel"] in off:
                 continue
-            rows.setdefault(r["channel"], []).append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in booked})
+            rows.setdefault(r["channel"], []).append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in bk})
     return {"start": start, "stop": stop, "time": now, "rows": rows}
 
 
@@ -308,7 +415,7 @@ class LiveSession(media.Session):
         self.channel, self.label, self.range = channel, channel["name"], hdr
 
     def engines(self):
-        return ["gpu", "nvenc", "cpu"]
+        return ["gpu", "nvenc", "cpu"] if media.card() else ["cpu"]
 
     def args(self, engine):
         return live_args(stream_url(self.channel["id"]), self.height, self.kbps, engine, self.dir, self.track, self.ch, self.range)
@@ -335,7 +442,7 @@ class LiveSession(media.Session):
                 raise media.CantPlay("This channel isn't broadcasting right now. Event channels only work during the event.")
             except OSError as e:
                 log.warning("Tunerkit: %s", clean(e))
-                raise media.CantPlay("Tunerkit didn't answer. Check that it's running.")
+                raise media.CantPlay("The built-in tuner didn't answer. The server's log says why." if builtin() else "Tunerkit didn't answer. Check that it's running.")
         with hold:
             try:
                 super().launch()
@@ -413,10 +520,17 @@ def sound_label(t):
     return ", ".join(filter(None, [lang[0] if lang else f"Sound {t['index'] + 1}", t["title"], "Surround 5.1" if t["ch"] > 2 else "Stereo"]))
 
 
-def start(user, cid, quality, replaces=None, limit=0, audio=None, surround=False, lang="eng", device="", hdr=False):
+def start(user, cid, quality, replaces=None, limit=0, audio=None, surround=False, lang="eng", device="", hdr=False, extra=False):
     with db.conn() as c:
         ch = c.execute("SELECT * FROM live_channels WHERE id=?", (cid,)).fetchone()
-    if not ch or not playlist_url() or cid in settings.get("hidden"):
+    if (not ch or cid in settings.get("hidden")) and extra and playlist_url():        # 0.56: an admin, from Sports search
+        from . import chansearch
+        ch = chansearch.addon_channel(cid)
+        if ch:
+            chansearch.grant(cid)
+    elif ch and cid in settings.get("hidden"):
+        ch = None
+    if not ch or not playlist_url():
         raise media.CantPlay("That channel is no longer in the list.")
     media.stop(replaces, user)
     most = settings.get("streams")

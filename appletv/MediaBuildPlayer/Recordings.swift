@@ -27,6 +27,9 @@ struct RecordingsView: View {
                 part("Recorded", l.with("done").reversed()) { r in
                     Button(r.pos > 30 ? "Resume " + clock(r.pos) : "Play") { play(r, from: r.pos > 30 ? r.pos : 0) }.buttonStyle(Pill(main: true))
                     if r.pos > 30 { Button("Start again") { play(r, from: 0) }.buttonStyle(Pill()) }
+                    if r.sport ?? false {           // server 0.55: sport recordings go after a while unless kept
+                        Button((r.kept ?? false) ? "✓ Kept" : "Keep") { keep(r) }.buttonStyle(Pill(main: r.kept ?? false))
+                    }
                     Button("Delete") { asking = Ask(question: "Delete \(r.title)? This can't be undone.", yes: "Delete", path: r.removePath, done: "Deleted.") }.buttonStyle(Pill())
                 }
                 part("Coming up", l.with("scheduled")) { r in
@@ -85,7 +88,7 @@ struct RecordingsView: View {
     @ViewBuilder private func part<Buttons: View>(_ name: String, _ rows: [Recording], @ViewBuilder buttons: @escaping (Recording) -> Buttons) -> some View {
         if !rows.isEmpty {
             heading(name)
-            ForEach(rows) { r in line(r.title + (r.sub.isEmpty ? "" : "  " + r.sub), about(r), r.error) { buttons(r) } }
+            ForEach(rows) { r in line(r.title + (r.sub.isEmpty ? "" : "  " + r.sub), about(r), r.error, tag: goesIn(r.deletes) ?? ((r.kept ?? false) ? "Kept" : nil)) { buttons(r) } }
         }
     }
 
@@ -97,10 +100,24 @@ struct RecordingsView: View {
         return l.joined(separator: ", ")
     }
 
-    private func line<Buttons: View>(_ name: String, _ about: String, _ error: String, @ViewBuilder buttons: () -> Buttons) -> some View {
+    private func keep(_ r: Recording) {
+        let on = !(r.kept ?? false)
+        Task {
+            do { try await model.api.keepRecording(r.id, on); stage.say(on ? "Kept. It won't be deleted." : "It'll be deleted with the other sport recordings.") } catch { stage.say(AppModel.why(error)) }
+            await load()
+        }
+    }
+
+    private func line<Buttons: View>(_ name: String, _ about: String, _ error: String, tag: String? = nil, @ViewBuilder buttons: () -> Buttons) -> some View {
         HStack(spacing: 22) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(name).font(.system(size: 28, weight: .semibold)).lineLimit(1)
+                HStack(spacing: 12) {
+                    Text(name).font(.system(size: 28, weight: .semibold)).lineLimit(1)
+                    if let tag {
+                        Text(tag).font(.system(size: 18, weight: .semibold)).padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(tag == "Kept" ? Look.raised : Color(red: 0.85, green: 0.35, blue: 0.3), in: Capsule())
+                    }
+                }
                 Text(about).font(.system(size: 22)).foregroundStyle(Look.quiet).lineLimit(1)
                 if !error.isEmpty { Text(error).font(.system(size: 22)).foregroundStyle(Look.amber).lineLimit(2) }
             }

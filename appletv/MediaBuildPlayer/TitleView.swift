@@ -57,6 +57,7 @@ struct TitleView: View {
     @State private var season: Int?
     @State private var reading: Detail.Review?
     @State private var asking = false
+    @State private var downloading: Badge?          // server 0.49
 
     var body: some View {
         Page {
@@ -88,6 +89,7 @@ struct TitleView: View {
         do {
             let d = try await model.api.detail(id)
             detail = d
+            downloading = (try? await model.api.downloads())?.byId[String(id)]
             if season == nil { season = d.next(model.resume(d.id))?.season ?? d.seasons.first }
         } catch { if detail == nil { problem = AppModel.why(error) } }
     }
@@ -106,6 +108,7 @@ struct TitleView: View {
             HStack(spacing: 22) {
                 SaveButton(id: d.id)
                 ListButton(id: d.id)
+                if !d.isShow { problemMenu(i).menuStyle(.button).buttonStyle(Pill()) }
                 if d.isShow {
                     Menu("Whole show") {
                         Button("Mark watched") { markAll(d, true) }
@@ -116,6 +119,24 @@ struct TitleView: View {
             }
             .confirmationDialog("Mark all of \(d.title) as unwatched?", isPresented: $asking, titleVisibility: .visible) {
                 Button("Mark unwatched", role: .destructive) { markAll(d, false) }
+            }
+            if let b = downloading {
+                Label(b.said + (b.state == "downloading" ? " (\(Int(b.pct))%)" : ""), systemImage: b.state == "downloading" ? "arrow.down.circle" : "clock")
+                    .font(.system(size: 24)).foregroundStyle(Look.amber)
+            }
+        }
+    }
+
+    /// "Something's wrong": goes to the admin, who can fix it (server 0.50)
+    private func problemMenu(_ i: Item) -> some View {
+        Menu("Something's wrong") {
+            ForEach(problemReasons, id: \.key) { r in
+                Button(r.name) {
+                    guard let f = i.files.first else { return }
+                    Task {
+                        do { try await model.api.report(file: f.id, reason: r.key); stage.say("Thanks. It's been passed on, and you'll hear when it's fixed.") } catch { stage.say(AppModel.why(error)) }
+                    }
+                }
             }
         }
     }
@@ -174,7 +195,10 @@ struct TitleView: View {
                 HStack(alignment: .center, spacing: 24) {
                     Button { play(d, i) } label: { row(i) }
                         .buttonStyle(RowLook())
-                        .contextMenu { Button(i.done ? "Mark unwatched" : "Mark watched") { mark(d, i) } }
+                        .contextMenu {
+                            Button(i.done ? "Mark unwatched" : "Mark watched") { mark(d, i) }
+                            problemMenu(i)
+                        }
                     markButton(d, i)
                 }
                 .focusSection()

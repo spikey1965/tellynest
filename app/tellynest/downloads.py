@@ -1,6 +1,6 @@
 """Download progress and "Ready to watch" notices (0.49.0).
 
-What Radarr and Sonarr are downloading comes from queue.json, written every minute by a job on the NAS (tools/queue.py),
+What Radarr and Sonarr are downloading comes from queue.json, written every minute by a job on the NAS (tools/arr_queue.py),
 so the arrs' keys never come into the player. Without that file (a fresh install) there are simply no badges.
 
 Wants: a title someone asked for (a request, or a watchlist add) that isn't in the library yet. When it arrives, they get

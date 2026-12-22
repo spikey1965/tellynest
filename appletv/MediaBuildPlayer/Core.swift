@@ -20,6 +20,7 @@ struct Library: Decodable, Sendable {
     var menu: Menu?                     // this person's own side menu order
     struct OwnList: Decodable, Identifiable, Hashable, Sendable { let id: Int; let name: String; let items: [Int] }
     var lists: [OwnList]?               // this person's own lists (server 0.43)
+    var role: String?                   // "admin" sees every channel in Sports search (server 0.56)
     static let empty = Library(titles: [], continue: [], soon: [], user: "", live: false, record: false)
 }
 
@@ -106,6 +107,9 @@ struct Recording: Decodable, Identifiable, Hashable, Sendable {
     let dur: Double
     let pos: Double
     let seen: Bool
+    var sport: Bool?                    // server 0.55: sport recordings go after a while, unless kept
+    var kept: Bool?
+    var deletes: Double?
     var removePath: String { "/api/recordings/\(id)/remove" }
     /// The player treats it like a film. The server knows recordings by a minus number, so the two never mix.
     var file: MediaFile { MediaFile(id: -id, label: "", uhd: 0) }
@@ -114,6 +118,112 @@ struct Recording: Decodable, Identifiable, Hashable, Sendable {
                items: [], cast: [], extras: [], similar: [], reviews: [], latest: [])
     }
 }
+
+/// "Deletes in 3 days", once a week or less is left. nil when it isn't going.
+func goesIn(_ at: Double?, now: Double = Date().timeIntervalSince1970) -> String? {
+    guard let at else { return nil }
+    let d = Int(((at - now) / 86400).rounded(.up))
+    return d > 7 ? nil : d <= 0 ? "Deletes today" : d == 1 ? "Deletes tomorrow" : "Deletes in \(d) days"
+}
+
+// ---------- server 0.51-0.56: live sport from the TV guide, and searching every channel ----------
+struct SportChannel: Decodable, Hashable, Sendable {
+    let id: Int
+    let name: String
+    let logo: String?
+    let start: Double?
+    let stop: Double?
+    let rec: Bool?
+}
+
+struct SportEvent: Decodable, Hashable, Identifiable, Sendable {
+    let name: String
+    let sub: String?
+    let kind: String
+    let start: Double
+    let stop: Double
+    let channels: [SportChannel]
+    let fight: Bool?
+    let live: Bool?
+    let pic: String?
+    let logo: String?
+    var id: String { "\(name)|\(Int(start))|\(channels.first?.id ?? 0)" }
+    var picture: String { pic ?? logo ?? channels.first?.logo ?? "" }
+    var booked: Bool { channels.contains { $0.rec ?? false } }
+}
+
+struct SportRecorded: Decodable, Hashable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let kind: String
+    let chname: String
+    let start: Double
+    let stop: Double
+    let sport: Bool?
+    let kept: Bool?
+    let deletes: Double?
+    let mine: Bool?
+}
+
+struct SportFeed: Decodable, Sendable {
+    let events: [SportEvent]
+    let recorded: [SportRecorded]
+}
+
+struct FoundChannel: Decodable, Hashable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let country: String
+    let quality: String
+    let mine: Bool
+    let guide: Bool
+    let logo: String
+    let start: Double?
+    let stop: Double?
+    var rec: Bool?
+    var tags: [String] { [country, quality, guide ? "" : "event channel", mine ? "" : "switched off"].filter { !$0.isEmpty } }
+}
+
+struct FoundEvent: Decodable, Hashable, Identifiable, Sendable {
+    let name: String
+    let sub: String
+    let start: Double?
+    let stop: Double?
+    let from: String
+    var channels: [FoundChannel]
+    var id: String { "\(name)|\(Int(start ?? 0))|\(channels.first?.id ?? 0)" }
+}
+
+struct FoundList: Decodable, Sendable {
+    let events: [FoundEvent]
+    let all: Bool
+    let more: Bool
+}
+
+/// A channel picked on the Sports page, in the shape Live TV plays. It may not be in this person's list (an admin's search).
+func sportChannel(id: Int, name: String, logo: String?, title: String, start: Double?, stop: Double?, booked: Bool) -> Channel {
+    let now = Date().timeIntervalSince1970
+    let p = start.flatMap { s in stop.map { Programme(start: s, stop: $0, title: title, descr: "", rec: booked) } }
+    return Channel(id: id, num: "", name: name, group: "", logo: logo ?? "", fav: false, now: p.flatMap { $0.start <= now ? $0 : nil }, next: p.flatMap { $0.start > now ? $0 : nil })
+}
+
+// ---------- server 0.49: what's downloading, and the bell ----------
+struct Badge: Decodable, Hashable, Sendable {
+    let state: String
+    let pct: Double
+    let said: String
+    let short: String
+}
+struct Downloads: Decodable, Sendable { let byId: [String: Badge] }
+struct Notice: Decodable, Identifiable, Hashable, Sendable { let id: Int; let titleId: Int?; let text: String; let at: Double; let seen: Bool }
+struct Notices: Decodable, Sendable { let items: [Notice]; let unread: Int }
+
+// ---------- server 0.52: screen time for profiles ----------
+struct ScreenState: Decodable, Sendable { let limited: Bool; let left: Int?; let reason: String? }
+
+/// "Something's wrong" (server 0.50): what can be said about a film or episode
+let problemReasons: [(key: String, name: String)] = [("noplay", "Won't play"), ("language", "Wrong language"), ("sync", "Sound out of sync"), ("picture", "Bad picture"),
+                                                     ("wrong", "Wrong film or episode"), ("subs", "Subtitles wrong or missing"), ("other", "Something else")]
 
 struct RecordingList: Decodable, Sendable {
     struct Rule: Decodable, Identifiable, Sendable { let id: Int; let title: String; let chname: String }
@@ -537,6 +647,17 @@ struct API: Sendable {
     func recordings() async throws -> RecordingList { try await decode(request("/api/recordings")) }
     func book(_ channel: Int, _ start: Double, series: Bool) async throws { _ = try await send(request("/api/recordings", ["channel": channel, "start": Int(start), "series": series])) }
     func act(_ path: String) async throws { _ = try await send(request(path, [:])) }
+    func sport() async throws -> SportFeed { try await decode(request("/api/live/sport")) }
+    func findChannels(_ q: String) async throws -> FoundList {
+        var c = URLComponents(); c.path = "/api/live/search"; c.queryItems = [URLQueryItem(name: "q", value: q)]
+        return try await decode(request(c.string ?? "/api/live/search"))
+    }
+    func keepRecording(_ id: Int, _ on: Bool) async throws { _ = try await send(request("/api/recordings/\(id)/keep", ["keep": on])) }
+    func downloads() async throws -> Downloads { try await decode(request("/api/downloads")) }
+    func notices() async throws -> Notices { try await decode(request("/api/notices")) }
+    func noticesSeen() async throws { _ = try await send(request("/api/notices/seen", [:])) }
+    func report(file: Int, reason: String) async throws { _ = try await send(request("/api/report", ["file": file, "reason": reason])) }
+    func screen() async throws -> ScreenState { try await decode(request("/api/screen")) }
     func favourite(_ channel: Int, _ on: Bool) async throws { _ = try await send(request("/api/live/\(channel)/fav", ["on": on])) }
     /// Which sound the channel sends. The answer can take a few seconds.
     func liveSound(_ sid: String) async throws -> LiveSound { try await decode(request("/api/live/\(sid)/sound")) }
@@ -766,6 +887,6 @@ final class AppModel {
 
     static func why(_ e: Error) -> String {
         if let a = e as? APIError { return a.message }
-        return "Can't reach the player. Check that the Apple TV is on your home network and the NAS is on."
+        return "Can't reach the player. Check that the Apple TV is on your home network and the server is on."
     }
 }

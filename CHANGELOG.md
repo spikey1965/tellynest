@@ -1,8 +1,22 @@
 # Changelog
 
-## Unreleased (0.53.0)
+## Unreleased (0.61.2)
 
 Not released yet.
+
+Added since 0.53.0:
+
+- Live TV is built in: your IPTV login or playlist and its guide, set up in Settings, with one shared connection per channel. No separate tuner needed.
+- My sports: each person follows their own leagues and teams, and sees only those. 47 popular leagues are built in.
+- Connect Sportarr (optional): leagues, teams, badges, coming games, and its IPTV provider.
+- A sports calendar, Where to watch with channel testing, a Sports only button in Live TV, and moving to the next channel when one fails.
+- A sports folder for each person, a Keep button, and sport recordings that clear themselves away.
+- Recordings are shared when two people record the same programme, and stay visible without live TV.
+- Search across every channel for a game, a Sports page with pictures, and a "Show me around" tour.
+- IPTV logins no longer appear in the log.
+- A plain message when a folder can't be written to, instead of a database error.
+
+## 0.53.0
 
 Added since 0.31.0:
 

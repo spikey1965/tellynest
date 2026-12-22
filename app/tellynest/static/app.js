@@ -55,7 +55,7 @@ async function api(path, body) {
   const r = await fetch("/api/" + path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
   const d = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== "login") { closePlayer(); LIB = null; loginPage(); }
-  if (!r.ok) { const e = new Error(typeof d.detail === "string" ? d.detail : "Something went wrong (" + r.status + ")."); e.data = d; throw e; }
+  if (!r.ok) { const e = new Error(typeof d.detail === "string" ? d.detail : "Something went wrong (" + r.status + ")."); e.data = d; e.status = r.status; throw e; }
   return d;
 }
 const LIBNAMES = {movies: "Films", movie4k: "Films in 4K", tv: "TV shows", tv4k: "TV shows in 4K"};       // the admin can rename them
@@ -107,7 +107,7 @@ function loginPage() {
   u.focus();
 }
 async function load() { LIB = await api("library"); applyLook(LIB.menu?.look); tileSize = {small: "s", large: "l"}[look().posters] || "m"; sideMenu(); Object.assign(LIBNAMES, LIB.names); $("#top").hidden = false; $("#livelink").hidden = !LIB.live;
-  $("#filmlink").hidden = !LIB.titles.some(t => t.kind === "film"); $("#showlink").hidden = !LIB.titles.some(t => t.kind === "show" && !t.sport); $("#sportlink").hidden = !LIB.titles.some(t => t.sport) && !LIB.live; $("#setlink").hidden = LIB.role !== "admin"; $("#reclink").hidden = !LIB.record;
+  $("#filmlink").hidden = !LIB.titles.some(t => t.kind === "film"); $("#showlink").hidden = !LIB.titles.some(t => t.kind === "show" && !t.sport); $("#sportlink").hidden = !LIB.titles.some(t => t.sport) && !LIB.live; $("#setlink").hidden = LIB.role !== "admin"; $("#reclink").hidden = !LIB.recs;
   for (const k of ["discover", "calendar"]) { const a = $(`#top nav [data-m="${k}"]`); if (a) a.hidden = kidsOnly(); }
   topRight(); dlStart(); }
 const myName = () => LIB.profile?.name || LIB.user, kidsOnly = () => LIB.profile?.limit != null;
@@ -336,7 +336,7 @@ function seasonPick(t) {
   const draw = list => box.replaceChildren(h("h2", {}, "Seasonal rows on Home"),
     h("p.mut", {}, "Found from TMDB keywords and genres. Press one to put this in it or take it out."),
     h("div.chips", {}, list.map(x => h("button", {type: "button", "aria-pressed": String(x.on), onclick: () => send({season: x.season, on: !x.on})}, x.name + (x.hand ? " (your choice)" : "")))),
-    list.some(x => x.hand) ? h("button.quiet", {type: "button", onclick: () => Promise.all(list.filter(x => x.hand).map(x => api(`title/${t.id}/season`, {season: x.season, on: null}))).then(r => draw(r.at(-1).seasons)).catch(e => toast(e.message))}, "Back to the usual rules") : null);
+    list.some(x => x.hand) ? h("button.quiet", {type: "button", onclick: () => Promise.all(list.filter(x => x.hand).map(x => api(`title/${t.id}/season`, {season: x.season, on: null}))).then(r => draw(r.at(-1).seasons)).catch(e => toast(e.message))}, "Back to the usual rules") : "");      // 0.56: was null, which showed as the word "null"
   const send = async b => { try { draw((await api(`title/${t.id}/season`, b)).seasons); } catch (e) { toast(e.message); } };
   draw(t.seasons);
   return box;
@@ -388,11 +388,14 @@ function feature(picks) {
       h("div.acts", {}, h("button.main", {onclick: () => openPlayer(t, it, f, it.pos)}, (it.pos ? "Resume" : "Play") + (show_ ? " " + epName(it) : "")), h("a.btn", {href: "#/title/" + t.id}, "More info"))), dots);
   };
   if (picks.length) open(0);
-  // moves on by itself, unless someone's looking at it, using it, watching something, or would rather nothing moved
-  const still = matchMedia("(prefers-reduced-motion: reduce)");
-  if (picks.length > 1) { const timer = setInterval(() => { if (!box.isConnected) return clearInterval(timer);
-    if (P || document.hidden || still.matches || look().calm || box.matches(":hover") || box.contains(document.activeElement)) return; open((cur + 1) % picks.length); }, 9000); }
+  turns(box, picks.length, () => open((cur + 1) % picks.length));
   return picks.length ? box : null;
+}
+// moves on by itself, unless someone's looking at it, using it, watching something, or would rather nothing moved
+function turns(box, n, next) {
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  if (n > 1) { const timer = setInterval(() => { if (!box.isConnected) return clearInterval(timer);
+    if (P || document.hidden || still.matches || look().calm || box.matches(":hover") || box.contains(document.activeElement)) return; next(); }, 9000); }
 }
 async function homeRows(recent) {
   const at = location.hash;
@@ -581,12 +584,12 @@ function niceWhen(s) {
 // Calendar: a month at a time, with what's coming each day: new episodes of your shows, films in cinemas, new series
 const CAL = {want: "all", month: null, day: null};
 async function calendarPage(want = CAL.want, month = CAL.month, day = CAL.day) {
-  const at = location.hash; let d;
-  try { d = await api("calendar"); } catch (e) { return show(h("p.empty", {}, e.message)); }
+  const at = location.hash, sport = want === "sport" && LIB.live; if (want === "sport" && !sport) want = "all"; let d, sp = null;
+  try { if (sport) { sp = await api("sports/calendar"); d = {items: sp.games.map(g => ({when: new Date(g.start * 1000).toISOString(), g, title: g.name}))}; } else d = await api("calendar"); } catch (e) { return show(h("p.empty", {}, e.message)); }
   if (location.hash !== at) return;
   const p2 = n => String(n).padStart(2, "0"), ymd = t => `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())}`;
   const local = x => ymd(new Date(x.when.length > 10 ? x.when : x.when + "T12:00"));
-  const pick = x => want === "all" || (want === "eps" ? x.kind === "episode" : want === "films" ? x.kind === "film" : x.kind === "show");
+  const pick = x => sport || want === "all" || (want === "eps" ? x.kind === "episode" : want === "films" ? x.kind === "film" : x.kind === "show");
   const days = new Map();
   for (const x of d.items.filter(pick)) { const k = local(x); days.has(k) || days.set(k, []); days.get(k).push(x); }
   const now = new Date(), first = new Date(now.getFullYear(), now.getMonth(), 1), last = [...days.keys()].sort().pop();
@@ -603,30 +606,44 @@ async function calendarPage(want = CAL.want, month = CAL.month, day = CAL.day) {
   const end = new Date(shown.getFullYear(), shown.getMonth() + 1, 0), cells = [];
   for (const t = new Date(start); t <= end || (t.getDay() + 6) % 7; t.setDate(t.getDate() + 1)) {
     const k = ymd(t), l = days.get(k) || [], other = t.getMonth() !== shown.getMonth();
-    const label = t.toLocaleDateString("en-GB", {weekday: "long", day: "numeric", month: "long"}) + (l.length ? ", " + plural(l.length, "thing") + " coming" : "");
+    const label = t.toLocaleDateString("en-GB", {weekday: "long", day: "numeric", month: "long"}) + (l.length ? ", " + plural(l.length, sport ? "game" : "thing") + " coming" : "");
     cells.push(h("button.calcell" + (other ? ".out" : "") + (k === ymd(now) ? ".today" : "") + (k === day ? ".sel" : "") + (l.length ? ".has" : ""),
       {type: "button", "aria-label": label, "aria-haspopup": l.length ? "dialog" : null, onclick: () => l.length && dayPopup(k, l)},
       h("span.num", {}, t.getDate()),
-      l.slice(0, 3).map((x, i) => h("span.calent" + (i ? "" : ".lead"), {}, h("img", {src: x.poster, alt: "", loading: "lazy"}), h("span", {}, x.title))),
+      l.slice(0, 3).map((x, i) => sport ? h("span.calent.game" + (i ? "" : ".lead"), {}, badge({name: x.g.league, badge: x.g.badge}), h("span", {}, x.title)) : h("span.calent" + (i ? "" : ".lead"), {}, h("img", {src: x.poster, alt: "", loading: "lazy"}), h("span", {}, x.title))),
       l.length > 3 ? h("span.calmore", {}, `+${l.length - 3} more`) : null));
   }
-  const tab = (k, name) => h("button" + (want === k ? ".on" : ""), {type: "button", "aria-pressed": String(want === k), onclick: () => calendarPage(k, shown, null)}, name);
+  const tab = (k, name) => h("button" + (want === k ? ".on" : ""), {type: "button", "aria-pressed": String(want === k), onclick: () => calendarPage(k, k === "sport" || sport ? null : shown, null)}, name);
+  const again = () => calendarPage(want, shown, null);
+  // 0.61: a day of games: who, when, on which channel, and Record when it's in the TV guide
+  const gameLine = (x, box) => { const g = x.g, c = g.channels[0], t = Date.now() / 1000, on = c && c.start <= t && c.stop > t;
+    return h("li.evline", {}, badge({name: g.league, badge: g.badge}), h("div", {}, h("b", {}, g.name), h("div.sub", {}, [g.league, g.timed ? hm(g.start) : "time not known yet", c ? g.channels.slice(0, 3).map(c => c.name).join(", ") + (g.channels.length > 3 ? ` and ${g.channels.length - 3} more` : "") : "not in the TV guide yet"].join("  ·  "))),
+      h("div.acts", {}, on ? h("button.main", {onclick: async () => { box.close(); await liveLoad().catch(() => {}); watchEv(g, c); }}, "Watch") : null,
+        LIB.record && c ? g.channels.some(c => c.rec) ? h("span.rec", {}, "● Booked") : h("button", {onclick: async e => { try { const r = await api("recordings", {channel: c.id, start: c.start}); c.rec = true; bookedToast(r, `${g.name} will be recorded.`); e.target.replaceWith(h("span.rec", {}, "● Booked")); } catch (x) { toast(x.message); } }}, "Record") : null,
+        h("button.quiet", {onclick: () => whereDlg({name: g.name, start: g.start, stop: g.stop, timed: g.timed, league: g.league, fight: g.fight, own: g.channels}, () => { box.close(); again(); })}, "Where to watch"))); };
   const prev = new Date(shown.getFullYear(), shown.getMonth() - 1, 1), next = new Date(shown.getFullYear(), shown.getMonth() + 1, 1);
   // a popup with everything on the day picked
   const dayPopup = (k, l) => {
     const box = h("dialog.ask.calpop", {"aria-label": niceWhen(k)}, h("div.calpophead", {}, h("h2", {}, niceWhen(k).replace(/^./, c => c.toUpperCase())),
       h("button.quiet", {type: "button", "aria-label": "Close", onclick: () => box.close()}, "✕")),
-      h("p.sub", {}, plural(l.length, "release")), h("div.grid", {}, l.map(card)));
+      h("p.sub", {}, plural(l.length, sport ? "game" : "release")));
+    box.append(sport ? h("ul.lines.gap", {}, l.map(x => gameLine(x, box))) : h("div.grid", {}, l.map(card)));
     box.addEventListener("close", () => box.remove()); box.addEventListener("click", e => { if (e.target === box || e.target.closest("a")) box.close(); });
     document.body.append(box); box.showModal();
   };
-  show(h("div.bar", {}, h("h1", {}, "Calendar")), h("div.tabs.caltabs", {}, tab("all", "Everything"), tab("eps", "My shows"), tab("films", "Films"), tab("series", "New series")),
+  show(h("div.bar", {}, h("h1", {}, "Calendar")), h("div.tabs.caltabs", {}, tab("all", "Everything"), tab("eps", "My shows"), tab("films", "Films"), tab("series", "New series"), LIB.live ? tab("sport", "Sport") : null),
+    sport ? sportCalHead(sp, () => calendarPage("sport")) : null,
     h("div.calhead", {}, h("button.quiet", {type: "button", "aria-label": "Previous month", disabled: shown <= first, onclick: () => go(prev)}, "‹"),
       h("h2", {}, shown.toLocaleDateString("en-GB", {month: "long", year: "numeric"})),
       h("button.quiet", {type: "button", "aria-label": "Next month", disabled: next > lastMonth, onclick: () => go(next)}, "›")),
     h("div.calweek", {"aria-hidden": "true"}, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(n => h("span", {}, n))),
     h("div.calgrid", {}, cells),
-    h("p.mut.calhint", {}, days.size ? "Pick a day to see everything on it." : "Nothing coming up here in the next few weeks."));
+    h("p.mut.calhint", {}, days.size ? "Pick a day to see everything on it." + (sport ? " Record appears once a game is in the TV guide, a few days before." : "") : sport ? sp.following.length ? "No games found yet for what you follow." : "" : "Nothing coming up here in the next few weeks."));
+}
+function sportCalHead(sp, after) {
+  const add = LIB.leagues ? h("button" + (sp.following.length ? ".quiet" : ".main"), {type: "button", onclick: () => leaguePicker(sp.following, null, after)}, "+ Add league") : null;
+  return h("div.lgtitle", {}, h("p.mut", {}, !sp.following.length ? "Pick the leagues or teams you like, and their games show here." : (names(sp.following.map(f => f.teams.length ? f.teams.length > 2 ? `${f.name} (${plural(f.teams.length, "team")})` : f.teams.join(" and ") : f.name)) + ".") +
+    (sp.looking.length ? ` Still getting games for ${names(sp.looking)}: look again in a few minutes.` : "")), add);
 }
 // Discover: the latest films and series, whether they're here or not. Made every morning on the NAS.
 const DISC = {at: 0, d: null};
@@ -1147,7 +1164,7 @@ const hm = t => new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minu
 const live = {list: [], error: null, group: localStorage.liveGroup || "", q: "", timer: 0};
 const liveShown = () => {
   const words = plain(live.q).split(" ");
-  return live.list.filter(c => (live.q || !live.group || (live.group === "*" ? c.fav : c.group === live.group)) &&
+  return live.list.filter(c => (live.q || !sportOnly() || c.sport) && (live.q || !live.group || (live.group === "*" ? c.fav : c.group === live.group)) &&
     (!live.q || words.every(w => plain([c.num, c.name, c.now?.title, c.next?.title].join(" ")).includes(w))));
 };
 async function liveLoad() { const d = await api("live"); live.list = d.channels; live.error = d.error; }
@@ -1171,7 +1188,7 @@ function openLive(ch, mini) {
   const inFull = !!document.fullscreenElement; closePlayer(inFull);
   const v = h("video", {playsinline: true}), note = h("div.note", {role: "status"}, "Tuning…"), name = h("b"), on = h("div.sub"), info = h("span.sub");
   const playB = h("button", {onclick: () => toggle()}, "Pause"), liveB = h("button", {onclick: () => edge()}, "Go to live"); let airB;
-  const recB = h("button", {onclick: async () => { recB.disabled = true; try { await api("recordings", {channel: ch.id, start: ch.now.start}); ch.now.rec = true; toast(`Recording ${ch.now.title} until ${hm(ch.now.stop)}.`); } catch (e) { toast(e.message); } title(); }}, "Record");
+  const recB = h("button", {onclick: async () => { recB.disabled = true; try { const r = await api("recordings", {channel: ch.id, start: ch.now.start}); ch.now.rec = true; bookedToast(r, `Recording ${ch.now.title} until ${hm(ch.now.stop)}.`); } catch (e) { toast(e.message); } title(); }}, "Record");
   const qS = h("select", {"aria-label": "Quality"}, [["auto", "Automatic"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]].filter(([a]) => a === "auto" || !LIB.most || +a <= LIB.most).map(([a, b]) => h("option", {value: a, selected: a === keep.quality}, b)));
   const audS = h("select", {"aria-label": "Sound"}), audL = h("label", {hidden: true}, h("span", {}, "Sound"), audS);
   const vol = h("input.vol", {type: "range", min: 0, max: 1, step: .05, value: localStorage.vol || 1, "aria-label": "Volume"});
@@ -1182,15 +1199,18 @@ function openLive(ch, mini) {
   box.replaceChildren(v, ui, note, big); box.hidden = false; localStorage.lastChannel = ch.id;
   const me = P = {v, live: true, sid: null, hls: null, gen: 0, beat: 0, hide: 0, quality: qS.value, ch, retries: 0, since: 0, level: keep.level || null, pace: new Pace(), audio: null, sound: "", top: 0};
   setMini(!!mini); v.volume = +vol.value;
-  const say = me.say = t => { note.textContent = t || ""; note.hidden = !t; };
+  const say = me.say = t => { note.replaceChildren(t || ""); note.hidden = !t;
+    if (t && t !== "Tuning…" && ch.alt) note.append(h("br"), h("button.main.alt", {onclick: e => { e.stopPropagation(); openLive(ch.alt()); }}, "Try another channel")); };      // 0.56: from Sports search
   airB.replaceWith(airB = airplayButton(v, me, () => start()));
   const title = () => { big.setAttribute("aria-label", `Make ${ch.name} bigger`); recB.hidden = !LIB.record || !ch.now; recB.disabled = !!ch.now?.rec; recB.textContent = ch.now?.rec ? "● Recording" : "Record"; name.textContent = `${ch.num}  ${ch.name}`; on.textContent = ch.now ? `${ch.now.title}  ${hm(ch.now.start)}–${hm(ch.now.stop)}` + (ch.next ? `   Next: ${ch.next.title}` : "") : ""; };
   title();
+  // 0.61: a game with more channels showing it: when this one doesn't work, the next is tried without asking
+  const onward = why => { if (!ch.auto || !ch.alt) return false; const n = ch.alt(); toast(`${ch.name} isn't working. Trying ${n.name}.`); openLive(n); return true; };
   async function start(old) {
     const gen = ++me.gen; if (me.hls) { me.hls.destroy(); me.hls = null; } old = old || me.sid; me.sid = null; say("Tuning…");
     let d;
     try { await stopping; d = await api(`live/${ch.id}/play`, {quality: me.level || qS.value, replaces: old || null, audio: me.audio, airplay: AIRPLAY}); }
-    catch (e) { if (gen === me.gen && P === me) { if (timesUpErr(e)) return; say(e.message); wake(true); } return; }
+    catch (e) { if (gen === me.gen && P === me) { if (timesUpErr(e)) return; if (e.status === 415 && onward()) return; say(e.message); wake(true); } return; }
     if (gen !== me.gen || P !== me) { fetch("/api/stop/" + d.sid, {method: "POST"}); return; }
     me.sid = d.sid; me.since = Date.now(); me.pace.began(); sounds(d);
     api(`live/${d.sid}/sound`).then(x => { if (P === me && me.sid === d.sid) sounds(x); }).catch(() => {});
@@ -1219,7 +1239,7 @@ function openLive(ch, mini) {
   function again() {                 // the stream broke: tune in again, but give up if it keeps breaking
     if (P !== me) return;
     if (Date.now() - me.since > 60000) me.retries = 0;
-    if (++me.retries > 3) { say("This channel keeps dropping out. Try another one."); wake(true); if (me.sid) fetch("/api/stop/" + me.sid, {method: "POST"}); me.sid = null; return; }
+    if (++me.retries > 3) { if (onward()) return; say("This channel keeps dropping out. Try another one."); wake(true); if (me.sid) fetch("/api/stop/" + me.sid, {method: "POST"}); me.sid = null; return; }
     start();
   }
   const end = () => me.hls ? me.hls.liveSyncPosition : v.seekable.length ? v.seekable.end(v.seekable.length - 1) - 4 : null;
@@ -1259,6 +1279,7 @@ function openLive(ch, mini) {
 }
 
 // ---------- TV guide: the same grid as Tunerkit ----------
+const sportOnly = () => localStorage.liveSport === "1" && live.list.some(c => c.sport);        // 0.61: Live TV without everything that isn't sport
 const tvg = {start: 0, run: 0, all: false, d: null, timer: 0, scroll: 0};
 async function gridPage(quiet) {
   clearInterval(tvg.timer); const run = ++tvg.run;
@@ -1269,7 +1290,7 @@ async function gridPage(quiet) {
   const go = t => { tvg.start = t; gridPage(); }, at = (days, hour) => { const x = new Date(); x.setDate(x.getDate() + days); if (hour != null) x.setHours(hour, 0, 0, 0); return Math.floor(x / 1000); };
   const listed = c => c.now || c.next || d.rows[c.id], groups = [...new Set(live.list.map(c => c.group))];
   if (live.group && live.group !== "*" && !groups.includes(live.group)) live.group = "";
-  const inGroup = live.list.filter(c => !live.group || (live.group === "*" ? c.fav : c.group === live.group)), normal = inGroup.filter(c => tvg.all || listed(c)), off = inGroup.filter(c => !listed(c)).length;
+  const only = sportOnly(), inGroup = live.list.filter(c => !only || c.sport).filter(c => !live.group || (live.group === "*" ? c.fav : c.group === live.group)), normal = inGroup.filter(c => tvg.all || listed(c)), off = inGroup.filter(c => !listed(c)).length;
   const pick = (g, name) => h("button.pill", {"aria-pressed": String(live.group === g), onclick: () => { live.q = ""; live.group = localStorage.liveGroup = g; tvg.scroll = 0; gridPage(); }}, name);
   const press = (c, p) => { const t = Date.now() / 1000; if (p.start <= t && t < p.stop) { openLive(c); return; } showDialog(c, p); };
   const showDialog = (c, p) => {
@@ -1291,7 +1312,7 @@ async function gridPage(quiet) {
   const marks = []; for (let t = d.start; t < d.stop; t += 1800) marks.push(put(h("span", {}, hm(t)), pc(t)));
   const head = h("div.gridrow.gridhead", {}, h("div.gridch"), h("div.gridline", {}, marks)), grid = h("div.tvg", {tabindex: "-1"}), none = h("p.empty");
   const fill = () => { const rows = live.q ? liveShown() : normal; grid.replaceChildren(head, ...rows.map(line)); grid.hidden = !rows.length; none.hidden = !!rows.length;
-    none.textContent = live.q ? "No channel or programme matches." : live.group === "*" ? "No favourites yet. Press ☆ next to a channel to add it." : "None of these channels has a guide."; };
+    none.textContent = live.q ? "No channel or programme matches." : live.group === "*" ? "No favourites yet. Press ☆ next to a channel to add it." : only ? "No sports channels in this group." : "None of these channels has a guide."; };
   fill(); grid.onscroll = () => { grid.classList.toggle("scrolled", grid.scrollTop > 0); if (!live.q) tvg.scroll = grid.scrollTop; };
   const find = h("input", {type: "search", placeholder: "Channel or programme", "aria-label": "Find a channel or programme", value: live.q, oninput: () => { live.q = find.value.trim(); fill(); }});
   // the corner: what's playing, else the last channel watched
@@ -1302,7 +1323,7 @@ async function gridPage(quiet) {
     h("div.sub", {}, cur.name + (pn ? `  ·  ${hm(pn.start)}–${hm(pn.stop)}  ·  ${Math.max(1, Math.round((pn.stop - now) / 60))} min left` : "")), pn?.descr ? h("p", {}, pn.descr) : null, h("button", {onclick: () => { closePlayer(); gridPage(); }, "aria-label": "Stop " + cur.name}, "Stop")) : null;
   const ago = Math.floor(now / 1800) * 1800;
   show(h("div.livetop" + (P ? ".playing" : ""), {}, h("div.livebits", {}, h("div.bar", {}, h("h1", {}, "Live TV"), find),
-    playing, h("div.pills", {role: "group", "aria-label": "Channel group"}, pick("", "All channels"), groups.map(g => pick(g, g)), pick("*", "★ Favourites"), off ? h("button.pill", {onclick: () => { tvg.all = !tvg.all; gridPage(); }}, tvg.all ? "Hide channels without a guide" : `Show ${off} without a guide`) : null),
+    playing, h("div.pills", {role: "group", "aria-label": "Channel group"}, pick("", "All channels"), live.list.some(c => c.sport) ? h("button.pill.sportonly", {"aria-pressed": String(only), onclick: () => { live.q = ""; localStorage.liveSport = only ? "" : "1"; if (!only) live.group = localStorage.liveGroup = ""; tvg.scroll = 0; gridPage(); }}, "Sports only") : null, groups.map(g => pick(g, g)), pick("*", "★ Favourites"), off ? h("button.pill", {onclick: () => { tvg.all = !tvg.all; gridPage(); }}, tvg.all ? "Hide channels without a guide" : `Show ${off} without a guide`) : null),
     h("div.when", {}, h("button", {disabled: d.start <= ago - 7200, onclick: () => go(d.start - 7200)}, "◀ Earlier"), h("button", {onclick: () => { tvg.scroll = 0; go(0); }}, "Now"), h("button", {onclick: () => go(Math.max(at(0, 19), Math.floor(now)))}, "Tonight"), h("button", {onclick: () => go(at(1))}, "Tomorrow"), h("button", {onclick: () => go(d.start + 7200)}, "Later ▶"), h("b", {}, `${day(d.start)} ${hm(d.start)}`))), corner),
     live.error ? h("p.mut", {}, live.error) : null,
     grid, none,
@@ -1318,7 +1339,7 @@ async function guidePage(id) {
   try { d = await api(`live/${id}/guide`); } catch (e) { if (LIB) show(h("p.empty", {}, e.message)); return; }
   if (location.hash !== "#/guide/" + id) return;
   const out = []; let last;
-  const book = async (p, series) => { try { await api("recordings", {channel: +id, start: p.start, series}); toast(series ? `Every new ${p.title} on ${d.channel.name} will be recorded.` : `${p.title} will be recorded.`); guidePage(id); } catch (e) { toast(e.message); } };
+  const book = async (p, series) => { try { const r = await api("recordings", {channel: +id, start: p.start, series}); bookedToast(r, series ? `Every new ${p.title} on ${d.channel.name} will be recorded.` : `${p.title} will be recorded.`); guidePage(id); } catch (e) { toast(e.message); } };
   for (const p of d.programmes) {
     if (day(p.start) !== last) { last = day(p.start); out.push(h("h2", {}, last)); }
     out.push(h("div.slot", {}, h("span.num", {}, hm(p.start)), h("div", {}, h("b", {}, p.title), p.sub ? h("span.sub", {}, "  " + p.sub) : null, p.descr ? h("p", {}, p.descr) : null),
@@ -1328,23 +1349,33 @@ async function guidePage(id) {
 }
 const gb = n => n >= 1e12 ? (n / 1e12).toFixed(1) + " TB" : n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.round(n / 1e6) + " MB";
 let recTimer;
+// 0.55: sport recordings go after a while: a badge once a week is left, and Keep to hold on to one
+const goesIn = at => { if (!at) return null; const d = Math.ceil((at - Date.now() / 1000) / 86400); return d > 7 ? null : d <= 0 ? "Deletes today" : d === 1 ? "Deletes tomorrow" : `Deletes in ${d} days`; };
+// 0.59: two people recording the same programme share one recording
+const names = l => l.length > 1 ? l.slice(0, -1).join(", ") + " and " + l.at(-1) : l[0] || "", sharedWith = r => r.mine && r.with?.length ? "shared with " + names(r.with) : "";
+const bookedToast = (r, msg) => toast(r?.shared ? `${r.shared} is recording this too, so you'll share it.` : msg), goneToast = (r, msg) => toast(r?.still?.length ? `Taken off your list. ${names(r.still)} still ${r.still.length > 1 ? "have" : "has"} it.` : msg);
+const goesTag = r => { const t = goesIn(r.deletes); return t ? h("span.tag.goes", {}, t) : r.kept ? h("span.tag.kept", {}, "Kept") : r.held ? h("span.tag.kept", {}, "Kept by " + (r.with?.length === 1 ? r.with[0] : "someone else")) : null; };
+function keepBtn(r, after) {
+  if (!r.sport) return null;
+  return h("button" + (r.kept ? ".on" : ""), {"aria-pressed": String(!!r.kept), onclick: async () => { try { await api(`recordings/${r.id}/keep`, {keep: !r.kept}); toast(r.kept ? "It'll be deleted with the other sport recordings." : r.status === "scheduled" || r.status === "recording" ? "It'll be kept once it's recorded." : "Kept. It won't be deleted."); } catch (e) { toast(e.message); } after(); }}, r.kept ? "✓ Kept" : "Keep");
+}
 async function recordingsPage() {
   clearTimeout(recTimer);
   let d;
   try { d = await api("recordings"); } catch (e) { if (LIB) show(h("p.empty", {}, e.message)); return; }
   if (location.hash !== "#/recordings" || P) return;
-  const act = async (path, msg) => { try { await api(path, {}); toast(msg); setTimeout(recordingsPage, 400); } catch (e) { toast(e.message); } };
-  const by = s => d.items.filter(i => i.status === s), line = (r, ...right) => h("li", {}, h("div", {}, h("b", {}, r.title), r.sub ? h("span.sub", {}, "  " + r.sub) : null,
-    h("div.sub", {}, `${r.chname}, ${day(r.start)} ${hm(r.start)}–${hm(r.stop)}` + (r.dur ? `, ${Math.round(r.dur / 60)} min, ${gb(r.size)}` : "") + (r.seen ? ", watched" : "") + (LIB.role === "admin" && r.username !== LIB.user ? `, by ${r.username}` : "")),
+  const act = async (path, msg) => { try { goneToast(await api(path, {}), msg); setTimeout(recordingsPage, 400); } catch (e) { toast(e.message); } };
+  const by = s => d.items.filter(i => i.status === s), line = (r, ...right) => h("li", {}, h("div", {}, h("b", {}, r.title), goesTag(r), r.sub ? h("span.sub", {}, "  " + r.sub) : null,
+    h("div.sub", {}, `${r.chname}, ${day(r.start)} ${hm(r.start)}–${hm(r.stop)}` + (r.dur ? `, ${Math.round(r.dur / 60)} min, ${gb(r.size)}` : "") + (r.seen ? ", watched" : "") + (sharedWith(r) ? ", " + sharedWith(r) : LIB.role === "admin" && !r.mine ? `, by ${names([r.username, ...(r.with || [])])}` : "")),
     r.error ? h("div.sub.warn", {}, r.error) : null), h("div.acts", {}, right));
   const part = (name, rows) => rows.length ? [h("h2", {}, name), h("ul.lines", {}, rows)] : [];
   const play = (r, pos) => { const f = {id: -r.id}, it = {season: 0, ep: 0, files: [f]}; openPlayer({title: r.title, year: r.chname, kind: "film", items: [it]}, it, f, pos); };
-  const secs = [part("Recording now", by("recording").map(r => line(r, sure("Stop", "Press again to stop", () => act(`recordings/${r.id}/remove`, "Stopped. What was recorded is being saved."))))),
-    part("Recorded", by("done").reverse().map(r => line(r, h("button.main", {onclick: () => play(r, r.pos)}, r.pos ? "Resume " + clock(r.pos) : "Play"), r.pos ? h("button", {onclick: () => play(r, 0)}, "Start again") : null, sure("Delete", "Press again to delete", () => act(`recordings/${r.id}/remove`, "Deleted."))))),
-    part("Coming up", by("scheduled").map(r => line(r, h("button.quiet", {onclick: () => act(`recordings/${r.id}/remove`, "Cancelled.")}, "Cancel")))),
+  const secs = [part("Recording now", by("recording").map(r => line(r, keepBtn(r, recordingsPage), sure(sharedWith(r) ? "Leave" : "Stop", sharedWith(r) ? "Press again to leave it" : "Press again to stop", () => act(`recordings/${r.id}/remove`, "Stopped. What was recorded is being saved."))))),
+    part("Recorded", by("done").reverse().map(r => line(r, h("button.main", {onclick: () => play(r, r.pos)}, r.pos ? "Resume " + clock(r.pos) : "Play"), r.pos ? h("button", {onclick: () => play(r, 0)}, "Start again") : null, keepBtn(r, recordingsPage), sure("Delete", "Press again to delete", () => act(`recordings/${r.id}/remove`, "Deleted."))))),
+    part("Coming up", by("scheduled").map(r => line(r, keepBtn(r, recordingsPage), h("button.quiet", {onclick: () => act(`recordings/${r.id}/remove`, "Cancelled.")}, "Cancel")))),
     part("Series", d.rules.map(r => h("li", {}, h("div", {}, h("b", {}, r.title), h("div.sub", {}, r.chname)), sure("Stop recording series", "Press again to stop it", () => act(`rules/${r.id}/remove`, "That series won't be recorded any more."))))),
     part("Didn't work", by("failed").reverse().map(r => line(r, h("button.quiet", {onclick: () => act(`recordings/${r.id}/remove`, "Removed.")}, "Remove"))))].flat();
-  show(h("div.bar", {}, h("h1", {}, "Recordings"), h("span.mut", {}, gb(d.free) + " free")), secs.length ? secs : h("p.empty", {}, "Nothing recorded yet. Press Record while watching a channel, or pick a later programme in Live TV."));
+  show(h("div.bar", {}, h("h1", {}, "Recordings"), LIB.record ? h("span.mut", {}, gb(d.free) + " free") : null), secs.length ? secs : h("p.empty", {}, "Nothing recorded yet. Press Record while watching a channel, or pick a later programme in Live TV."));
   recTimer = setTimeout(() => { if (location.hash === "#/recordings" && !P && LIB && !document.hidden && !document.querySelector("[data-sure]")) recordingsPage(); }, by("recording").length ? 10000 : 60000);
 }
 
@@ -1380,7 +1411,7 @@ async function invitePage(token) {
   f.className = "login"; show(f); u.focus();
 }
 // ---------- 0.53: first-run setup (a new install only) and Radarr/Sonarr connections ----------
-const steps = n => h("ol.steps", {"aria-label": "Setup steps"}, ["Your account", "Media folders", "Radarr & Sonarr", "Done"].map((t, i) => h("li", {class: i === n ? "on" : i < n ? "done" : "", "aria-current": i === n ? "step" : null}, t)));
+const steps = n => h("ol.steps", {"aria-label": "Setup steps"}, ["Your account", "Media folders", "Your apps", "Done"].map((t, i) => h("li", {class: i === n ? "on" : i < n ? "done" : "", "aria-current": i === n ? "step" : null}, t)));
 function setupPage() {
   closePlayer(); $("#top").hidden = true;
   const code = h("input", {autocomplete: "off", autocapitalize: "characters", spellcheck: "false", maxlength: 12, placeholder: "ABCD-EFGH", required: true});
@@ -1410,8 +1441,35 @@ async function setupFolders() {
   const f = form(kids, "Next", async () => { await api("setup/folders", {pick: Object.fromEntries(sel.map(([k, s]) => [k, s.value]))}); setupArrs(); });
   f.className = "login setup"; f.append(again); show(f);
 }
+// 0.61: Sportarr: its address and key once, then the leagues come over by themselves and its IPTV provider can be added
+async function sportarrPart(after, wizard) {
+  const d = await api("settings/sportarr"), head = h("h2", {}, wizard ? "Sportarr" : "Connect Sportarr");
+  if (d.host) return [head, h("p.mut", {}, "This server's own jobs bring over Sportarr's leagues and teams here, so there's nothing to set.")];
+  const url = h("input", {value: d.url, placeholder: "http://192.168.1.20:1867", autocomplete: "off", spellcheck: "false", "aria-label": "Sportarr address"});
+  const key = h("input", {type: "password", autocomplete: "off", placeholder: d.key ? "Kept (leave empty to keep it)" : "API key", "aria-label": "Sportarr API key"}), said = h("span.sub", {"aria-live": "polite"});
+  const test = h("button", {type: "button", onclick: async () => { said.textContent = "Trying…"; test.disabled = true;
+    try { const r = await api("settings/sportarr/test", {url: url.value.trim(), key: key.value.trim()}); said.textContent = (r.ok ? "✓ " : "✗ ") + r.said; } catch (e) { said.textContent = "✗ " + e.message; } test.disabled = false; }}, "Test");
+  const f = form([field("Address", url), field("API key", key), h("div.acts", {}, test, said)], d.key ? "Save" : "Connect", async () => {
+    const r = await api("settings/sportarr", {url: url.value.trim(), key: key.value.trim()}); await load(); if (wizard) $("#top").hidden = true; toast(r.error || (r.key ? `Connected. ${r.leagues.toLocaleString()} leagues brought over.` : "Disconnected.")); after(); });
+  const out = [head, h("p.mut", {}, "Optional. Type its address and API key once (in Sportarr: Settings > General). Tellynest then uses its leagues, teams and badges, and the games it knows are coming. It only looks: nothing is added or downloaded in Sportarr. Without it, the popular leagues are built in."), f];
+  if (d.key) {
+    out.push(h("p.sub", {}, `${d.leagues.toLocaleString()} leagues` + (d.at ? `, updated ${ago(d.at)}` : "") + "."), ...(d.error ? [h("p.warn", {}, d.error)] : []));
+    const tv = h("div", {"aria-live": "polite"}, h("p.mut", {}, "Looking…"));
+    out.push(h("h2", {}, "Its IPTV"), h("p.mut", {}, "Bring over the IPTV provider that's set up in Sportarr, login included, so you don't type it again."), tv);
+    if (!wizard) out.push(sure("Disconnect Sportarr", "Press again to disconnect", async () => { try { await api("settings/sportarr", {url: "", key: ""}); toast("Disconnected."); } catch (e) { toast(e.message); } after(); }));
+    api("settings/sportarr/iptv").then(l => tv.replaceChildren(l.length ? h("ul.lines", {}, l.map(s => h("li", {}, h("div", {}, h("b", {}, s.name), h("div.sub", {}, [s.kind === "xtream" ? "Xtream" : "M3U", s.server, s.max ? plural(s.max, "connection") : null].filter(Boolean).join("  ·  "))),
+      h("div.acts", {}, s.have ? h("span.sub", {}, "✓ Already in Tellynest") : h("button.main", {onclick: async e => { const b = e.target; b.disabled = true; b.textContent = "Checking the login…";
+        try { const r = await api("settings/sportarr/iptv", {id: s.id}); if (r.on) { await load(); if (wizard) $("#top").hidden = true; } toast(`${r.name} added${r.guides ? ", with its TV guide" : ""}. In a minute or two its channels are in Settings > Live TV & DVR, switched off: turn on the ones you want.`); after(); } catch (x) { toast(x.message); b.disabled = false; b.textContent = "Bring it over"; } }}, "Bring it over")))))
+      : h("p.mut", {}, "Sportarr has no IPTV provider set up."))).catch(e => tv.replaceChildren(h("p.mut", {}, e.message)));
+    if (wizard) out.push(h("div.acts", {}, h("button.main", {type: "button", onclick: setupDone}, "Next")));
+  }
+  return out;
+}
+async function setupSportarr() {
+  show(h("div.login.setup", {}, h("h1", {}, "Sportarr"), steps(2), await sportarrPart(setupSportarr, true), h("button", {onclick: setupDone}, "Skip this")));
+}
 async function setupArrs() {
-  const done = () => setupDone();
+  const done = () => setupSportarr();
   const part = await arrsPart(done, true);
   show(h("div.login.setup", {}, h("h1", {}, "Radarr and Sonarr"), steps(2), part, h("button", {onclick: done}, "Skip this")));
 }
@@ -1522,40 +1580,309 @@ const MENUNAMES = {night: "Movie night", home: "Home", discover: "Discover", cal
 // ---------- 0.51: live sport from the TV guide, on the Sports page and the home page ----------
 // the channel showing it right now (an event can move from one channel to another), else the first
 const evCh = e => { const t = Date.now() / 1000; return e.channels.find(c => c.start <= t && c.stop > t) || e.channels[0]; };
+// an event's channels, one after another: the first that works is watched
+const watchEv = (e, first) => { const t = Date.now() / 1000, on = e.channels.filter(c => c.start <= t && c.stop > t && c.id !== first.id).map(c => live.list.find(x => x.id === c.id)).filter(Boolean);
+  const go = (x, rest) => ({...x, auto: true, ...(rest.length ? {alt: () => go(rest[0], rest.slice(1))} : {})}), c = live.list.find(x => x.id === first.id); if (c) openLive(go(c, on)); else toast("That channel isn't in your list."); };
 const watchCh = id => { const c = live.list.find(x => x.id === id); if (c) openLive(c); else toast("That channel isn't in your list."); };
 function sportRow(d) {
+  // 0.60.2: someone who follows sports always has the row: what's on now, then their next games, even days away
+  if (d?.following?.length && d.banner?.length) {
+    const now = Date.now() / 1000, on = e => e.start <= now && e.stop > now, rank = e => on(e) ? e.live ? 0 : 1 : e.start ? 2 : 3;
+    const l = [...d.banner].sort((a, b) => rank(a) - rank(b) || a.start - b.start);
+    return slider("Your sports", l.map(e => { const o = on(e), ch = e.channels.length ? evCh(e) : null, when = !e.start ? "Nothing in the TV guide yet" : o ? (e.live ? "Live now" : "On now") + ", until " + hm(e.stop) : day(e.start) + (e.timed ? ", " + hm(e.start) : "");
+      return wideCard(`${e.title}, ${when}${ch ? " on " + ch.name : ""}`, e.pic ? h("img", {src: e.pic, alt: "", loading: "lazy"}) : e.badge ? h("img.logo", {src: e.badge, alt: "", loading: "lazy", referrerpolicy: "no-referrer"}) : null, e.pic || e.badge ? "" : e.league,
+        e.title, [when, ch?.name || (e.league === e.title ? null : e.league)].filter(Boolean).join("  ·  "), o ? Math.min(100, 100 * (now - e.start) / (e.stop - e.start)) : null, () => o && ch ? watchCh(ch.id) : location.hash = "#/sports"); }), {wide: true, all: "#/sports"});
+  }
   const t = Date.now() / 1000, end = new Date().setHours(23, 59, 59, 0) / 1000, until = Math.max(end, t + 6 * 3600);
-  const l = (d?.events || []).filter(e => e.stop > t && e.start < until).slice(0, 20);
+  const l = (d?.events || []).filter(e => e.live && e.stop > t && e.start < until && wantsSport(d, e)).slice(0, 20);       // only what this person wants; replays of fights stay on the Sports page
   return l.length ? slider("Live sport today", l.map(e => { const on = e.start <= t, ch = evCh(e);
-    return wideCard(`${e.name}, ${on ? "on now" : "at " + hm(e.start)} on ${ch.name}`, ch.logo ? h("img.logo", {src: ch.logo, alt: "", loading: "lazy", referrerpolicy: "no-referrer"}) : null, ch.logo ? "" : ch.name,
+    return wideCard(`${e.name}, ${on ? "on now" : "at " + hm(e.start)} on ${ch.name}`, e.pic ? h("img", {src: e.pic, alt: "", loading: "lazy"}) : ch.logo ? h("img.logo", {src: ch.logo, alt: "", loading: "lazy", referrerpolicy: "no-referrer"}) : null, e.pic || ch.logo ? "" : ch.name,
       e.name, `${e.kind}  ·  ${on ? "on now, until " + hm(e.stop) : hm(e.start)}  ·  ${ch.name}`, on ? Math.min(100, 100 * (t - e.start) / (e.stop - e.start)) : null,
       () => on ? watchCh(ch.id) : location.hash = "#/sports"); }), {wide: true, all: "#/sports"}) : null;
 }
 let sportKind = "";
+// 0.58: each account's sports folder: how full it is, and what's in it
+const fullness = f => f.limit ? Math.min(100, 100 * f.used / f.limit) : 0, folderCls = f => !f.limit ? "" : f.used + f.booked >= f.limit * .98 ? ".full" : f.used + f.booked >= f.limit * .8 ? ".near" : "";
+const folderBar = f => f.limit ? h("div.fmeter" + folderCls(f), {role: "meter", "aria-label": "Sports folder", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(fullness(f))}, h("i", {"width%": fullness(f)}), h("i.bk", {"width%": Math.min(100 - fullness(f), 100 * f.booked / f.limit)})) : null;
+const folderText = f => f.limit ? `${f.used ? gb(f.used) : "0 GB"} of ${gb(f.limit).replace(".0 ", " ")} used` : `${gb(f.used)} used, no limit`;
+let folderOpen = false;
+// 0.60: "Show me around": a walk through the pages, pointing at one thing at a time. Steps for things this person hasn't got are left out
+const inMenu = m => { const a = $(`#top nav a[data-m="${m}"]`); return !!a && !a.hidden && a.offsetParent !== null; };
+const TOUR = [
+  {title: "Welcome to Tellynest", text: "Here's a quick look round. Press Next to go on, or Stop at any time."},
+  {go: "#/", at: "#top nav", title: "The menu", text: "Everything is in here: films, TV shows, sports, live TV and your recordings."},
+  {at: "#search", title: "Search", text: "Type a film, a show or an actor's name to find it."},
+  {at: ".feat", title: "What's new", text: "The latest films and episodes. Press Play to start one, or More info to read about it."},
+  {if: () => inMenu("discover"), go: "#/discover", at: "#page .row .tile, #page .tile", title: "Discover", text: () => "Popular films and series, including ones that aren't here yet." + (LIB.role === "admin" || LIB.menu ? " Open one to see if you can ask for it." : "")},
+  {if: () => LIB.leagues && inMenu("sports"), go: "#/sports", at: ".lgtitle", title: "Pick your sports", text: "Press + Add league and choose the leagues or teams you like. After that, this page only shows those."},
+  {if: () => LIB.live && inMenu("sports"), go: "#/sports", at: ".sfeat", title: "Your games", text: "What's on now and coming up for the sports you picked, with buttons to watch or record."},
+  {if: () => LIB.record && inMenu("sports"), at: ".sfolder", title: "Your sports folder", text: "Sport you record is kept here. The bar shows how full it is. When it's full, delete something to make room."},
+  {if: () => LIB.leagues && inMenu("sports"), at: ".calbtn", title: "Your calendar", text: "A month view of the games coming up for the teams and leagues you picked."},
+  {if: () => LIB.live && inMenu("live"), go: "#/live", at: "#page .cell", title: "Live TV", text: () => "The TV guide. Press a programme that's on now to watch it" + (LIB.record ? ", or a later one to record it." : ".")},
+  {if: () => LIB.recs && inMenu("recordings"), go: "#/recordings", at: "#page h1", title: "Recordings", text: "Everything you've recorded or booked. If someone else records the same programme, you share it and the file is only saved once."},
+  {at: "#bell", title: "Notices", text: "A dot here means there's news, such as something you asked for being ready."},
+  {at: "#me", title: "You", text: "Your profile, your own settings, and signing out."},
+  {go: "#/", at: "#tour", title: "That's it", text: "Press this button whenever you want to look round again."}];
+let touring = null;
+const tourKey = () => "tour:" + LIB.user;
+function tour() {
+  touring?.end();
+  const steps = TOUR.filter(s => !s.if || s.if()), hole = h("div.tourhole", {"aria-hidden": "true"}), box = h("div.tourbox", {role: "dialog", "aria-label": "Show me around", tabindex: "-1"}), root = h("div.tour", {}, hole, box), by = document.activeElement;
+  let n = -1, el = null, run = 0, alive = true;
+  try { localStorage.setItem(tourKey(), "1"); } catch {}
+  const place = () => { if (!alive) return; requestAnimationFrame(place);
+    if (el && !el.isConnected) el = document.querySelector(steps[n].at);
+    const r = el?.getBoundingClientRect(), W = innerWidth, H = innerHeight, bw = box.offsetWidth, bh = box.offsetHeight;
+    if (!r || !r.width) { hole.style.cssText = `left:${W / 2}px;top:${H / 2}px;width:0;height:0;border:0`; box.style.left = (W - bw) / 2 + "px"; box.style.top = (H - bh) / 2 + "px"; return; }
+    const x = Math.max(4, r.left - 6), y = Math.max(4, r.top - 6), x2 = Math.min(W - 4, r.right + 6), y2 = Math.min(H - 4, r.bottom + 6);
+    hole.style.cssText = `left:${x}px;top:${y}px;width:${Math.max(0, x2 - x)}px;height:${Math.max(0, y2 - y)}px`;
+    let left = Math.min(Math.max(12, x), W - bw - 12), top = y2 + 12;
+    if (top + bh > H - 12) top = y - bh - 12;                          // no room under it: above, else beside, else over its lower part
+    if (top < 12) { top = Math.max(12, Math.min(y + 12, H - bh - 12)); if (x2 + bw + 24 < W) left = x2 + 12; else if (x - bw - 12 > 12) left = x - bw - 12; else top = H - bh - 12; }
+    box.style.left = left + "px"; box.style.top = top + "px"; };
+  const step = async (to, dir) => {
+    const mine = ++run;
+    for (;; to += dir) {
+      if (to < 0) return; if (to >= steps.length) return end();
+      const s = steps[to], page = [...steps.slice(0, to + 1)].reverse().find(x => x.go)?.go;
+      if (page && (location.hash || "#/") !== page) location.hash = page;
+      let f = null;
+      for (let i = 0; s.at && i < 40; i++) {                        // the page may still be loading
+        f = [...document.querySelectorAll(s.at)].find(x => x.getClientRects().length);
+        if (f || i > 12 && $("#page")?.children.length) break;
+        await new Promise(r => setTimeout(r, 100)); if (mine !== run || !alive) return; }
+      if (s.at && !f) continue;                                      // not on this person's page
+      n = to; el = f; f?.scrollIntoView({block: "center"}); break; }
+    const s = steps[n], last = n === steps.length - 1;
+    const next = h("button.main", {type: "button", onclick: () => { if (last) return end(); next.disabled = true; step(n + 1, 1); }}, last ? "Done" : n ? "Next" : "Show me");
+    box.replaceChildren(h("div.sub", {}, `${n + 1} of ${steps.length}`), h("h2", {}, s.title), h("p", {"aria-live": "polite"}, typeof s.text === "function" ? s.text() : s.text),
+      h("div.acts", {}, next, ...(n ? [h("button", {type: "button", onclick: () => step(n - 1, -1)}, "Back")] : []), ...(last ? [] : [h("button.quiet", {type: "button", onclick: () => end()}, "Stop")])));
+    next.focus({preventScroll: true}); };
+  const key = e => { if (e.key === "Escape") { e.stopPropagation(); end(); } else if (e.key === "Tab") {         // the keyboard stays in the box
+    const b = [...box.querySelectorAll("button")], i = b.indexOf(document.activeElement); e.preventDefault(); b[(i + (e.shiftKey ? -1 : 1) + b.length) % b.length]?.focus(); } };
+  const end = () => { if (!alive) return; alive = false; touring = null; root.remove(); document.removeEventListener("keydown", key, true); if (by?.isConnected) by.focus?.({preventScroll: true}); };
+  touring = {end}; document.addEventListener("keydown", key, true); document.body.append(root); place(); step(0, 1);
+}
+function tourBtn() {
+  if ($("#tour")) return;
+  $("#setlink").before(h("button.cbtn", {id: "tour", type: "button", "aria-label": "Show me around", title: "Show me around", onclick: tour}, "?"));
+  let seen = true; try { seen = !!localStorage.getItem(tourKey()); } catch {}
+  if (seen || P) return;                                              // offered once on each device
+  const no = () => { try { localStorage.setItem(tourKey(), "1"); } catch {} ask.remove(); }, ask = h("div.tourask", {role: "region", "aria-label": "New here?"}, h("b", {}, "New here?"), h("p", {}, "See what everything does in about a minute."),
+    h("div.acts", {}, h("button.main", {type: "button", onclick: () => { no(); tour(); }}, "Show me around"), h("button.quiet", {type: "button", onclick: no}, "No thanks")));
+  document.body.append(ask);
+}
+// 0.60: the sports someone follows, in big pictures at the top, like the home page's banner
+let sportAt = 0;
+function sportFeature(l, book) {
+  if (!l?.length) return null;
+  const box = h("section.feat.sfeat", {"aria-label": "Your sports"}), dots = h("div.dots");
+  const open = n => {
+    const e = l[sportAt = n], t = Date.now() / 1000, on = e.stop > t && e.start <= t, ch = e.channels.length ? evCh(e) : null;
+    const blank = () => h("div.back.plain", {"aria-hidden": "true"}, badge({name: e.league, badge: e.badge})); let img = blank();
+    if (e.pic) { img = h("img.back" + (e.poster ? ".poster" : ""), {src: e.pic, alt: ""}); img.addEventListener("error", () => img.replaceWith(blank())); }
+    const when = !e.start ? "Nothing in the TV guide yet" : on ? "On now, until " + hm(e.stop) : e.timed ? `${day(e.start)}, ${hm(e.start)}` : day(e.start);
+    dots.replaceChildren(...l.map((x, i) => h("button", {"aria-label": x.title, "aria-current": i === n ? "true" : null, onclick: () => { open(i); dots.children[i]?.focus(); }})));
+    box.replaceChildren(img, h("div.feattext", {}, h("div.kick", {}, [on ? e.live ? "Live now" : "On now" : e.start ? "Coming up" : "Following", e.league === e.title ? null : e.league].filter(Boolean).join("  ·  ")), h("h1", {}, e.title),
+      h("div.facts", {}, [when, ch ? e.channels.slice(0, 3).map(c => c.name).join(", ") : e.start ? "Not in the TV guide yet" : null].filter(Boolean).join("  ·  ")), e.sub ? h("p", {}, e.sub) : null,
+      ch ? h("div.acts", {}, on ? h("button.main", {onclick: () => watchEv(e, ch)}, e.live ? "Watch live" : "Watch") : null, LIB.record ? e.channels.some(c => c.rec) ? h("span.rec", {}, "● Booked") : h("button", {onclick: () => book({...e, name: e.title})}, "Record") : null) : null), ...(l.length > 1 ? [dots] : []));
+  };
+  open(sportAt % l.length);
+  turns(box, l.length, () => open((sportAt + 1) % l.length));
+  return box;
+}
+function sportFolder(f, play, after) {
+  const act = async (id, msg) => { try { goneToast(await api(`recordings/${id}/remove`, {}), msg); setTimeout(after, 400); } catch (e) { toast(e.message); } };
+  const room = !f.limit ? "" : f.hours >= 1 ? `Room for about ${plural(Math.floor(f.hours), "hour")} more` : "Full. Delete something to record more";
+  const list = h("details.flist", {open: folderOpen}, h("summary", {}, f.items.length ? `Show what's in it (${f.items.length})` : "Nothing in it yet"), f.items.length ? h("ul.lines", {}, f.items.map(r => h("li", {}, h("div", {}, h("b", {}, r.title), goesTag(r), r.sub ? h("span.sub", {}, "  " + r.sub) : null,
+      h("div.sub", {}, [day(r.start), r.chname, r.status === "done" ? gb(r.size) : r.status === "recording" ? "recording now" : `booked, about ${gb(r.size)}`, sharedWith(r)].filter(Boolean).join("  ·  "))),
+    h("div.acts", {}, [r.status === "done" ? [h("button.main", {onclick: () => play({...r, name: r.title})}, "Play")] : null, keepBtn(r, after),
+      r.status === "scheduled" ? h("button.quiet", {onclick: () => act(r.id, "Cancelled.")}, "Cancel") : r.status === "recording" ? sure(sharedWith(r) ? "Leave" : "Stop", sharedWith(r) ? "Press again to leave it" : "Press again to stop", () => act(r.id, "Stopped. What was recorded is being saved.")) : sure("Delete", "Press again to delete", () => act(r.id, "Deleted."))].flat())))) : h("p.mut", {}, "Press Record next to a game and it's saved here."));
+  list.addEventListener("toggle", () => folderOpen = list.open);
+  return h("section.sfolder", {"aria-label": "My sports folder"}, h("div.fhead", {}, h("span.fico", {"aria-hidden": "true"}, "📁"), h("div", {}, h("h2", {}, "My sports folder"), h("div.sub", {}, f.name)), h("b.fnum", {}, folderText(f))),
+    folderBar(f), h("p.sub", {}, [room, f.booked ? `${gb(f.booked)} booked` : ""].filter(Boolean).join("  ·  ")), list);
+}
+// 0.57: My sports. Pick a league, then all of it or only some teams; what's in the TV guide for them comes first
+const badge = (x, cls = "") => { const el = h("span.lgbadge" + cls, {"aria-hidden": "true"}, x.badge ? null : x.name.slice(0, 1)); if (!x.badge) return el;
+  const i = h("img", {src: x.badge, alt: "", loading: "lazy", referrerpolicy: "no-referrer"}); i.addEventListener("error", () => el.replaceChildren(x.name.slice(0, 1))); el.append(i); return el; };
+// what one person sees: the leagues they follow, or, following none, every sport they haven't switched off
+const wantsSport = (d, e) => d.following?.length ? !!e.mine?.length : !d.off?.includes(e.kind);
+function sportChooser(d, done) {
+  const box = h("dialog.lgdlg.short", {"aria-label": "Choose sports"}), off = new Set(d.off), shut = () => box.close();
+  box.addEventListener("close", () => box.remove()); box.addEventListener("click", e => { if (e.target === box) shut(); });
+  const save = async () => { try { await api("sports/off", {off: [...off]}); toast("Saved. Only you see it this way."); shut(); done(); } catch (e) { toast(e.message); } };
+  box.append(h("div.lgbody", {}, h("div.lghead", {}, h("h2", {}, "Choose sports"), h("button.quiet.lgx", {type: "button", "aria-label": "Close", onclick: shut}, "✕")),
+    h("p.mut", {}, "Untick what you don't want to see. This is just for you."),
+    h("div.lgteams", {}, d.kinds.map(k => { const i = h("input", {type: "checkbox"}); i.checked = !off.has(k); i.onchange = () => i.checked ? off.delete(k) : off.add(k); return h("label.lgteam", {}, i, h("span", {}, k === "Sport" ? "Other sport" : k)); })),
+    h("div.acts.lgfoot", {}, h("button.main", {type: "button", onclick: save}, "Save"))));
+  document.body.append(box); box.showModal();
+}
+function leaguePicker(following, start, done) {
+  const box = h("dialog.lgdlg", {"aria-label": "Add league"}), body = h("div.lgbody"); let changed = false, gone = false, tm;
+  const shut = () => box.close();
+  box.addEventListener("close", () => { gone = true; clearTimeout(tm); box.remove(); if (changed) done(); });
+  box.addEventListener("click", e => { if (e.target === box) shut(); });
+  const head = (title, back) => h("div.lghead", {}, back ? h("button.quiet", {type: "button", onclick: back}, "‹ Back") : null, h("h2", {}, title), h("button.quiet.lgx", {type: "button", "aria-label": "Close", onclick: shut}, "✕"));
+  const send = async (x, teams, remove) => { try { following = (await api("sports/mine", {id: x.id, teams, remove: !!remove})).following; changed = true;
+    toast(remove ? `You've stopped following ${x.name}.` : teams.length ? `Following ${plural(teams.length, "team")} in ${x.name}.` : `Following ${x.name}.`); return true; } catch (e) { toast(e.message); return false; } };
+  const one = async x => {            // a league: all of it, or some teams
+    const had = following.find(f => f.id === x.id), picked = new Set(had?.teams || []), foot = h("div.acts.lgfoot"), list = h("div.lgteams"), find = h("input", {type: "search", placeholder: "Find a team", "aria-label": "Find a team", hidden: true});
+    const drawFoot = () => foot.replaceChildren(...[h("button.main", {type: "button", onclick: async () => { if (await send(x, [...picked])) shut(); }}, picked.size ? `Follow ${plural(picked.size, "team")}` : "Follow the whole league"),
+      had ? h("button.quiet", {type: "button", onclick: async () => { if (await send(x, [], true)) shut(); }}, "Stop following") : null].filter(Boolean));
+    body.replaceChildren(head(x.name, start ? null : all), h("div.lgone", {}, badge(x, ".big"), h("p.mut", {}, x.teams === false ? "Its events show in My sports when they're in your TV guide." : "Follow all of it, or tick the teams you want. A team's games show in every competition it plays in.")), find, list, foot);
+    drawFoot();
+    if (x.teams === false) return;
+    const tick = t => { const i = h("input", {type: "checkbox"}); i.checked = picked.has(t.name); i.onchange = () => { i.checked ? picked.add(t.name) : picked.delete(t.name); drawFoot(); }; return h("label.lgteam", {}, i, badge(t), h("span", {}, t.name)); };
+    const load = async n => { if (gone || !list.isConnected) return; let d; try { d = await api(`sports/leagues/${x.id}/teams`); } catch (e) { return list.replaceChildren(h("p.mut", {}, e.message)); } if (gone || !list.isConnected) return;
+      if (!d.ready) { list.replaceChildren(h("p.mut", {}, n > 24 ? "The teams didn't arrive. You can still follow the whole league, and pick teams another time." : "Getting the teams. This can take a minute…")); if (n <= 24) tm = setTimeout(() => load(n + 1), 5000); return; }
+      for (const t of picked) if (!d.teams.some(k => k.name === t)) d.teams.unshift({name: t, badge: ""});
+      if (!d.teams.length) return list.replaceChildren(h("p.mut", {}, "There's no list of teams for this one."));
+      find.hidden = d.teams.length < 12;
+      const draw = () => { const q = find.value.trim().toLowerCase(), l = d.teams.filter(t => t.name.toLowerCase().includes(q)); list.replaceChildren(...l.length ? l.map(tick) : [h("p.mut", {}, "No team with that name.")]); };
+      find.oninput = draw; draw(); };
+    list.replaceChildren(h("p.mut", {}, "Getting the teams…")); load(0);
+  };
+  let q = "", kind = "", seq = 0;
+  const all = () => {                 // every league: search, or choose a sport
+    const find = h("input", {type: "search", placeholder: "Search leagues: Premier League, UFC, darts…", value: q, "aria-label": "Search leagues"}), pick = h("select", {"aria-label": "Sport"}, h("option", {value: ""}, "Every sport")), out = h("div.lgs", {"aria-live": "polite"});
+    const go = async () => { const me = ++seq; let d; try { d = await api(`sports/leagues?q=${encodeURIComponent(q)}&sport=${encodeURIComponent(kind)}`); } catch (e) { if (me === seq) out.replaceChildren(h("p.mut", {}, e.message)); return; }
+      if (me !== seq || gone) return;
+      if (pick.options.length < 2) { pick.append(...d.sports.map(s => h("option", {value: s}, s))); pick.value = kind; }
+      out.replaceChildren(...[q || kind ? null : h("p.mut", {}, `Popular ones. Search to see all ${d.total.toLocaleString()}.`), ...d.leagues.map(x => { const f = following.find(y => y.id === x.id);
+        return h("button.lgrow", {type: "button", onclick: () => one(x)}, badge(x), h("span.lgname", {}, h("b", {}, x.name), h("span.sub", {}, x.sport)), f ? h("span.lgon", {}, f.teams.length ? "✓ " + plural(f.teams.length, "team") : "✓ Following") : h("span.lgadd", {"aria-hidden": "true"}, "+")); }),
+        d.leagues.length ? null : h("p.mut", {}, "No league with that name."), d.more ? h("p.mut", {}, `And ${d.more} more. Type a bit more to narrow it down.`) : null].filter(Boolean)); };
+    find.oninput = () => { q = find.value.trim(); clearTimeout(tm); tm = setTimeout(go, 250); };
+    pick.onchange = () => { kind = pick.value; go(); };
+    body.replaceChildren(head("Add league"), h("div.lgbar", {}, find, pick), out); go(); if (matchMedia("(hover:hover)").matches) find.focus();
+  };
+  box.append(body); document.body.append(box); box.showModal(); start ? one(start) : all();
+}
+// ---------- 0.61: where to watch: every channel showing a game, tested when it's on ----------
+const PAIRED = /\s(?:vs?\.?|versus)\s/i;
+function whereDlg(g, after) {
+  const box = h("dialog.lgdlg.short.where", {"aria-label": "Where to watch " + g.name}), out = h("div.wherelist", {"aria-live": "polite"}); let gone = false, changed = false;
+  box.addEventListener("close", () => { gone = true; box.remove(); if (changed) after?.(); }); box.addEventListener("click", e => { if (e.target === box) box.close(); });
+  const when = g.timed ? `${day(g.start)} ${hm(g.start)}` : `${day(g.start)}, time not known yet`;
+  box.append(h("div.lgbody", {}, h("div.lghead", {}, h("h2", {}, g.name), h("button.quiet.lgx", {type: "button", "aria-label": "Close", onclick: () => box.close()}, "✕")), h("p.mut", {}, [g.league, when].filter(Boolean).join("  ·  ")), out));
+  document.body.append(box); box.showModal(); out.replaceChildren(h("p.mut", {}, "Looking through the guide and the channel names…"));
+  const say = c => { const s = c.test; return !s ? null : s.state === "ok" ? h("span.tag.works", {}, `✓ Works${s.height ? ", " + (s.height >= 2000 ? "4K" : s.height + "p") : ""}`) : s.state === "bad" ? h("span.tag.dead", {}, "✗ No picture") : s.state === "wait" ? h("span.tag", {}, "Testing…") : h("span.tag", {}, "Not tested"); };
+  const state = c => c.test?.state === "ok" ? 0 : c.test?.state === "bad" ? 2 : 1;
+  (async () => {
+    let d; const q = new URLSearchParams({name: g.name, at: g.start, timed: g.timed, league: g.league || "", fight: !!g.fight});
+    try { d = await api("sports/where?" + q); } catch (e) { return out.replaceChildren(h("p.warn", {}, e.message)); }
+    if (gone) return;
+    const t = Date.now() / 1000, l = [...(g.own || []).filter(c => !d.channels.some(x => x.id === c.id)).map(c => ({...c, mine: true, guide: true, country: "", quality: ""})), ...d.channels], soon = g.timed ? g.start - 900 <= t && (g.stop || g.start + 3 * 3600) > t : l.some(c => c.start <= t && c.stop > t);
+    let busy = false, showAll = false;
+    const draw = () => { if (gone) return;
+      if (!l.length) return out.replaceChildren(h("p.mut", {}, g.start > t + 5 * 86400 ? "No channel has it yet. TV guides only cover the next few days, so look again nearer the time." : "No channel has it in the guide or in its name. It may not be on TV here, or its channel gets its name on the day."));
+      const sorted = [...l].sort((a, b) => state(a) - state(b) || (state(a) ? 0 : (b.test.height || 0) - (a.test.height || 0))), some = showAll ? sorted : sorted.slice(0, 12);
+      out.replaceChildren(...[h("p.mut", {}, `${plural(l.length, "channel")}. ` + (soon ? busy ? "Testing the first few…" : "Tested means a picture is coming, not that it's this game." : "They're tested when the game is about to start.")),
+        h("ul.fchans", {}, some.map(c => h("li", {}, h("span.cn", {}, c.name), h("span.chips", {}, say(c), [c.country, c.test?.height ? "" : c.quality, c.guide ? "" : "event channel", c.mine ? "" : "switched off"].filter(Boolean).map(x => h("span.tag", {}, x))),
+          h("span.acts", {}, soon || c.start <= t && c.stop > t ? h("button" + (c === sorted[0] ? ".main" : ""), {onclick: () => { const rest = sorted.slice(sorted.indexOf(c) + 1).filter(x => state(x) < 2); box.close(); openLive(chain(c, rest)); }}, "Watch") : null,
+            LIB.record && c.guide && c.stop > t ? c.rec ? h("span.rec", {}, "● Booked") : h("button", {onclick: async () => { try { const r = await api("recordings", {channel: c.id, start: c.start}); c.rec = changed = true; bookedToast(r, `${g.name} will be recorded from ${c.name}.`); draw(); } catch (x) { toast(x.message); } }}, "Record") : null)))),
+        sorted.length > some.length ? h("button.quiet", {onclick: () => { showAll = true; draw(); }}, `Show ${sorted.length - some.length} more`) : null, soon && !busy && l.some(c => !c.test || c.test.state === "busy") ? h("button.quiet", {onclick: () => run(4)}, "Test more") : null].filter(Boolean)); };
+    const chain = (c, rest) => ({...searchCh({name: g.name}, c, []), auto: true, ...(rest.length ? {alt: () => chain(rest[0], rest.slice(1))} : {})});
+    const run = async n => { busy = true;
+      for (const c of l.filter(c => !c.test || c.test.state === "busy").slice(0, n)) { if (gone) return; c.test = {state: "wait"}; draw();
+        try { c.test = await api(`live/${c.id}/check`, {}); } catch { c.test = {state: "busy"}; }
+        if (c.test.state === "busy") break; }          // the connections are needed: leave the rest
+      busy = false; draw(); };
+    draw(); if (l.length && soon) run(4);
+  })();
+}
+// ---------- 0.56: search every IPTV channel from the Sports page ----------
+let sportFind = {q: "", d: null, busy: false};
+function searchCh(e, c, rest) {
+  // a channel from a search result, in the shape the live player uses; "Try another channel" opens the next one in the list
+  const t = Date.now() / 1000, prog = c.guide && c.start ? {title: e.name, start: c.start, stop: c.stop, rec: c.rec} : null;
+  const x = {id: c.id, num: "", name: c.name, logo: c.logo, now: prog && prog.start <= t ? prog : null, next: null};
+  if (rest.length) x.alt = () => searchCh(e, rest[0], rest.slice(1));
+  return x;
+}
+function sportSearch() {
+  const box = h("input", {type: "search", placeholder: "Search every channel: a team, a fighter, a league…", value: sportFind.q, "aria-label": "Search every channel"});
+  const out = h("div.findout", {"aria-live": "polite"});
+  const draw = () => {
+    const d = sportFind.d;
+    if (sportFind.busy) return out.replaceChildren(h("p.mut", {}, "Searching…"));
+    if (!d) return out.replaceChildren();
+    if (d.error) return out.replaceChildren(h("p.warn", {}, d.error));
+    if (!d.events.length) return out.replaceChildren(h("p.mut", {}, `Nothing found for “${sportFind.q}” in the guide or the channel names.`));
+    const t = Date.now() / 1000;
+    out.replaceChildren(h("p.mut", {}, `${plural(d.events.length, "result")}${d.more ? " (the first 100)" : ""}. ${d.all ? "Every channel, switched-off ones too." : "Channels in your list."} Channels in your list first, then UK ones, then the best picture.`),
+      h("ul.lines.gap.finds", {}, d.events.map(e => {
+        const on = e.start && e.start <= t;
+        const open = h("details", {}, h("summary", {}, plural(e.channels.length, "channel")),
+          h("ul.fchans", {}, e.channels.map((c, i) => h("li", {}, h("span.cn", {}, c.name),
+            h("span.chips", {}, [c.country, c.quality, c.guide ? "" : "event channel", c.mine ? "" : "switched off"].filter(Boolean).map(x => h("span.tag", {}, x))),
+            h("span.acts", {}, h("button" + (i ? "" : ".main"), {onclick: () => openLive(searchCh(e, c, e.channels.slice(i + 1).concat(e.channels.slice(0, i))))}, "Watch"),
+              LIB.record && c.guide && c.stop > t ? c.rec ? h("span.rec", {}, "● Booked")
+                : h("button", {onclick: async () => { try { const r = await api("recordings", {channel: c.id, start: c.start}); c.rec = true; bookedToast(r, `${e.name} will be recorded from ${c.name}.`); draw(); } catch (x) { toast(x.message); } }}, "Record") : null)))));
+        if (e.channels.length <= 3) open.open = true;
+        return h("li.find", {}, h("div", {}, h("b", {}, e.name), e.sub ? h("span.sub", {}, "  " + e.sub) : null,
+          h("div.sub", {}, [e.start ? (on ? "on now" + (e.stop ? ", until " + hm(e.stop) : "") : `${day(e.start)} ${hm(e.start)}`) : "time not given", e.from === "channel" ? "from the channel name" : "from the TV guide"].join("  ·  ")), open));
+      })));
+  };
+  let tm;
+  const go = async () => {
+    const q = box.value.trim();
+    if (q.length < 3) { sportFind = {q, d: q ? {error: "Type 3 letters or more."} : null, busy: false}; draw(); return; }
+    sportFind = {q, d: null, busy: true}; draw();
+    try { const d = await api("live/search?q=" + encodeURIComponent(q)); if (sportFind.q === q) sportFind = {q, d, busy: false}; }
+    catch (e) { if (sportFind.q === q) sportFind = {q, d: {error: e.message}, busy: false}; }
+    if (sportFind.q === q) draw();
+  };
+  box.addEventListener("input", () => { clearTimeout(tm); tm = setTimeout(go, 1100); });
+  box.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(tm); go(); } });
+  draw();
+  return h("div.sportfind", {}, h("form", {role: "search", onsubmit: e => e.preventDefault()}, box), out);
+}
 async function sportsPage() {
   const at = location.hash, all = LIB.titles.filter(t => t.sport).sort((a, b) => (b.newest || 0) - (a.newest || 0));
   let d = null;
   if (LIB.live) { try { [d] = await Promise.all([api("live/sport"), liveLoad()]); } catch {} if (location.hash !== at || !LIB) return; }
-  const t = Date.now() / 1000, evs = (d?.events || []).filter(e => e.stop > t), kinds = [...new Set(evs.map(e => e.kind))].sort();
+  const t = Date.now() / 1000, follows = d?.following || [], evs = (d?.events || []).filter(e => e.stop > t && wantsSport(d, e)), kinds = [...new Set(evs.map(e => e.kind))].sort();
   if (sportKind && !kinds.includes(sportKind)) sportKind = "";
-  const pick = evs.filter(e => !sportKind || e.kind === sportKind);
-  const book = async e => { try { await api("recordings", {channel: e.channels[0].id, start: e.start}); toast(`${e.name} will be recorded.`); } catch (x) { toast(x.message); } sportsPage(); };
-  const line = e => { const on = e.start <= t;
-    return h("li", {}, h("div", {}, h("b", {}, e.name), e.sub ? h("span.sub", {}, "  " + e.sub) : null,
-      h("div.sub", {}, [e.kind, on ? "on now, until " + hm(e.stop) : `${hm(e.start)}–${hm(e.stop)}`, e.channels.map(c => c.name).join(", ")].join("  ·  "))),
-      h("div.acts", {}, on ? h("button.main", {onclick: () => watchCh(evCh(e).id)}, "Watch live") : null,
-        LIB.record ? e.channels.some(c => c.rec) ? h("span.rec", {}, "● Booked") : h("button", {onclick: () => book(e)}, "Record") : null)); };
-  const days = new Map(); for (const e of pick.filter(e => e.start > t)) { const k = day(e.start); if (!days.has(k)) days.set(k, []); days.get(k).push(e); }
-  const onNowL = pick.filter(e => e.start <= t);
+  const pick = evs.filter(e => follows.length || !sportKind || e.kind === sportKind);       // following something: only that, and no sport buttons
+  const book = async e => { try { const r = await api("recordings", {channel: e.channels[0].id, start: e.start}); bookedToast(r, `${e.name} will be recorded.`); } catch (x) { toast(x.message); } sportsPage(); };
+  // 0.54: a picture on every card: Sportarr's or the guide's (small copies made on the server), the league's poster, else the channel's logo
+  const evPic = e => { const ch = evCh(e), i = e.pic ? h("img", {src: e.pic, alt: "", loading: "lazy"}) : ch?.logo ? h("img.logo", {src: ch.logo, alt: "", loading: "lazy", referrerpolicy: "no-referrer"}) : null;
+    if (i) i.addEventListener("error", () => { if (e.pic && ch?.logo && !i.classList.contains("logo")) { i.className = "logo"; i.referrerPolicy = "no-referrer"; i.src = ch.logo; } else i.remove(); });
+    return h("div.evpic", {"aria-hidden": "true"}, i || h("span", {}, (ch?.name || e.name).slice(0, 3))); };
+  const line = (e, more) => { const on = e.start <= t;
+    return h("li.evline", {}, evPic(e), h("div", {}, h("b", {}, e.name), e.fight ? h("span.tag" + (e.live ? ".acc" : ""), {}, e.live ? "Live" : "Replay") : null, e.sub ? h("span.sub", {}, "  " + e.sub) : null,
+      h("div.sub", {}, [e.kind, on ? "on now, until " + hm(e.stop) : `${hm(e.start)}–${hm(e.stop)}`, e.channels.map(c => c.name).join(", "), more ? `${more} more showing${more > 1 ? "s" : ""} that day` : ""].filter(Boolean).join("  ·  "))),
+      h("div.acts", {}, on ? h("button.main", {onclick: () => watchEv(e, evCh(e))}, e.live ? "Watch live" : "Watch") : null,
+        LIB.record ? e.channels.some(c => c.rec) ? h("span.rec", {}, "● Booked") : h("button", {onclick: () => book(e)}, "Record") : null,
+        h("button.quiet", {onclick: () => whereDlg({name: PAIRED.test(e.name) || !e.sub ? e.name : e.sub, start: e.start, stop: e.stop, timed: true, league: e.mine?.[0] || "", fight: e.fight, own: e.channels}, sportsPage)}, "Channels"))); };
+  const add = () => leaguePicker(follows, null, sportsPage);
+  const mineH = d?.leagues || follows.length ? [h("div.lgtitle", {}, h("h2", {}, "My sports"), h("div.acts", {}, d?.leagues || follows.length ? h("a.btn.calbtn", {href: "#/calendar", onclick: () => { CAL.want = "sport"; CAL.month = CAL.day = null; }}, "📅 Calendar") : null, d?.leagues ? h("button" + (follows.length ? ".quiet" : ".main"), {type: "button", onclick: add}, "+ Add league") : null)),
+    follows.length ? h("div.lgmine", {}, follows.map(f => h("button.lgchip", {type: "button", "aria-label": `${f.name}: change or stop following`, onclick: () => leaguePicker(follows, {...f, teams: f.sides}, sportsPage)}, badge(f), h("span", {}, f.name, f.teams.length ? h("span.sub", {}, f.teams.length > 2 ? plural(f.teams.length, "team") : f.teams.join(", ")) : null))))
+      : h("p.mut", {}, "Follow a league, or just your teams. Then only those show here, on now and coming up.")].flat(3) : null;
+  const FIGHT = "Boxing and UFC", main = follows.length ? pick : pick.filter(e => !e.fight), fights = follows.length ? [] : pick.filter(e => e.fight);
+  const quiet = follows.filter(f => !evs.some(e => e.mine.includes(f.name)));
+  const days = new Map(); for (const e of main.filter(e => e.start > t)) { const k = day(e.start); if (!days.has(k)) days.set(k, []); days.get(k).push(e); }
+  const onNowL = main.filter(e => e.start <= t);
+  // fights: what's on now, then the next 7 days by day; the same fight shown again that day is one line with "N more showings"
+  const fDays = new Map(); for (const e of fights.filter(e => e.start > t)) { const k = day(e.start); if (!fDays.has(k)) fDays.set(k, new Map()); const m = fDays.get(k), n = e.name.toLowerCase();
+    if (m.has(n)) m.get(n).more++; else m.set(n, {e, more: 0}); }
+  const fightPart = fights.length ? [h("h2", {id: "fights"}, "Boxing and UFC"),
+    fights.some(e => e.start <= t) ? [h("h3", {}, "On now"), h("ul.lines.gap", {}, fights.filter(e => e.start <= t).map(e => line(e)))] : null,
+    h("h3", {}, "Upcoming fights"), fDays.size ? [...fDays].map(([k, m]) => [h("h4", {}, k), h("ul.lines.gap", {}, [...m.values()].map(x => line(x.e, x.more)))]) : h("p.mut", {}, "No more fights in the TV guide this week.")] : null;
   const play = r => { const f = {id: -r.id}, it = {season: 0, ep: 0, files: [f]}; openPlayer({title: r.name, year: r.chname, kind: "film", items: [it]}, it, f, 0); };
-  const tv = LIB.live ? [h("h2", {}, "Live sport on TV"),
-    kinds.length > 1 ? h("div.chips", {role: "group", "aria-label": "Which sport"}, ["", ...kinds].map(k => h("button.chip" + (k === sportKind ? ".on" : ""), {"aria-pressed": String(k === sportKind), onclick: () => { sportKind = k; sportsPage(); }}, k || "All"))) : null,
-    evs.length ? null : h("p.mut", {}, d ? "No live sport in the TV guide for the next week." : "The TV guide couldn't be read just now."),
-    onNowL.length ? [h("h3", {}, "On now"), h("ul.lines.gap", {}, onNowL.map(line))] : null,
-    [...days].map(([k, l]) => [h("h3", {}, k), h("ul.lines.gap", {}, l.map(line))]),
-    d?.recorded?.length ? [h("h2", {}, "Recorded from TV"), h("ul.lines", {}, d.recorded.map(r => h("li", {}, h("div", {}, h("b", {}, r.name), h("div.sub", {}, `${r.kind}  ·  ${day(r.start)}  ·  ${r.chname}`)),
-      h("div.acts", {}, h("button.main", {onclick: () => play(r)}, "Play")))))] : null].flat(3) : [];
-  show(h("div.bar", {}, h("h1", {}, "Sports")), h("div.sportpage", {}, tv,
+  const tv = LIB.live ? [h("div.lgtitle", {}, h("h2", {}, "Live sport on TV"), d?.kinds && !follows.length ? h("button.quiet", {type: "button", onclick: () => sportChooser(d, sportsPage)}, "Choose sports") : null),
+    !follows.length && kinds.length > 1 ? h("div.chips", {role: "group", "aria-label": "Which sport"}, ["", ...kinds].map(k => h("button.chip" + (k === sportKind ? ".on" : ""), {"aria-pressed": String(k === sportKind), onclick: () => { sportKind = k; sportsPage(); }}, k || "All"))) : null,
+    evs.length || follows.length && d ? null : h("p.mut", {}, d ? d.off?.length ? "Nothing in the TV guide yet for the sports you've chosen." : "No live sport in the TV guide for the next week." : "The TV guide couldn't be read just now."),
+    onNowL.length ? [h("h3", {}, "On now"), h("ul.lines.gap", {}, onNowL.map(e => line(e)))] : null,
+    [...days].map(([k, l]) => { const seen = new Map();           // a replay shown again that day is one line, as in Boxing and UFC
+      for (const e of l) { const n = e.name.toLowerCase() + "|" + e.sub.toLowerCase(), x = seen.get(n); if (x && e.fight && !e.live) x.more++; else seen.set(x ? n + e.start : n, {e, more: 0}); }
+      return [h("h3", {}, k), h("ul.lines.gap", {}, [...seen.values()].map(x => line(x.e, x.more)))]; }),
+    quiet.length ? h("p.mut.lgquiet", {}, `Nothing in the TV guide yet for ${quiet.map(f => f.teams.length ? f.teams.slice(0, 3).join(", ") + (f.teams.length > 3 ? ` and ${f.teams.length - 3} more` : "") : f.name).join("; ")}. The guide usually covers the next few days.`) : null,
+    fightPart,
+    !d?.folder && d?.recorded?.length ? [h("h2", {}, "Recorded from TV"), h("ul.lines", {}, d.recorded.map(r => h("li", {}, h("div", {}, h("b", {}, r.name), goesTag(r), h("div.sub", {}, `${r.kind}  ·  ${day(r.start)}  ·  ${r.chname}`)),
+      h("div.acts", {}, h("button.main", {onclick: () => play(r)}, "Play"), r.mine || LIB.role === "admin" ? keepBtn(r, sportsPage) : null))))] : null].flat(3) : [];
+  const top = sportFeature(d?.banner, book);
+  show(top || h("div.bar", {}, h("h1", {}, "Sports")), h("div.sportpage", {}, mineH, d?.folder ? sportFolder(d.folder, play, sportsPage) : null, LIB.live ? sportSearch() : null, tv,
     all.length ? [LIB.live ? h("h2", {}, "Your sport library") : null, h("div.grid", {}, all.map(x => tile(x)))] : LIB.live ? null : h("p.empty", {}, "No sport here yet. Sportarr puts what it gets in the sports folder.")));
 }
 function sideMenu() {
@@ -1563,7 +1890,7 @@ function sideMenu() {
   for (const k of m.order) { const a = nav.querySelector(`[data-m="${k}"]`); if (a) { nav.append(a); a.classList.toggle("off", m.hidden.includes(k)); } }
 }
 // the home page's rows, in this person's order, without the ones they've hidden
-const ROWNAMES = {banner: "Big banner at the top", continue: "Continue watching", season: "Seasonal: Christmas, Halloween, Easter, summer", because: "Because you watched…", watchlist: "Watchlist", night: "Movie night button", onnow: "On now (Live TV)", sport: "Live sport today (Live TV)", newfilms: "Newest films", newtv: "Newest TV", soon: "Coming soon", rated: "Highly rated films", genres: "A genre to try"};
+const ROWNAMES = {banner: "Big banner at the top", continue: "Continue watching", season: "Seasonal: Christmas, Halloween, Easter, summer", because: "Because you watched…", watchlist: "Watchlist", night: "Movie night button", onnow: "On now (Live TV)", sport: "Your sports", newfilms: "Newest films", newtv: "Newest TV", soon: "Coming soon", rated: "Highly rated films", genres: "A genre to try"};
 const homeRowsOn = () => { const r = LIB.menu?.rows || {order: Object.keys(ROWNAMES), hidden: []}; return r.order.filter(k => !r.hidden.includes(k)); };
 function homePart() {
   const list = h("ol.menuorder"), save = async (order, hidden) => { try { LIB.menu = await api("account/home", {order, hidden}); draw(); } catch (e) { toast(e.message); } };
@@ -1614,14 +1941,14 @@ const ICONS = {dash: '<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="
 // each menu square's colour
 const TINT = {profile: "#ff8a7a", profiles: "#a594ff", appearance: "#f0a63a", playback: "#3fd0b6", home: "#6cb4ff", menu: "#ff8fc8", devices: "#7bd88f", security: "#ffd27a", about: "#a3adbb",
   dashboard: "#6cb4ff", libraries: "#f0a63a", video: "#ff8fc8", audio: "#3fd0b6", transcoding: "#a594ff", live: "#ff8a7a", users: "#a594ff", remote: "#6cb4ff", plex: "#ffd27a",
-  activity: "#3fd0b6", health: "#7bd88f", reports: "#ff8a7a", arrs: "#7bd88f", backups: "#3fd0b6"};
+  activity: "#3fd0b6", health: "#7bd88f", reports: "#ff8a7a", arrs: "#7bd88f", sportarr: "#f0a63a", backups: "#3fd0b6"};
 const icon = name => { const e = document.createElementNS("http://www.w3.org/2000/svg", "svg"); e.setAttribute("viewBox", "0 0 24 24"); e.setAttribute("aria-hidden", "true"); e.innerHTML = ICONS[name] || ""; return e; };
 const isMain = () => !LIB.profile || LIB.profile.main;
 const SETTINGS = {dashboard: {name: "Dashboard", icon: "dash", make: setDashboard}, libraries: {name: "Libraries", icon: "libs", make: setLibraries},
   video: {name: "Video", icon: "video", make: setVideo}, audio: {name: "Audio", icon: "audio", make: setAudio}, transcoding: {name: "Transcoding", icon: "conv", make: setConvert},
   live: {name: "Live TV & DVR", icon: "live", make: setLive}, users: {name: "Users & sharing", icon: "users", make: setPeople}, remote: {name: "Remote access", icon: "globe", make: setNetwork},
   plex: {name: "Import from Plex", icon: "plex", make: setPlex}, activity: {name: "Activity", icon: "play", make: setActivity}, health: {name: "Library health", icon: "health", make: setHealth}, reports: {name: "Reports", icon: "flag", make: setReports},
-  arrs: {name: "Radarr & Sonarr", icon: "link", make: ({again}) => arrsPart(again)}, backups: {name: "Backups", icon: "backup", make: setBackups}};
+  arrs: {name: "Radarr & Sonarr", icon: "link", make: ({again}) => arrsPart(again)}, sportarr: {name: "Sportarr", icon: "link", make: ({again}) => sportarrPart(again)}, backups: {name: "Backups", icon: "backup", make: setBackups}};
 const ACCOUNT = {profile: {name: "Profile", icon: "me", make: accProfile}, profiles: {name: "Who's watching", icon: "users", make: () => profilesPart(), when: isMain},
   appearance: {name: "Appearance", icon: "paint", make: accLook}, playback: {name: "Playback", icon: "play", make: accPlayback}, home: {name: "Home page", icon: "dash", make: () => homePart()}, menu: {name: "Side menu", icon: "menu", make: () => menuPart()},
   devices: {name: "Devices", icon: "devices", make: accDevices}, security: {name: "Password", icon: "lock", make: accPassword, when: isMain}, about: {name: "About", icon: "about", make: accAbout}};
@@ -1749,7 +2076,7 @@ async function setDashboard({act}) {
     h("div.stats", {},
       stat("Films", sum("film", "titles").toLocaleString(), gb(sum("film", "size"))), stat("TV shows", sum("show", "titles").toLocaleString(), `${plural(sum("show", "files"), "episode")}, ${gb(sum("show", "size"))}`),
       stat("Free space", gb(d.free)), g ? stat("Graphics card", `${g.use ?? 0}%`, [g.name.replace("NVIDIA GeForce ", ""), g.temp != null ? g.temp + "°C" : null].filter(Boolean).join(", "), g.use ?? 0) : stat("Graphics card", "None", "Videos are converted by the processor"),
-      stat("NAS processor", `${d.load}%`, "Everything on the NAS", d.load), d.live ? stat("Live TV", plural(d.live.channels, "channel"), d.live.last ? "Guide updated " + ago(d.live.last) : "Getting the guide…") : null,
+      stat("Server processor", `${d.load}%`, "Everything on the server", d.load), d.live ? stat("Live TV", plural(d.live.channels, "channel"), d.live.last ? "Guide updated " + ago(d.live.last) : "Getting the guide…") : null,
       stat("Recordings", (d.recordings.done || 0).toLocaleString(), d.next ? `Next: ${d.next.title}, ${day(d.next.start)} ${hm(d.next.start)}` : "Nothing booked"),
       stat("Last backup", d.backup ? ago(d.backup.made) : "None yet", d.backup ? small(d.backup.size) : null),
       d.ldoctor && d.ldoctor.ok ? stat("Library Doctor", d.ldoctor.score != null ? `${d.ldoctor.score}` : "–", d.ldoctor.running ? `Checking now${d.ldoctor.progress ? ", " + Math.round(d.ldoctor.progress) + "%" : ""}…` : `${plural(d.ldoctor.open, "thing")} to look at`) : null),
@@ -1817,12 +2144,13 @@ async function setLive({again}) {
   const chans = form(lists.map(l => l.box), "Save channels", async () => { const hidden = boxes.filter(b => !b.i.checked).map(b => b.c.id); await api("settings", {hidden}); toast("Saved."); again(); }); chans.classList.add("widepanel"); count();
   // recording
   const r = d.dvr, mins = l => l.map(m => [m, m ? plural(m, "minute") : "On time"]), early = choose(mins([0, 1, 2, 5, 10]), r.early), late = choose(mins([0, 3, 5, 10, 15, 30]), r.late), keep = choose([[0, "Until I delete them"], [7, "7 days"], [30, "30 days"], [90, "90 days"], [365, "A year"]], r.keep), streams = choose([1, 2, 3, 4].map(n => [n, n]), d.streams);
+  const sportKeep = choose([[0, "Never (keep them)"], [7, "7 days"], [14, "14 days"], [30, "30 days"], [60, "60 days"]], d.sport_keep ?? 30);       // 0.55
   const warn = h("p.warn", {"aria-live": "polite"}); let agreed = r.keep; keep.onchange = () => { agreed = r.keep; warn.textContent = ""; };
-  const dvr = form([field("Start recording early by", early), field("Keep recording late by", late), field("Keep recordings for", keep), field("IPTV streams you can use at once", streams), h("p.sub", {}, "Set this to what your IPTV subscription allows. Watching and recording both count."), warn], "Save", async () => {
+  const dvr = form([field("Start recording early by", early), field("Keep recording late by", late), field("Keep recordings for", keep), field("Delete sport recordings after", sportKeep), h("p.sub", {}, "Only live sport and boxing or UFC recorded from TV. Films and shows aren't touched, and nor is Sportarr's sports folder. Press Keep on a recording to hold on to it."), field("IPTV streams you can use at once", streams), h("p.sub", {}, "Set this to what your IPTV subscription allows. Watching and recording both count."), warn], "Save", async () => {
     const k = +keep.value;
     if (k && k !== agreed) { const old = (await api("recordings")).items.filter(i => i.status === "done" && i.stop < Date.now() / 1000 - k * 86400).length; agreed = k;
       warn.textContent = `Recordings will be deleted for good after ${keep.selectedOptions[0].text.toLowerCase()}, watched or not.${old ? ` That's ${plural(old, "recording")} right away.` : ""} Press Save again to agree.`; return; }
-    await api("settings", {dvr: {early: +early.value, late: +late.value, keep: k}, streams: +streams.value}); toast("Saved."); again(); });
+    await api("settings", {dvr: {early: +early.value, late: +late.value, keep: k}, sport_keep: +sportKeep.value, streams: +streams.value}); toast("Saved."); again(); });
   return [h("h2", {}, "Channels and guide"), h("p.mut", {}, d.last ? `Updated ${ago(d.last)}. It updates by itself every hour.` : "Not updated yet."), d.error ? h("p.warn", {}, d.error) : null, update,
     ...addon, d.builtin ? null : [h("h2", {}, "Choose channels"), h("p.mut", {}, "Untick the ones you don't want. They disappear for everyone, on every device. Anything already set to record on them still records."), find, total, chans],
     d.records ? [h("h2", {}, "Recording"), dvr] : null, d.builtin ? null : [h("h2", {}, "Tunerkit"), h("p.mut", {}, "Connected to " + d.address), intro, tuner, h("p.sub", {}, "If you switch to a different Tunerkit, check your booked recordings afterwards.")]];
@@ -1830,21 +2158,17 @@ async function setLive({again}) {
 // ---------- the Live TV add-on: the built-in tuner (sources, guides, channels) ----------
 async function tunerPart(again, live) {
   const t = await api("tuner"), when = s => s ? ago(s) : "not yet";
-  if (!t.unlocked) {
-    const key = h("textarea", {rows: 3, required: true, spellcheck: false, "aria-label": "Unlock key", placeholder: "Paste the unlock key"});
-    return [h("h2", {}, "Live TV add-on"), h("p.mut", {}, "The built-in tuner: your IPTV playlists and guides set up here, with no Tunerkit needed. " + (t.why && t.why !== "Not unlocked yet." ? t.why : "")),
-      form([field("Unlock key", key)], "Unlock", async () => { const r = await api("tuner/unlock", {key: key.value}); toast(`Unlocked for ${r.to}.`); again(); })];
-  }
+  if (!t.running) return [h("h2", {}, "Built-in tuner"), h("p.warn", {}, t.why || "It isn't running. The server's log says why.")];
   const out = [];
   // where Tellynest's live TV comes from
   const flip = on => sure(on ? "Use the built-in tuner" : "Go back to Tunerkit", on ? "Press again: channels and guide come from here" : "Press again to use Tunerkit",
     async () => { try { await api("tuner/use", {builtin: on}); await load(); toast(on ? "Live TV now comes from the built-in tuner." : "Live TV now comes from Tunerkit."); } catch (e) { toast(e.message); } again(); });
-  out.push(h("h2", {}, "Live TV add-on"), h("p.mut", {}, `Unlocked for ${t.to}. ` + (t.builtin ? "Live TV comes from the built-in tuner." : live.address ? "Live TV still comes from Tunerkit. Switch when the channels below look right." : "Add a source below, then switch to it.")),
+  out.push(h("h2", {}, "Built-in tuner"), h("p.mut", {}, (t.builtin ? "Live TV comes from the built-in tuner." : live.address ? "Live TV still comes from Tunerkit. Switch when the channels below look right." : "Add your IPTV under Sources. Live TV appears once it's there.")),
     t.builtin ? (live.address && !live.address.includes("127.0.0.1") ? flip(false) : null) : t.sources.length ? flip(true) : null,
     h("p.sub", {}, `${t.channels.on} channels switched on, ${t.channels.guided} matched to a guide.` + (t.busy ? " Updating now…" : "")));
   // sources
   const conn = s => s.max ? `${s.in_use} of ${s.max} connections in use` : `${s.in_use} in use`;
-  out.push(h("h2", {}, "Sources"), h("p.mut", {}, "Your IPTV playlists. Logins are kept on the NAS and never shown again."),
+  out.push(h("h2", {}, "Sources"), h("p.mut", {}, "Your IPTV playlists. Logins are kept on the server and never shown again."),
     t.sources.length ? h("ul.lines", {}, t.sources.map(s => h("li", {}, h("div", {}, h("b", {}, s.name, s.enabled ? "" : " (off)"),
       h("div.sub", {}, [s.kind === "xtream" ? "Xtream" : "M3U", s.server, plural(s.streams, "stream"), conn(s), `updated ${when(s.last)}`, s.expires ? `account runs out ${new Date(s.expires * 1000).toLocaleDateString()}` : null].filter(Boolean).join(" · ")),
       s.error ? h("div.warn", {}, s.error) : null),
@@ -1871,8 +2195,8 @@ function sourceForm(s, again) {
   if (s) kind.disabled = true;
   return form([field("Name", name), field("Kind", kind), field(s ? "New address" : "Address", url), ...logins, field("Connections your account allows at once", most),
     field("Only these groups (leave empty for all)", groups), h("label.tick", {}, on, "Switched on")], s ? "Save" : "Add and update", async () => {
-    await api("tuner/sources", {id: s ? s.id : null, name: name.value, kind: kind.value, url: url.value, username: user.value, password: pass.value, max_streams: +most.value, enabled: on.checked, groups: groups.value});
-    toast(s ? "Saved. Updating…" : "Added. Getting its channels…"); again(); });
+    const r = await api("tuner/sources", {id: s ? s.id : null, name: name.value, kind: kind.value, url: url.value, username: user.value, password: pass.value, max_streams: +most.value, enabled: on.checked, groups: groups.value});
+    if (r.on) await load(); toast(s ? "Saved. Updating…" : `Added${r.guide ? ", with its TV guide" : ""}. Its channels arrive in a minute or two, switched off: turn on the ones you want.`); again(); });
 }
 function guideForm(again) {
   const name = h("input", {required: true, maxlength: 60}), url = h("input", {type: "url", required: true, placeholder: "http://…/guide.xml.gz"});
@@ -1920,12 +2244,12 @@ function finder(c, box, li) {
   const go = async () => { const l = await api("tuner/guide-search?q=" + encodeURIComponent(q.value)); res.replaceChildren(...(l.length ? l.map(g => h("li", {}, h("div", {}, h("b", {}, g.display_name), h("div.sub", {}, [g.guide, g.now ? "On now: " + g.now : null].filter(Boolean).join(" · "))),
     h("div.acts", {}, h("button", {onclick: async () => { try { await api(`tuner/channels/${c.id}/guide`, {source_id: g.source_id, xml_id: g.xml_id}); toast(`${c.name} now uses ${g.display_name}.`); c.guide = g.display_name; c.epg_manual = 1; box.hidden = true; li.querySelector(".sub").textContent = `${c.group_title} · Guide: ${g.display_name} (picked)`; } catch (e) { toast(e.message); } }}, "Use this")))) : [h("li.mut", {}, "Nothing found. Try fewer words.")])); };
   let wait; q.oninput = () => { clearTimeout(wait); wait = setTimeout(go, 300); };
-  box.replaceChildren(q, res, c.guide ? h("button.quiet", {onclick: async () => { await api(`tuner/channels/${c.id}/guide`, {clear: true}); toast("Guide taken off " + c.name + "."); box.hidden = true; }}, "No guide for this channel") : null); go();
+  box.replaceChildren(q, res, c.guide ? h("button.quiet", {onclick: async () => { await api(`tuner/channels/${c.id}/guide`, {clear: true}); toast("Guide taken off " + c.name + "."); box.hidden = true; }}, "No guide for this channel") : ""); go();
 }
 const info = rows => h("ul.lines", {}, rows.map(([a, b]) => h("li", {}, h("div", {}, h("b", {}, a), h("div.sub", {}, b)))));
 async function setVideo({again}) {
   const d = await api("settings"), c = d.convert, quality = choose([[0, "Original, up to 4K"], [1080, "1080p"], [720, "720p"], [480, "480p"]], c.quality);
-  return [h("h2", {}, "Picture quality"), h("p.mut", {}, "The best picture anyone gets. Anything bigger is converted down to this, which is more work for the NAS."),
+  return [h("h2", {}, "Picture quality"), h("p.mut", {}, "The best picture anyone gets. Anything bigger is converted down to this, which is more work for the server."),
     form([field("Highest quality", quality)], "Save", async () => { await api("settings", {convert: {...c, quality: +quality.value}}); await load(); toast("Saved. It's used from the next thing you play."); again(); }),
     h("h2", {}, "What each device gets"), info([["Apple TV app and AirPlay", "The original picture, 4K and HDR included, when the TV can show it."], ["Browsers and phones", "The original when the browser can play it. Otherwise converted, up to 1080p."],
       ["Away from home", "Up to 1080p, so 4K doesn't fill your home broadband."], ["Chromecast", "Up to 1080p, without HDR, which every Chromecast can show."]])];
@@ -1955,7 +2279,7 @@ async function setNetwork({again}) {
     try { const [a, l] = await Promise.all([use ? opens(use) : null, api("settings/test", {})]); out.replaceChildren(...(use ? [row(use.replace(/^https?:\/\//, ""), a, a ? "This device can open it" : "This device can't open it")] : []), ...l.map(x => row(x.name, x.ok))); } catch (e) { toast(e.message); }
     test.disabled = false; test.textContent = "Test connections"; }}, "Test connections");
   return [h("h2", {}, "How people connect"), info([["At home", (d.url || d.usual || location.origin).replace(/^https?:\/\//, "")], ...(d.away ? [["Away from home", d.away.replace(/^https?:\/\//, "") + ", from UK addresses only. Settings and admin pages only work at home. Chromecast and AirPlay use this address too."]] : []),
-      ["This device", `${d.you}, using ${location.origin}`]]), h("p.sub", {}, "Opening or closing the way in from outside is done on the NAS, so it can't be changed here."),
+      ["This device", `${d.you}, using ${location.origin}`]]), h("p.sub", {}, "Opening or closing the way in from outside is done on the server, so it can't be changed here."),
     h("h2", {}, "Address"), h("p.mut", {}, "Used in invite links and in the steps for phones. Changing it here doesn't set the address up, so test it afterwards."),
     form([field("Address", url), d.usual ? h("p.sub", {}, `Leave it empty to use ${d.usual}`) : null].filter(Boolean), "Save", async () => { await api("settings", {network: {url: url.value}}); await load(); toast("Saved."); again(); }),
     h("h2", {}, "Connection test"), test, out];
@@ -1974,10 +2298,13 @@ async function setPeople({act, again, opened}) {
     const [els, read] = accessFields(p);
     const kinds = form([field("Type of account", role), ...(p.role === "admin" ? [field("Screens at once", many)] : els)], "Save", async () => {
       await api(where, p.role === "admin" ? {role: role.value, libs: p.libs, live: p.live, record: p.record, streams: +many.value} : {role: role.value, ...read()}); toast("Saved."); again(p.username); });
+    const lim = h("select", {"aria-label": "Sports folder size for " + p.username}, [...new Set([20, 50, 100, 200, 500, p.sport.limit / 1e9, 0])].map(n => h("option", {value: n, selected: n * 1e9 === p.sport.limit}, n ? n + " GB" : "No limit")));
+    lim.onchange = async () => { try { await api(where + "/sport-folder", {gb: +lim.value}); toast("Saved."); again(p.username); } catch (e) { toast(e.message); } };
+    const sf = h("div.panel", {}, h("b", {}, "Sports folder"), h("p.sub", {}, folderText(p.sport) + (p.sport.booked ? `, ${gb(p.sport.booked)} booked` : "")), folderBar(p.sport), field("Size", lim), p.role === "admin" || p.record ? null : h("p.sub", {}, "They can't record yet: tick Record Live TV."));
     const profs = links.filter(l => l.username.toLowerCase().startsWith(p.username.toLowerCase() + "~"));
     return h("details.person", {open: p.username === opened}, h("summary", {}, h("b", {}, p.username), h("span.sub", {}, [p.role === "admin" ? "Admin" : "Viewer", self ? "you" : null, p.role === "admin" ? "everything" : access(p), p.profiles.length ? plural(p.profiles.length, "profile") : null, p.twostep ? "two-step sign-in" : null].filter(Boolean).join(" · "))),
       h("div.cols", {}, h("div", {}, kinds),
-        h("div", {}, who ? h("div.panel", {}, h("b", {}, "Watch history from Plex"), h("p.sub", {}, "Linked people catch up with Plex every night. Linking brings it over straight away."), plexPick(p.username, p.username), profs.map(l => plexPick(l.username, "Profile: " + l.label.split(" › ")[1]))) :
+        h("div", {}, sf, who ? h("div.panel", {}, h("b", {}, "Watch history from Plex"), h("p.sub", {}, "Linked people catch up with Plex every night. Linking brings it over straight away."), plexPick(p.username, p.username), profs.map(l => plexPick(l.username, "Profile: " + l.label.split(" › ")[1]))) :
             p.profiles.length ? h("p.sub", {}, "Profiles: " + p.profiles.join(", ")) : null,
           self ? h("p.mut", {}, "To change your own password, use the Account page.") : [form([field("New password for " + p.username, pw)], "Set password", async () => { await api(where + "/password", {password: pw.value}); toast("Password set. They need to sign in again."); again(p.username); }),
             p.twostep ? sure("Turn off two-step sign-in", "Press again: for a lost phone and lost backup codes", () => act(where + "/twostep-off", {}, "Two-step sign-in is off for " + p.username + ".")) : null,
@@ -2024,6 +2351,8 @@ async function setActivity() {
     d.now.length ? h("ul.lines", {}, d.now.map(x => h("li", {}, h("div", {}, h("b", {}, x.what), h("div.sub", {}, `${x.user} · ${x.live ? "Live TV" : x.mode === "copy" ? "Direct play" : "Converted " + x.height + "p"} · since ${hm(x.began)}`))))) : h("p.mut", {}, "Nobody is watching right now."),
     h("h2", {}, "The last 30 days"),
     d.people.length ? h("ul.lines", {}, d.people.map(x => h("li", {}, h("div", {}, h("b", {}, x.who), h("div.sub", {}, `${x.plays} ${x.plays === 1 ? "thing" : "things"} played · about ${mins(x.secs || 0)}${x.live ? ` · ${x.live} live TV` : ""} · ${Math.round(100 * (x.direct || 0) / Math.max(1, x.plays - (x.live || 0)))}% direct play`))))) : h("p.mut", {}, "Nothing played yet. New plays show here from now on."),
+    ...(d.deleted?.length ? [h("h2", {}, "Deleted recordings"), h("p.mut", {}, "Recordings the clean-up removed (Settings > Live TV & DVR), kept on this list for 90 days."),
+      h("ul.lines", {}, d.deleted.map(r => h("li", {}, h("div", {}, h("b", {}, r.title), h("div.sub", {}, [r.chname, "recorded " + day(r.recorded), gb(r.size), "booked by " + r.who, "deleted " + day(r.at) + " " + hm(r.at), r.why].join(" · "))))))] : []),
     h("h2", {}, "History"), h("p.mut", {}, "Each time something was played, kept for 90 days."),
     ...[...groups].map(([k, l]) => [h("h3.dayhead", {}, k), h("ul.lines", {}, l.map(r => h("li", {}, h("div", {}, h("b", {}, r.title_id ? h("a", {href: `#/title/${r.title_id}`}, r.what) : r.what),
       h("div.sub", {}, [r.who, r.device, how(r), `${hm(r.at)}${r.last - r.at > 120 ? "–" + hm(r.last) : ""}`].filter(Boolean).join(" · "))))))])];
@@ -2083,12 +2412,13 @@ async function setBackups({act, again}) {
 
 // ---------- pages ----------
 function route() {
+  if (LIB) tourBtn();
   closePlayer(); meMenu(false); noCardMenu();
   if (!LIB) return;
   const [, a, b, c, d] = location.hash.split("/");
   document.querySelectorAll("#top nav a,#setlink").forEach(n => n.classList.toggle("on", n.hash === "#/" + (a || "")));
   if (a !== "search") $("#search").value = "";
-  if (a === "films") section("film", b, c); else if (a === "shows") section("show", b, c); else if (a === "live" && LIB.live) { live.q = ""; gridPage(); } else if (a === "tvguide") return location.replace("#/live"); else if (a === "guide" && LIB.live) guidePage(b); else if (a === "recordings" && LIB.record) recordingsPage(); else if (a === "watchlist") watchlistPage(); else if (a === "account") accountPage(b); else if (a === "me") mePage(b); else if (a === "list") listPage(+b); else if (a === "tv") accountPage("devices", b);
+  if (a === "films") section("film", b, c); else if (a === "shows") section("show", b, c); else if (a === "live" && LIB.live) { live.q = ""; gridPage(); } else if (a === "tvguide") return location.replace("#/live"); else if (a === "guide" && LIB.live) guidePage(b); else if (a === "recordings" && LIB.recs) recordingsPage(); else if (a === "watchlist") watchlistPage(); else if (a === "account") accountPage(b); else if (a === "me") mePage(b); else if (a === "list") listPage(+b); else if (a === "tv") accountPage("devices", b);
   else if (a === "settings" && LIB.role === "admin") { if (b === "languages") return location.replace("#/account/playback"); settingsPage({shares: "users", network: "remote"}[b] || b); }
   else if (a === "people") return location.replace("#/settings/users");
   else if (a === "title") titlePage(b, c, d);
