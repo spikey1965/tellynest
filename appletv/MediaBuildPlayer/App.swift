@@ -162,7 +162,7 @@ struct RootView: View {
         switch p {
         case .account: false            // it sits at the bottom
         case .live: model.library.live
-        case .recordings: model.library.record
+        case .recordings: model.library.recs ?? model.library.record      // finished ones can be watched without live TV
         case .watchlist: model.library.watchlist != nil
         case .sports: model.library.live || model.library.titles.contains { ($0.sport ?? 0) > 0 }       // live sport from the guide too (server 0.51)
         default: true

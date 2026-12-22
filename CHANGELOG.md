@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.61.3)
+## Unreleased (0.61.4)
 
 Not released yet.
 
@@ -13,6 +13,7 @@ Added since 0.53.0:
 - A sports calendar, Where to watch with channel testing, a Sports only button in Live TV, and moving to the next channel when one fails.
 - A sports folder for each person, a Keep button, and sport recordings that clear themselves away.
 - Recordings are shared when two people record the same programme, and stay visible without live TV.
+- The Apple TV app has My sports, coming games, Where to watch, Sports only, and moves to the next channel when one fails. It needs building in Xcode.
 - Search across every channel for a game, a Sports page with pictures, and a "Show me around" tour.
 - IPTV logins no longer appear in the log.
 - A plain message when a folder can't be written to, instead of a database error.

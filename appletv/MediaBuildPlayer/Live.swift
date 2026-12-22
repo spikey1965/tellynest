@@ -32,6 +32,9 @@ final class LiveModel {
     @ObservationIgnored private var zap: Task<Void, Never>?
     /// Other channels showing the same thing (from the Sports page): "Try another channel" when this one won't play
     var alts: [Channel] = []
+    /// Move on by itself when a channel doesn't work (a game that's on several channels)
+    @ObservationIgnored var auto = false
+    private(set) var moved: String?             // "X isn't working. Trying Y.", until there's a picture
     var canTryAnother: Bool { !tuned && !alts.isEmpty }
 
     init(_ c: Channel, app: AppModel) { channel = c; self.app = app }
@@ -51,7 +54,16 @@ final class LiveModel {
         change(to: c)
         Task { await start() }
     }
+    /// The channel doesn't work: on to the next one showing the same game, if there is one
+    private func onward() -> Bool {
+        guard auto, !alts.isEmpty, !closed else { return false }
+        let c = alts.removeFirst(), said = "\(channel.name) isn't working. Trying \(c.name)."
+        tune(c)
+        moved = said
+        return true
+    }
     private func change(to c: Channel) {
+        moved = nil
         channel = c
         paused = false
         troubles = 0
@@ -96,6 +108,7 @@ final class LiveModel {
                     note = !paused && player.timeControlStatus == .waitingToPlayAtSpecifiedRate ? "Loading…" : nil
                     let h = Int(item.presentationSize.height)
                     if h > 0, h != size { size = h }
+                    if h > 0, moved != nil { moved = nil }
                     if h > 0, level == nil, quality == "auto" { top = h }
                     if quality == "auto", !paused { await steady(item) }
                 }
@@ -131,7 +144,10 @@ final class LiveModel {
             if !paused { player.play() }
             Task { if let s = try? await app.api.liveSound(d.sid), mine == run, !closed { sound = s } }
         } catch {
-            if mine == run, !closed { note = AppModel.why(error); tuned = false }
+            guard mine == run, !closed else { return }
+            if (error as? APIError)?.status == 415, onward() { return }         // no picture from this one. Other refusals (too many streams) would be the same everywhere
+            note = AppModel.why(error)
+            tuned = false
         }
     }
 
@@ -141,6 +157,7 @@ final class LiveModel {
         troubles += 1
         if troubles == 2 { surround = false }            // in case it's the sound this TV can't play
         if troubles <= 3 { await start(); return }
+        if onward() { return }
         loading = true
         tuned = false
         note = "This channel keeps dropping out. Try another one."
@@ -152,6 +169,7 @@ final class LiveModel {
         let l = app.channels
         guard !l.isEmpty else { return }
         alts = []
+        auto = false
         let i = l.firstIndex { $0.id == channel.id } ?? 0
         change(to: l[(i + by + l.count) % l.count])
         note = "Tuning…"
@@ -213,7 +231,7 @@ struct LiveScreen: View {
                 }
                 .accessibilityLabel(model.paused ? "Play" : "Pause")
             if let note = model.note {
-                Text(note + (model.canTryAnother ? "\n\nPress the middle of the remote to try another channel." : "")).font(.system(size: 32, weight: .semibold)).multilineTextAlignment(.center).frame(maxWidth: 1200).padding(30).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
+                Text((model.moved.map { $0 + "\n\n" } ?? "") + note + (model.canTryAnother ? "\n\nPress the middle of the remote to try another channel." : "")).font(.system(size: 32, weight: .semibold)).multilineTextAlignment(.center).frame(maxWidth: 1200).padding(30).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
             }
             if showBar || showOptions || model.paused { bar }
             if let said {

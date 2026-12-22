@@ -368,6 +368,8 @@ def test_tv_cannot_manage_anything(web):
     out = TestClient(main.app)
     for u in ("/api/tv/find", "/api/tv/approve", "/api/tvs/1/remove"): assert out.post(u, json={"code": d["code"]}).status_code == 401, u
     assert out.get("/api/tvs").status_code == 401
+    assert tv.get("/api/sports/calendar").status_code == 200 and main.TV_MAY.fullmatch("/api/sports/where")                      # 0.61.4: the TV shows these two, but follows nothing itself
+    for u in ("/api/sports/mine", "/api/sports/off", "/api/settings/sportsdb"): assert tv.post(u, json={}).status_code == 403, u
     assert tv.post("/api/logout").status_code == 200 and tv.get("/api/library").status_code == 401 and web.get("/api/library").status_code == 200
 
 

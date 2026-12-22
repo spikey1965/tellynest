@@ -20,6 +20,7 @@ struct Library: Decodable, Sendable {
     var menu: Menu?                     // this person's own side menu order
     struct OwnList: Decodable, Identifiable, Hashable, Sendable { let id: Int; let name: String; let items: [Int] }
     var lists: [OwnList]?               // this person's own lists (server 0.43)
+    var recs: Bool?                     // recordings can be watched, even with no live TV (server 0.61)
     var role: String?                   // "admin" sees every channel in Sports search (server 0.56)
     static let empty = Library(titles: [], continue: [], soon: [], user: "", live: false, record: false)
 }
@@ -90,6 +91,7 @@ struct Channel: Decodable, Identifiable, Hashable, Sendable {
     var fav: Bool
     let now: Programme?
     let next: Programme?
+    var sport: Bool?                    // a sports channel, for "Sports only" (server 0.61)
 }
 
 struct Recording: Decodable, Identifiable, Hashable, Sendable {
@@ -147,6 +149,7 @@ struct SportEvent: Decodable, Hashable, Identifiable, Sendable {
     let live: Bool?
     let pic: String?
     let logo: String?
+    var mine: [String]?                 // the leagues this person follows that it belongs to (server 0.57)
     var id: String { "\(name)|\(Int(start))|\(channels.first?.id ?? 0)" }
     var picture: String { pic ?? logo ?? channels.first?.logo ?? "" }
     var booked: Bool { channels.contains { $0.rec ?? false } }
@@ -168,6 +171,84 @@ struct SportRecorded: Decodable, Hashable, Identifiable, Sendable {
 struct SportFeed: Decodable, Sendable {
     let events: [SportEvent]
     let recorded: [SportRecorded]
+    var following: [SportFollow]?       // server 0.57: chosen on the website
+    var off: [String]?                  // sports this person doesn't want to see
+    var folder: SportFolder?            // server 0.59
+    /// Only what this person follows. Following nothing: every sport they haven't switched off.
+    var wanted: [SportEvent] {
+        if let f = following, !f.isEmpty { return events.filter { !($0.mine ?? []).isEmpty } }
+        let no = Set(off ?? [])
+        return events.filter { !no.contains($0.kind) }
+    }
+}
+
+// ---------- server 0.57-0.61: my sports, the sports calendar, where to watch ----------
+struct SportFollow: Decodable, Hashable, Sendable {
+    let name: String
+    let teams: [String]
+    var said: String { teams.isEmpty ? name : teams.count > 2 ? "\(name) (\(teams.count) teams)" : teams.joined(separator: " and ") }
+}
+
+struct SportFolder: Decodable, Hashable, Sendable {
+    let used: Double
+    let booked: Double
+    let limit: Double                   // 0 = no limit
+    let hours: Double?
+    var full: Double { limit > 0 ? min(1, used / limit) : 0 }
+    var said: String {
+        var l = [limit > 0 ? size(used) + " of " + size(limit) + " used" : size(used) + " used"]
+        if let hours { l.append(hours < 1 ? "nearly full" : "room for about \(Int(hours)) more hours") }
+        return l.joined(separator: "  ·  ")
+    }
+}
+
+struct SportGame: Decodable, Hashable, Identifiable, Sendable {
+    let name: String
+    let start: Double
+    let stop: Double                    // 0 until it's in the TV guide
+    let timed: Bool                     // false: the day is known, the time isn't
+    let league: String
+    let fight: Bool
+    let channels: [SportChannel]
+    var id: String { "\(name)|\(Int(start))" }
+    var booked: Bool { channels.contains { $0.rec ?? false } }
+    func soon(_ now: Double) -> Bool { timed && start - 900 <= now && (stop > 0 ? stop : start + 3 * 3600) > now }
+}
+
+struct SportCalendar: Decodable, Sendable {
+    let games: [SportGame]
+    let following: [SportFollow]
+    let looking: [String]
+    var nokey: Bool?
+    var days: [(String, [SportGame])] {
+        var out: [(String, [SportGame])] = []
+        for g in games.sorted(by: { $0.start < $1.start }) {
+            let d = friendlyDay(g.start)
+            if out.last?.0 == d { out[out.count - 1].1.append(g) } else { out.append((d, [g])) }
+        }
+        return out
+    }
+}
+
+struct WhereList: Decodable, Sendable { let channels: [FoundChannel] }
+
+/// Is a picture coming from a channel? "ok", "bad", or "busy" (not tested: the connections are needed)
+struct ChannelCheck: Decodable, Hashable, Sendable {
+    let state: String
+    var height: Int?
+    var said: String { state == "ok" ? "✓ Works" + (height.map { $0 >= 2000 ? ", 4K" : ", \($0)p" } ?? "") : state == "bad" ? "✗ No picture" : state == "wait" ? "Testing…" : "Not tested" }
+    /// Working ones first, the dead ones last
+    static func rank(_ c: ChannelCheck?) -> Int { c?.state == "ok" ? 0 : c?.state == "bad" ? 2 : 1 }
+}
+
+/// The channels in the order to try them: working, best picture first, then untested, then dead
+func inOrder(_ l: [FoundChannel], _ tests: [Int: ChannelCheck]) -> [FoundChannel] {
+    l.enumerated().sorted { a, b in
+        let x = tests[a.element.id], y = tests[b.element.id], p = ChannelCheck.rank(x), q = ChannelCheck.rank(y)
+        if p != q { return p < q }
+        if p == 0, (x?.height ?? 0) != (y?.height ?? 0) { return (x?.height ?? 0) > (y?.height ?? 0) }
+        return a.offset < b.offset
+    }.map(\.element)
 }
 
 struct FoundChannel: Decodable, Hashable, Identifiable, Sendable {
@@ -652,6 +733,15 @@ struct API: Sendable {
         var c = URLComponents(); c.path = "/api/live/search"; c.queryItems = [URLQueryItem(name: "q", value: q)]
         return try await decode(request(c.string ?? "/api/live/search"))
     }
+    func sportCalendar() async throws -> SportCalendar { try await decode(request("/api/sports/calendar")) }
+    func whereToWatch(_ g: SportGame) async throws -> [FoundChannel] {
+        var c = URLComponents(); c.path = "/api/sports/where"
+        c.queryItems = [URLQueryItem(name: "name", value: g.name), URLQueryItem(name: "at", value: String(Int(g.start))), URLQueryItem(name: "timed", value: String(g.timed)),
+                        URLQueryItem(name: "league", value: g.league), URLQueryItem(name: "fight", value: String(g.fight))]
+        let l: WhereList = try await decode(request((c.string ?? "").replacingOccurrences(of: "+", with: "%2B")))
+        return l.channels
+    }
+    func check(_ channel: Int) async throws -> ChannelCheck { try await decode(request("/api/live/\(channel)/check", [:])) }
     func keepRecording(_ id: Int, _ on: Bool) async throws { _ = try await send(request("/api/recordings/\(id)/keep", ["keep": on])) }
     func downloads() async throws -> Downloads { try await decode(request("/api/downloads")) }
     func notices() async throws -> Notices { try await decode(request("/api/notices")) }

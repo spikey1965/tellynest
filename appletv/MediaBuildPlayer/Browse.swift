@@ -6,6 +6,7 @@ enum Route: Hashable {
     case person(String)
     case group(kind: String, name: String, collection: Bool)
     case pick(Pick, Bool)
+    case whereToWatch(SportGame)
 }
 
 /// What's playing on top of everything.
@@ -36,15 +37,17 @@ final class Stage {
     private(set) var live: LiveModel?
     var corner = false          // the Live TV page is open, so there is a corner
 
-    func watch(_ c: Channel, app: AppModel, big: Bool = true, alts: [Channel] = []) {
+    func watch(_ c: Channel, app: AppModel, big: Bool = true, alts: [Channel] = [], auto: Bool = false) {
         let m: LiveModel
         if let l = live, !l.closed {
             m = l
             m.alts = alts
+            m.auto = auto
             if l.channel.id != c.id || !l.tuned { l.tune(c) }
         } else {
             m = LiveModel(c, app: app)
             m.alts = alts
+            m.auto = auto
             live = m
             m.begin()
         }
@@ -72,6 +75,7 @@ struct Pages<Content: View>: View {
                 case .person(let n): PersonView(name: n)
                 case .group(let kind, let name, let collection): GroupView(kind: kind, name: name, collection: collection)
                 case .pick(let p, let may): PickView(pick: p, mayRequest: may)
+                case .whereToWatch(let g): WhereView(game: g)
                 }
             }
         }

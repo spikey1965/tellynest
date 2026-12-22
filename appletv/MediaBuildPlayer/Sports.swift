@@ -10,17 +10,23 @@ struct SportsView: View {
     @State private var searching = false
     @State private var problem: String?
     @State private var kind = ""
+    @State private var coming: SportCalendar?
+    @State private var tab = "tv"
 
     var body: some View {
         Page {
             Text("Sports").font(.system(size: 44, weight: .bold)).padding(.horizontal, Look.edge).padding(.bottom, 12)
             if model.library.live {
-                search
-                if let found { results(found) }
-                liveSport
+                mine
+                if coming != nil { tabs }
+                if tab == "games", let c = coming { games(c) } else {
+                    search
+                    if let found { results(found) }
+                    liveSport
+                }
             }
             let library = model.library.titles.filter { ($0.sport ?? 0) > 0 }.sorted { ($0.newest ?? 0) > ($1.newest ?? 0) }
-            if !library.isEmpty {
+            if !library.isEmpty, tab == "tv" {
                 if model.library.live { heading("Your sport library") }
                 PosterGrid(titles: library)
             }
@@ -31,6 +37,78 @@ struct SportsView: View {
     private func load() async {
         guard model.library.live else { return }
         if let f = try? await model.api.sport() { feed = f }
+        if let c = try? await model.api.sportCalendar() { coming = c }          // a server before 0.61.4 doesn't let a TV ask: no tabs then
+    }
+
+    // ---------- what this person follows, and their folder ----------
+    @ViewBuilder private var mine: some View {
+        if let f = feed {
+            VStack(alignment: .leading, spacing: 8) {
+                if let l = f.following {
+                    Text(l.isEmpty ? "Showing every sport. Pick your leagues and teams on the website, and only those show here." : "Following " + l.map(\.said).joined(separator: ", "))
+                        .font(.system(size: 24)).foregroundStyle(Look.quiet).lineLimit(2)
+                }
+                if let b = f.folder {
+                    HStack(spacing: 18) {
+                        Text("My sports folder").font(.system(size: 24, weight: .semibold))
+                        if b.limit > 0 { ProgressView(value: b.full).tint(Look.amber).frame(width: 360) }
+                        Text(b.said).font(.system(size: 22)).foregroundStyle(Look.quiet)
+                    }
+                }
+            }
+            .padding(.horizontal, Look.edge).padding(.bottom, 16)
+        }
+    }
+
+    private var tabs: some View {
+        HStack(spacing: 18) {
+            Button("On TV") { tab = "tv" }.buttonStyle(Pill(main: tab == "tv"))
+            Button("Coming games") { tab = "games" }.buttonStyle(Pill(main: tab == "games"))
+        }
+        .padding(.horizontal, Look.edge).padding(.bottom, 18)
+        .focusSection()
+    }
+
+    // ---------- the sports calendar, as a list ----------
+    @ViewBuilder private func games(_ c: SportCalendar) -> some View {
+        let days = c.days
+        if c.following.isEmpty {
+            small("Pick the leagues or teams you like on the website (Sports, + Add league), and their games show here.")
+        } else if days.isEmpty {
+            small("No games found yet for what you follow.")
+        }
+        if !c.looking.isEmpty { small("Still getting games for " + c.looking.joined(separator: ", ") + ". Look again in a few minutes.") }
+        if c.nokey ?? false { small("Only games in the TV guide show here.") }
+        ForEach(days, id: \.0) { d in
+            sub(d.0)
+            ForEach(d.1) { g in gameLine(g) }
+        }
+    }
+
+    private func gameLine(_ g: SportGame) -> some View {
+        HStack(spacing: 22) {
+            Text(g.timed ? hourMinute(g.start) : "Time later").font(.system(size: 26, weight: .semibold)).foregroundStyle(Look.quiet).frame(width: 140, alignment: .leading)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(g.name).font(.system(size: 28, weight: .semibold)).lineLimit(1)
+                Text(gameSub(g)).font(.system(size: 22)).foregroundStyle(Look.quiet).lineLimit(1)
+            }
+            Spacer(minLength: 20)
+            if g.booked { Text("● Booked").font(.system(size: 22)).foregroundStyle(Look.amber) }
+            NavigationLink(value: Route.whereToWatch(g)) { Text("Where to watch") }.buttonStyle(Pill(main: g.soon(Date().timeIntervalSince1970)))
+        }
+        .padding(.horizontal, 22).padding(.vertical, 16)
+        .background(Look.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, Look.edge).padding(.bottom, 12)
+        .focusSection()
+    }
+
+    private func gameSub(_ g: SportGame) -> String {
+        let on: String = g.channels.isEmpty ? "not in the TV guide yet" : g.channels.prefix(3).map(\.name).joined(separator: ", ")
+        return g.league + "  ·  " + on
+    }
+
+    private func small(_ t: String) -> some View {
+        Text(t).font(.system(size: 24)).foregroundStyle(Look.quiet).padding(.horizontal, Look.edge).padding(.bottom, 12)
     }
 
     // ---------- search every channel ----------
@@ -129,14 +207,14 @@ struct SportsView: View {
     // ---------- live sport from the TV guide ----------
     @ViewBuilder private var liveSport: some View {
         let now = Date().timeIntervalSince1970
-        let all = (feed?.events ?? []).filter { $0.stop > now }
+        let all = (feed?.wanted ?? []).filter { $0.stop > now }
         let kinds = Array(Set(all.filter { !($0.fight ?? false) }.map(\.kind))).sorted()
         let main = all.filter { !($0.fight ?? false) && (kind.isEmpty || $0.kind == kind) }, fights = all.filter { $0.fight ?? false }
         heading("Live sport on TV")
         if feed == nil {
             Text("Loading the TV guide…").foregroundStyle(Look.quiet).padding(.horizontal, Look.edge)
         } else if all.isEmpty {
-            Text("No live sport in the TV guide for the next week.").foregroundStyle(Look.quiet).padding(.horizontal, Look.edge)
+            Text((feed?.following ?? []).isEmpty ? "No live sport in the TV guide for the next week." : "Nothing you follow is in the TV guide this week.").foregroundStyle(Look.quiet).padding(.horizontal, Look.edge)
         }
         if kinds.count > 1 {
             ScrollView(.horizontal) {
@@ -204,9 +282,10 @@ struct SportsView: View {
             if on, !e.channels.isEmpty {
                 Button((e.live ?? false) || !(e.fight ?? false) ? "Watch live" : "Watch") {
                     let l = chans(e)
-                    stage.watch(l[0], app: model, alts: Array(l.dropFirst()))
+                    stage.watch(l[0], app: model, alts: Array(l.dropFirst()), auto: true)
                 }.buttonStyle(Pill(main: true))
             }
+            if coming != nil, e.live ?? true { NavigationLink(value: Route.whereToWatch(asGame(e))) { Text("Channels") }.buttonStyle(Pill()) }
             if model.library.record, let c = e.channels.first {
                 if e.booked { Text("● Booked").font(.system(size: 22)).foregroundStyle(Look.amber) } else { Button("Record") { book(c.id, e.start, e.name) }.buttonStyle(Pill()) }
             }
@@ -215,6 +294,12 @@ struct SportsView: View {
         .background(Look.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal, Look.edge).padding(.bottom, 12)
         .focusSection()
+    }
+
+    /// "UFC" with "Holloway v Oliveira" under it: the fight's own name finds more channels
+    private func asGame(_ e: SportEvent) -> SportGame {
+        let s = e.sub ?? "", paired = e.name.range(of: " (v|vs|vs\\.|versus) ", options: [.regularExpression, .caseInsensitive]) != nil
+        return SportGame(name: paired || s.isEmpty ? e.name : s, start: e.start, stop: e.stop, timed: true, league: (e.mine ?? []).first ?? "", fight: e.fight ?? false, channels: e.channels)
     }
 
     private func recordedLine(_ r: SportRecorded) -> some View {

@@ -119,7 +119,7 @@ Keep port 8799 on your home network. For watching away, put a reverse proxy in f
 
 ## Apple TV
 
-Open `appletv/MediaBuildPlayer.xcodeproj` in Xcode. The app is behind the website: it doesn't have the sports calendar, Where to watch or the sports folders yet, and its newest code hasn't been built and tried on an Apple TV.
+Open `appletv/MediaBuildPlayer.xcodeproj` in Xcode. Adding leagues, invites and settings are done on the website. The newest sports pages haven't been tried on an Apple TV yet.
 
 Change `playerAddress` at the top of `App.swift` to your server, pick your own team and bundle ID, and run it on the Apple TV. With a free Apple account the app needs re-signing every 7 days.
 

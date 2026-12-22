@@ -28,9 +28,12 @@ struct GridView: View {
         var seen = Set<String>()
         return model.channels.map(\.group).filter { seen.insert($0).inserted }
     }
+    private static let sportOnly = "*sport"
+    private var hasSport: Bool { model.channels.contains { $0.sport ?? false } }
     private var shown: [Channel] {
-        model.channels.filter { c in
-            (group.isEmpty || (group == "*" ? c.fav : c.group == group)) && (everything || c.now != nil || c.next != nil || grid?.rows[String(c.id)] != nil)
+        let pick = group == Self.sportOnly && !hasSport ? "" : group
+        return model.channels.filter { c in
+            (pick.isEmpty || (pick == "*" ? c.fav : pick == Self.sportOnly ? c.sport ?? false : c.group == pick)) && (everything || c.now != nil || c.next != nil || grid?.rows[String(c.id)] != nil)
         }
     }
 
@@ -135,6 +138,7 @@ struct GridView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Button("All channels") { group = "" }.buttonStyle(TabLook(on: group.isEmpty))
+                if hasSport { Button("Sports only") { group = Self.sportOnly }.buttonStyle(TabLook(on: group == Self.sportOnly)) }
                 ForEach(groups, id: \.self) { g in Button(g) { group = g }.buttonStyle(TabLook(on: group == g)) }
                 Button("★ Favourites") { group = "*" }.buttonStyle(TabLook(on: group == "*"))
                 Button(everything ? "Hide channels without a guide" : "Show channels without a guide") { everything.toggle() }.buttonStyle(TabLook(on: false))
