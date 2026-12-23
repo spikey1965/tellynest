@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.71.1)
+## Unreleased (0.71.2)
 
 Not released yet.
 
@@ -16,6 +16,7 @@ Added since 0.61.4:
 - Settings > Connected Devices, Reports with library health in it, and picture cards for what's being watched.
 - 4K away from home, if you choose it.
 - Each person can ask for their own Plex history to be brought over.
+- HDHomeRun tested with a real box and aerial. Freeview names match the guide when only the spaces differ (5USA and 5 USA), and Channel 5 is found too.
 - A closed live channel gives its connection back after about 5 seconds.
 
 ## 0.61.4

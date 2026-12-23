@@ -429,6 +429,9 @@ def automap(c, fuzzy=True):
                     lst.append(r)
     if not by_id:
         return 0
+    by_tight = {}
+    for k, l in by_key.items():
+        by_tight.setdefault(matching.tight(k), []).extend(l)
     fz = matching.Fuzzy(by_key) if fuzzy else None
     hits = []
     for ch in c.execute("""SELECT ch.id, ch.tvg_id, ch.match_key, ch.enabled, ch.group_title,
@@ -442,6 +445,10 @@ def automap(c, fuzzy=True):
         hit = by_id.get(matching.id_key(ch["tvg_id"])) if ch["tvg_id"] and not (tvg_cc and cc != tvg_cc) else None
         if hit is None:
             hit = matching.pick_for_country(by_key.get(ch["match_key"]), cc)
+            if hit is None and ch["match_key"]:                  # the same name with its spaces in other places
+                near = by_tight.get(matching.tight(ch["match_key"])) or []
+                if cc or len({matching.xml_country(r["xml_id"]) for r in near}) == 1:      # no guessing between countries
+                    hit = matching.pick_for_country(near, cc, exact=False)
             if hit is None and fuzzy and ch["enabled"]:
                 k = fz.match(ch["match_key"])
                 hit = matching.pick_for_country(by_key.get(k), cc, exact=False) if k else None

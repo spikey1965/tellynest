@@ -21,7 +21,7 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 
 </details>
 
-The films are Blender's free ones, and the channels and family in the pictures are made up.
+The films are Blender's free ones and the family is made up. The guide and channel list show UK Freeview from an HDHomeRun on an aerial; Tellynest comes with no channels. Channel names and logos belong to their owners.
 
 ## What it does
 
@@ -29,7 +29,7 @@ The films are Blender's free ones, and the channels and family in the pictures a
 - **Plays anything.** It sends the file as it is when the device can play it, and converts it on the fly when it can't. An NVIDIA card makes this quick; without one it uses the processor.
 - **4K HDR and surround** on the Apple TV. Phones and browsers get 1080p and stereo, which is what they can play.
 - **Automatic quality** that drops down when the connection is slow, with a choice of 1080p, 720p and 480p.
-- **Live TV and a TV guide** from an M3U playlist or an Xtream login you have the right to use, with an XMLTV guide you add, including a picture-in-the-corner guide. You can record a programme or a whole series. HDHomeRun is supported (`http://HDHOMERUN-IP/lineup.m3u`), but hasn't been tested with a real box yet. No live TV? Then it simply doesn't show.
+- **Live TV and a TV guide** from an M3U playlist or an Xtream login you have the right to use, with an XMLTV guide you add, including a picture-in-the-corner guide. You can record a programme or a whole series. It works with an **HDHomeRun** and an aerial: add `http://HDHOMERUN-IP/lineup.m3u` as an M3U source. Tested with a CONNECT DUO on UK Freeview, where channels keep the box's own numbers. No live TV? Then it simply doesn't show.
 - **Channels your way**: switch them on or off, renumber them, and change the guide on any channel.
 - **Pack for a trip**: say how many hours you need, and it makes smaller copies of the next episodes to download.
 - **People pages**: press an actor or director to see what else they've made. Needs your own free TMDB key.
@@ -93,6 +93,8 @@ Channels arrive switched off, because providers often have thousands. Under **Ch
 
 Live sport is found by channel name, and for now that means UK channels: Sky Sports, TNT Sports, Premier Sports, Eurosport and a few more. BBC, ITV and other free channels count too, and so do DAZN and pay-per-view channels when the game is in the channel's name.
 
+**HDHomeRun:** a box lists everything your aerial can see, and some of it won't play. Internet-only channels send no picture over the aerial, and some channels, like BBC Three and BBC Four, only broadcast in the evening. Set the number of streams to the number of tuners in the box.
+
 Tellynest comes with no channels and no provider. You need your own subscription.
 
 ## Sportarr (optional)
@@ -143,7 +145,7 @@ Change `playerAddress` at the top of `App.swift` to your server, pick your own t
 
 ## Tests
 
-`tools/test.sh` runs 277 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
+`tools/test.sh` runs 279 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
 
 ## Licence
 

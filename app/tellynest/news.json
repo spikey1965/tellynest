@@ -1,4 +1,9 @@
 [
+  {"version": "0.71.2", "when": "December 2026", "all": [
+    "More live channels find their TV guide by themselves."
+  ], "admin": [
+    "Freeview names from an HDHomeRun match the guide when only the spaces differ, like 5USA and 5 USA. Channel 5 is found too."
+  ]},
   {"version": "0.71.1", "when": "December 2026", "all": [
     "Changing live channels is quicker when all your connections were in use."
   ], "admin": [

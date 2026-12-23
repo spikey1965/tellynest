@@ -30,7 +30,7 @@ from . import anywhere, converting
 from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
 
-VERSION = "0.71.1"
+VERSION = "0.71.2"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
