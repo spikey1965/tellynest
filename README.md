@@ -53,6 +53,8 @@ The films are Blender's free ones, and the channels and family in the pictures a
 - **Where to watch**: every channel you have that's showing a game, tested to see which ones work. If the channel you're watching fails, it moves to the next.
 - **A sports folder for each person** (100 GB), with a Keep button. Sport recordings nobody keeps are deleted after 30 days, which you can change.
 - **Chromecast** (Chrome on Android and computers) and **AirPlay** (Safari on iPhone and iPad).
+- **At home and away**: made for your home network, and it works away from home too once you've set that up (see below).
+- **Phones and tablets**: use it in the browser, and add it to the home screen. iPhone, iPad and Android apps are being looked into.
 - **Apple TV app** in `appletv/`, built with Xcode.
 
 ## Getting started
