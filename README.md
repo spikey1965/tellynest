@@ -4,17 +4,19 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 
 > **This is a beta.** My family uses it every day, but other homes will find things we haven't. Please [report a problem](https://github.com/spikey1965/tellynest/issues/new/choose) when something goes wrong, and keep your current media server until you trust this one. Tellynest only ever reads your films and shows.
 
-![A film's page, with Play, Pack for a trip and Something's wrong](docs/film.jpg)
+![A film's page, with Play, Pack for a trip and Report an issue](docs/film.jpg)
 
 | | |
 |---|---|
 | ![The TV guide](docs/guide.jpg) **Live TV and guide** | ![Channel numbers, switches and guides](docs/channels.jpg) **Your channels, your way** |
 | ![Record or Record series](docs/record.jpg) **Record one or the series** | ![Choosing teams to follow](docs/teams.jpg) **Follow your local team** |
 | ![Daily limits and a bedtime](docs/screen-time.jpg) **Screen time for children** | ![Yes or No on a film](docs/movie-night.jpg) **Movie night** |
+| ![Dragging Live TV up the side menu](docs/organise.jpg) **Put the menu in your order** | ![The player, with its buttons along the bottom](docs/player.jpg) **Simple player controls** |
 
 <details><summary>More pictures</summary>
 
 ![Home page](docs/home.jpg)
+![My Sports, with suggestions of leagues to follow](docs/sports.jpg)
 ![Quick setup or Full setup](docs/setup.jpg)
 ![Pack for a trip](docs/pack.jpg)
 ![Problems people reported](docs/reports.jpg)
@@ -39,6 +41,8 @@ The films are Blender's free ones and the family is made up. The guide and chann
 - **Continue watching**, with Mark watched and Remove, and a Mark watched button next to Play.
 - **Seasons and episodes with pictures**: a poster card for each season and a picture for each episode.
 - **Calendar**: a month at a time with new episodes of your shows, films in cinemas or out to stream, and new series. Click a day to see everything on it.
+- **Your own menu**: press Organise menu, drag things into place, then Done. Anything you hide goes under More.
+- **Box sets**: films that belong together, each set with its own page.
 - **Badges and scores**: New, 4K, Dolby Vision or HDR on posters; IMDb, Rotten Tomatoes, Metacritic and TMDB scores; your own reviews with stars.
 - **Sports** from Sportarr: each league opens like a show, each event like an episode.
 - **Discover**: new films and series, with an "In library" tag and a Request button that sends things to Seerr.
@@ -47,7 +51,7 @@ The films are Blender's free ones and the family is made up. The guide and chann
 - **Profiles for the family** inside one account, with age limits, a PIN, and **screen time** for children: a daily limit for weekdays and another for weekends, plus a bedtime. It's counted on the server across every screen. A grown-up's PIN adds half an hour.
 - **Movie night**: pick who's watching, everyone says yes or no to films on their own phone, and it shows the ones you all said yes to.
 - **Download progress** on posters, and a bell when something you asked for is ready.
-- **"Something's wrong"** on any film or episode. You can check the file, or have Radarr or Sonarr fetch a new copy.
+- **Report an issue** on any film or episode. You can check the file, or have Radarr or Sonarr fetch a new copy.
 - **Live sport from the TV guide**, with Watch live and Record. Each person follows their own leagues and teams.
 - **Sports calendar**: the coming games of the teams and leagues you follow (needs your own TheSportsDB key, or Sportarr; without either it shows what's in your TV guide).
 - **Where to watch**: every channel you have that's showing a game, tested to see which ones work. If the channel you're watching fails, it moves to the next.
