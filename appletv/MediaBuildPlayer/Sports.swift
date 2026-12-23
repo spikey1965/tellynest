@@ -15,7 +15,7 @@ struct SportsView: View {
 
     var body: some View {
         Page {
-            Text("Sports").font(.system(size: 44, weight: .bold)).padding(.horizontal, Look.edge).padding(.bottom, 12)
+            Text("My Sports").font(.system(size: 44, weight: .bold)).padding(.horizontal, Look.edge).padding(.bottom, 12)
             if model.library.live {
                 mine
                 if coming != nil { tabs }
@@ -27,7 +27,7 @@ struct SportsView: View {
             }
             let library = model.library.titles.filter { ($0.sport ?? 0) > 0 }.sorted { ($0.newest ?? 0) > ($1.newest ?? 0) }
             if !library.isEmpty, tab == "tv" {
-                if model.library.live { heading("Your sport library") }
+                if model.library.live { heading("My sport library") }
                 PosterGrid(titles: library)
             }
         }
@@ -73,7 +73,7 @@ struct SportsView: View {
     @ViewBuilder private func games(_ c: SportCalendar) -> some View {
         let days = c.days
         if c.following.isEmpty {
-            small("Pick the leagues or teams you like on the website (Sports, + Add league), and their games show here.")
+            small("Pick the leagues or teams you like on the website (My Sports, + Add league), and their games show here.")
         } else if days.isEmpty {
             small("No games found yet for what you follow.")
         }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.75.4 (beta), 23 December 2026
+
+Fixes since 0.75.2:
+
+- Settings, Devices opens when Tellynest is started from a home screen icon. Before, it showed an error, so you couldn't sign a TV in there.
+- The Dashboard no longer shows "sports: FileNotFoundError" when you don't have a sports folder. The same goes for any other media folder you've never had. It still warns you if a folder you use goes missing.
+- The Apple TV app has My Sports and Box sets with their own pictures, and its code screen tells you the right place to type the code.
+
 ## 0.75.2 (beta), 23 December 2026
 
 Changes from the first round of testing, since 0.72.0:

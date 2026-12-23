@@ -129,6 +129,7 @@ struct Art: View {
     var fit = false
     var space: CGFloat = 28
     var back = Look.panel
+    var other = ""                      // shown when the first one can't be had
     @Environment(AppModel.self) private var model
     @State private var image: UIImage?
     private static let cache: NSCache<NSString, UIImage> = {
@@ -149,7 +150,10 @@ struct Art: View {
         .task(id: path) {
             if let hit = Self.cache.object(forKey: path as NSString) { image = hit; return }
             image = nil
-            guard !path.isEmpty, let data = try? await model.api.image(path), let raw = UIImage(data: data) else { return }
+            guard !path.isEmpty else { return }
+            var found = (try? await model.api.image(path)).flatMap { UIImage(data: $0) }
+            if found == nil, !other.isEmpty, other != path, !Task.isCancelled { found = (try? await model.api.image(other)).flatMap { UIImage(data: $0) } }
+            guard let raw = found else { return }
             let ready = await raw.byPreparingForDisplay() ?? raw
             Self.cache.setObject(ready, forKey: path as NSString, cost: Int(ready.size.width * ready.size.height * ready.scale * ready.scale * 4))
             if !Task.isCancelled { image = ready }

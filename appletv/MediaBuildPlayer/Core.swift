@@ -22,6 +22,11 @@ struct Library: Decodable, Sendable {
     var lists: [OwnList]?               // this person's own lists (server 0.43)
     var recs: Bool?                     // recordings can be watched, even with no live TV (server 0.61)
     var role: String?                   // "admin" sees every channel in Sports search (server 0.56)
+    var sets: [String]?                 // box sets with a picture of their own (server 0.73)
+    func boxset(_ name: String) -> String? {
+        guard sets?.contains(name) == true, let n = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
+        return "/api/boxset?name=" + n
+    }
     static let empty = Library(titles: [], continue: [], soon: [], user: "", live: false, record: false)
 }
 
@@ -302,7 +307,7 @@ struct Notices: Decodable, Sendable { let items: [Notice]; let unread: Int }
 // ---------- server 0.52: screen time for profiles ----------
 struct ScreenState: Decodable, Sendable { let limited: Bool; let left: Int?; let reason: String? }
 
-/// "Something's wrong" (server 0.50): what can be said about a film or episode
+/// "Report an issue" (server 0.50): what can be said about a film or episode
 let problemReasons: [(key: String, name: String)] = [("noplay", "Won't play"), ("language", "Wrong language"), ("sync", "Sound out of sync"), ("picture", "Bad picture"),
                                                      ("wrong", "Wrong film or episode"), ("subs", "Subtitles wrong or missing"), ("other", "Something else")]
 

@@ -127,9 +127,9 @@ struct TitleView: View {
         }
     }
 
-    /// "Something's wrong": goes to the admin, who can fix it (server 0.50)
+    /// "Report an issue": goes to the admin, who can fix it (server 0.50)
     private func problemMenu(_ i: Item) -> some View {
-        Menu("Something's wrong") {
+        Menu("Report an issue") {
             ForEach(problemReasons, id: \.key) { r in
                 Button(r.name) {
                     guard let f = i.files.first else { return }

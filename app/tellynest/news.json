@@ -1,4 +1,14 @@
 [
+  {"version": "0.75.4", "when": "December 2026", "all": [
+    "Small fixes behind the scenes."
+  ], "admin": [
+    "The Dashboard no longer shows an error for a media folder you've never had, like sports or 4K. It still warns you if a folder you use goes missing."
+  ]},
+  {"version": "0.75.3", "when": "December 2026", "all": [
+    "Fixed: Devices didn't open when Tellynest was started from the home screen, so a TV couldn't be signed in there."
+  ], "admin": [
+    "The Apple TV app can now load the pictures for box sets."
+  ]},
   {"version": "0.75.2", "when": "December 2026", "all": [
     "Your Sports is now called My Sports."
   ], "admin": [

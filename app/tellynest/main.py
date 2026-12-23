@@ -31,7 +31,7 @@ from . import anywhere, converting
 from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
 
-VERSION = "0.75.2"
+VERSION = "0.75.4"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -146,7 +146,7 @@ if tuner:
     app.include_router(tuner_admin.make_router(lambda request: admin(request)))
 OPEN = {"/", "/health", "/api/setup", "/api/setup/admin", "/api/login", "/api/invite/check", "/api/invite/accept", "/sw.js", "/api/tv/start", "/api/tv/collect"}
 # What a TV's key is good for: browsing and playing. Never accounts, invites, passwords or approving another TV.
-TV_MAY = re.compile(r"/hls/.+|/api/(screen|report|library|person|logout|live|recordings|languages|discover|calendar|profiles|profiles/switch|lists|home/because|home/season|sports/calendar|sports/where)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover|lists)/.+")
+TV_MAY = re.compile(r"/hls/.+|/api/(boxset|screen|report|library|person|logout|live|recordings|languages|discover|calendar|profiles|profiles/switch|lists|home/because|home/season|sports/calendar|sports/where)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover|lists)/.+")
 
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off

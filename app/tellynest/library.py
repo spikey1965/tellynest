@@ -149,11 +149,19 @@ def scan():
         return False
     state.update(running=True, error=None)
     try:
-        t = time.time()
-        for root, kind in active():
+        t, libs, missing = time.time(), active(), 0
+        for root, kind in libs:
             try:
                 extras = []
                 found = list(_walk(root, kind, extras=extras))
+            except FileNotFoundError:            # 0.75.4: most people don't have all five folders, so only one that used to have something, or was picked by hand, is worth a warning
+                missing += 1
+                with db.conn() as c:
+                    if c.execute("SELECT 1 FROM files WHERE root=?", (root,)).fetchone():
+                        state["error"] = f"The {folder(root)} folder can't be found, so the old list was kept"
+                    elif folder(root) != root:   # picked by hand, so it should be there
+                        state["error"] = f"The {folder(root)} folder can't be found"
+                continue
             except OSError as e:
                 state["error"] = f"{root}: {type(e).__name__}"
                 continue
@@ -181,6 +189,8 @@ def scan():
                 gone = [r["id"] for r in c.execute("SELECT id, path FROM files WHERE root=?", (root,)) if r["path"] not in seen]
                 c.executemany("DELETE FROM files WHERE id=?", [(i,) for i in gone])
                 save_extras(c, root, extras)
+        if libs and missing == len(libs) and not state["error"]:
+            state["error"] = "None of the folders could be found. Check them in Settings, Libraries."
         scan_soon()
         with db.conn() as c:
             c.execute("UPDATE titles SET added=COALESCE((SELECT MAX(mtime) FROM files WHERE title_id=titles.id AND root NOT LIKE '%:%'), added)")

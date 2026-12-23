@@ -314,7 +314,7 @@ struct BrowseView: View {
         Page {
             HStack(alignment: .center, spacing: 10) {
                 Text(kind == "film" ? "Films" : "TV Shows").font(.system(size: 44, weight: .bold)).padding(.trailing, 24)
-                ForEach(["Recommended", "Library", "Collections", "Categories"], id: \.self) { t in
+                ForEach(["Recommended", "Library"] + (kind == "film" ? ["Box sets"] : []) + ["Categories"], id: \.self) { t in
                     Button(t) { tab = t }.buttonStyle(TabLook(on: tab == t))
                 }
                 Spacer()
@@ -324,7 +324,7 @@ struct BrowseView: View {
             Rectangle().fill(Look.line).frame(height: 1).padding(.horizontal, Look.edge).padding(.bottom, 30)
             switch tab {
             case "Library": library(picks)
-            case "Collections": collections(picks)
+            case "Box sets": collections(picks)
             case "Categories": categories(picks)
             default: recommended(picks)
             }
@@ -336,7 +336,7 @@ struct BrowseView: View {
         PosterShelf(name: kind == "film" ? "Newest films" : "Newest TV", titles: p.newest)
         PosterShelf(name: kind == "film" ? "Latest releases" : "Latest shows", titles: p.latest)
         PosterShelf(name: kind == "film" ? "Highly rated films you haven't watched" : "Highly rated shows", titles: p.rated)
-        if let c = p.collectionShelf { PosterShelf(name: (kind == "film" ? "Collection: " : "From ") + c.name, titles: Array(c.titles.prefix(20))) }
+        if let c = p.collectionShelf { PosterShelf(name: (kind == "film" ? "Box set: " : "From ") + c.name, titles: Array(c.titles.prefix(20))) }
         ForEach(p.genreShelves(3), id: \.name) { g in PosterShelf(name: "\(g.name) \(word) to try", titles: g.titles) }
         SoonShelf(kind: kind)
     }
@@ -371,10 +371,12 @@ struct BrowseView: View {
         Choice(label: label, value: value, options: options)
     }
 
+    private func film(_ l: [Title]) -> String { "/api/art/\(l.first?.id ?? 0)/poster" }
+
     @ViewBuilder private func collections(_ p: Picks) -> some View {
-        let l = kind == "film" ? p.collections : p.collections.sorted { $0.titles.count > $1.titles.count }
+        let l = p.collections
         HStack(spacing: 16) {
-            Text(kind == "film" ? "Film series" : "By channel or service").font(Look.heading)
+            Text("Box sets").font(Look.heading)
             Text("\(l.count)").font(Look.heading).foregroundStyle(Look.quiet)
         }
         .padding(.horizontal, Look.edge).padding(.bottom, 10)
@@ -382,7 +384,7 @@ struct BrowseView: View {
             ForEach(l, id: \.name) { c in
                 VStack(alignment: .leading, spacing: 13) {
                     NavigationLink(value: Route.group(kind: kind, name: c.name, collection: true)) {
-                        Art(path: "/api/art/\((kind == "film" ? c.titles : Picks.best(c.titles)).first?.id ?? 0)/poster", name: c.name)
+                        Art(path: model.library.boxset(c.name) ?? film(c.titles), name: c.name, other: film(c.titles))
                             .frame(width: Poster.width, height: Poster.width * 1.5)
                             .overlay(alignment: .topTrailing) { Tag(text: "\(c.titles.count)") }
                     }

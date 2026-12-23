@@ -32,7 +32,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scene
 
     enum Part: String, CaseIterable, Identifiable {
-        case search = "Search", home = "Home", discover = "Discover", calendar = "Calendar", watchlist = "Watchlist", films = "Films", shows = "TV Shows", sports = "Sports", live = "Live TV", recordings = "Recordings", account = "Account"
+        case search = "Search", home = "Home", discover = "Discover", calendar = "Calendar", watchlist = "Watchlist", films = "Films", shows = "TV Shows", sports = "My Sports", live = "Live TV", recordings = "Recordings", account = "Account"
         var id: String { rawValue }
         var icon: String {
             switch self {
@@ -197,7 +197,7 @@ struct PairView: View {
         VStack(spacing: 44) {
             Mark(size: 130)
             Text("Sign in to Tellynest").font(.title2).bold()
-            Text("On your phone, open the player and go to Account, then Sign in a TV. Type this code:")
+            Text("On your phone or computer, open Tellynest and go to Settings, then Devices. Type this code:")
                 .font(.headline).foregroundStyle(.secondary)
             Text(code ?? "· · ·").font(.system(size: 150, weight: .bold, design: .monospaced)).foregroundStyle(Look.amber)
             Text(problem ?? "Waiting for you to approve it…").foregroundStyle(.secondary)

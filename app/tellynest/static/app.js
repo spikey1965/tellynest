@@ -1648,7 +1648,7 @@ let installer = null;
 addEventListener("beforeinstallprompt", e => { e.preventDefault(); installer = e; });
 if (isSecureContext && navigator.serviceWorker) navigator.serviceWorker.register("/sw.js").catch(() => {});
 function phoneHelp() {
-  if (matchMedia("(display-mode: standalone)").matches || navigator.standalone) return null;
+  if (matchMedia("(display-mode: standalone)").matches || navigator.standalone) return [];
   const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1), android = /Android/.test(navigator.userAgent);
   if (!isSecureContext && LIB.url) return [h("h2", {}, "Put it on your home screen"), h("p.mut", {}, "Open the player at ", h("a.link", {href: LIB.url}, LIB.url.replace("https://", "")), " on your phone or tablet first, then come back to Account there.")];
   return [h("h2", {}, "Put it on your home screen"), installer ? h("button", {onclick: async () => { const i = installer; installer = null; await i.prompt(); accountPage("devices"); }}, "Install the app") :
