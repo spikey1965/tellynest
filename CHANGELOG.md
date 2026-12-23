@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.75.2 (beta)
+## 0.75.2 (beta), 23 December 2026
 
 Changes from the first round of testing, since 0.72.0:
 
