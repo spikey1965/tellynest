@@ -1,3 +1,4 @@
 # made-up values in the tests
 5e97e41b4975b90583588444707d88cd14fee0c0:tests/test_people.py:generic-api-key:12
 5354e6175bf4a6d4fbe85f8ecf750b6535200422:tests/test_player.py:generic-api-key:1584
+48075f41f86b44c54db277c013ed1ad4f34662ae:tests/test_titleinfo.py:generic-api-key:7
