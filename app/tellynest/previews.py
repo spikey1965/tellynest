@@ -27,7 +27,7 @@ state = {"doing": None}
 
 def name(f):
     """The same file keeps its pictures; a replaced one gets new ones."""
-    return hashlib.sha1(f"{f['path']}|{f['size']}|{f['mtime']}".encode()).hexdigest()[:24]
+    return hashlib.sha1(f"{f['path']}|{f['size']}|{f['mtime']}".encode(), usedforsecurity=False).hexdigest()[:24]
 
 
 def folder(n=""):

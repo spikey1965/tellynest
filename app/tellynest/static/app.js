@@ -1105,11 +1105,13 @@ function openPlayer(title, item, file, pos, o = {}) {
   // picture in picture: keep watching in a small window while using the rest of the page or other apps
   const pipOK = document.pictureInPictureEnabled || HTMLVideoElement.prototype.webkitSupportsPresentationMode;
   const pip = () => { try { if (document.pictureInPictureElement) document.exitPictureInPicture(); else if (v.requestPictureInPicture) v.requestPictureInPicture().catch(e => toast("Picture in picture isn't available here.")); else v.webkitSetPresentationMode?.(v.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture"); } catch { toast("Picture in picture isn't available here."); } };
-  const ui = h("div.ui", {}, h("div.head", {}, h("button", {onclick: () => leave()}, "‹ Back"), h("div", {}, h("b", {}, title.title), h("div.sub", {}, title.kind === "show" ? epName(item) + "  " + (item.title || "") : title.year || ""))),
+  const ui = h("div.ui", {}, h("div.head", {}, h("button", {onclick: () => leave()}, "‹ Back"), h("div", {}, h("b", {}, title.title), h("div.sub", {}, title.kind === "show" ? epName(item) + "  " + (item.title || "") : title.year || "")),
+      h("div.headx", {},
+        file.id > 0 && title.kind !== "trailer" ? h("button", {onclick: () => { if (!me.casting) v.pause(); reportBox(file, title.kind === "show" ? `${title.title} ${epName(item)}` : title.title); }}, "Something's wrong") : null,
+        pipOK ? h("button", {onclick: pip, title: "Keep watching in a small window while you use other apps"}, "Picture in picture") : null)),
     h("div.foot", {}, timeRow, helpRow, h("div.seek", {}, now, h("div.track", {}, thumb, marks, seek), total), h("div.ctl", {}, playB, h("button", {onclick: () => jump(-10), "aria-label": "Back 10 seconds"}, "−10s"), h("button", {onclick: () => jump(30), "aria-label": "Forward 30 seconds"}, "+30s"), vol, info, h("span.gap"),
       nextItem ? h("button", {onclick: goNext}, "Next episode") : null, castB, airB = h("span.airslot"), h("label", {}, h("span", {}, "Subtitles"), subS), helpB, timeB, h("label", {}, h("span", {}, "Audio"), audS), h("label", {}, h("span", {}, "Sound"), sndS), chapL, h("label", {}, h("span", {}, "Quality"), qS), napPick(true),
-      file.id > 0 && title.kind !== "trailer" ? h("button", {onclick: () => { if (!me.casting) v.pause(); reportBox(file, title.kind === "show" ? `${title.title} ${epName(item)}` : title.title); }}, "Something's wrong") : null,
-      pipOK ? h("button", {onclick: pip, title: "Keep watching in a small window while you use other apps"}, "Picture in picture") : null, h("button", {onclick: full}, "Full screen"))));
+      h("button", {onclick: full}, "Full screen"))));
   // a trailer before a film: Skip goes on, and so does anything that goes wrong
   const onward = o.after && (() => { if (P === me) { nap.end ? leave() : o.after(); } }), passB = o.after && h("button.main.skipin", {onclick: () => { if (P === me) o.film(); }}, "Skip to the film");
   if (o.after) setTimeout(() => { if (P === me && !me.began) onward(); }, 15000);
@@ -1589,7 +1591,7 @@ async function recordingsPage() {
     part("Coming up", by("scheduled").map(r => line(r, keepBtn(r, recordingsPage), h("button.quiet", {onclick: () => act(`recordings/${r.id}/remove`, "Cancelled.")}, "Cancel")))),
     part("Series", d.rules.map(r => h("li", {}, h("div", {}, h("b", {}, r.title), h("div.sub", {}, r.chname)), sure("Stop recording series", "Press again to stop it", () => act(`rules/${r.id}/remove`, "That series won't be recorded any more."))))),
     part("Didn't work", by("failed").reverse().map(r => line(r, h("button.quiet", {onclick: () => act(`recordings/${r.id}/remove`, "Removed.")}, "Remove"))))].flat();
-  show(h("div.bar", {}, h("h1", {}, "Recordings"), LIB.record ? h("span.mut", {}, gb(d.free) + " free") : null), secs.length ? secs : h("p.empty", {}, "Nothing recorded yet. Press Record while watching a channel, or pick a later programme in Live TV."));
+  show(h("div.bar.recbar", {}, h("h1", {}, "Recordings"), LIB.record ? h("span.mut", {}, gb(d.free) + " free") : null), secs.length ? secs : h("p.empty", {}, "Nothing recorded yet. Press Record while watching a channel, or pick a later programme in Live TV."));
   recTimer = setTimeout(() => { if (location.hash === "#/recordings" && !P && LIB && !document.hidden && !document.querySelector("[data-sure]")) recordingsPage(); }, by("recording").length ? 10000 : 60000);
 }
 
@@ -1626,7 +1628,7 @@ async function invitePage(token) {
 }
 // ---------- 0.53: first-run setup (a new install only) and Radarr/Sonarr connections ----------
 const SETUP = {quick: true};           // 0.71: Quick is the account and the folders; Full also connects the apps
-const steps = n => h("ol.steps", {"aria-label": "Setup steps"}, (SETUP.quick ? ["Your account", "Media folders", "Done"] : ["Your account", "Media folders", "Your apps", "Done"]).map((t, i) => h("li", {class: i === n ? "on" : i < n ? "done" : "", "aria-current": i === n ? "step" : null}, t)));
+const steps = n => h("ol.steps", {"aria-label": "Setup steps"}, (SETUP.quick ? ["Your account", "Media folders", "Posters", "Done"] : ["Your account", "Media folders", "Posters", "Your apps", "Done"]).map((t, i) => h("li", {class: i === n ? "on" : i < n ? "done" : "", "aria-current": i === n ? "step" : null}, t)));
 function setupPage() {
   closePlayer(); $("#top").hidden = true;
   const code = h("input", {autocomplete: "off", autocapitalize: "characters", spellcheck: "false", maxlength: 12, placeholder: "ABCD-EFGH", required: true});
@@ -1660,7 +1662,7 @@ async function setupFolders() {
   kids.push(h("p.mut", {}, `In ${d.media} there ${d.found.length === 1 ? "is one folder" : `are ${d.found.length} folders`}. Pick which one holds what. Each film needs its own folder, and each show its own folder with its episodes in it, the way Radarr and Sonarr lay them out.`),
     ...sel.map(([k, s]) => field(libs.find(l => l[0] === k)[1], s)));
   if (d.loose) kids.push(h("p.warn", {}, `There ${d.loose === 1 ? "is a video" : `are ${d.loose} videos`} straight in ${d.media}. Put each film in a folder inside a Films folder, or it won't be found.`));
-  const f = form(kids, "Next", async () => { await api("setup/folders", {pick: Object.fromEntries(sel.map(([k, s]) => [k, s.value]))}); SETUP.quick ? setupDone() : setupArrs(); });
+  const f = form(kids, "Next", async () => { await api("setup/folders", {pick: Object.fromEntries(sel.map(([k, s]) => [k, s.value]))}); setupTmdb(); });
   f.className = "login setup"; f.append(again); show(f);
 }
 // 0.61: Sportarr: its address and key once, then the leagues come over by themselves and its IPTV provider can be added
@@ -1697,18 +1699,37 @@ async function sportsdbPart(after) {
     d.key ? sure("Forget the key", "Press again to forget it", async () => { try { await api("settings/sportsdb", {forget: true}); toast("Forgotten."); } catch (e) { toast(e.message); } after(); }) : null].filter(Boolean);
 }
 async function setupSportarr() {
-  show(h("div.login.setup", {}, h("h1", {}, "Sportarr"), steps(2), await sportarrPart(setupSportarr, true), h("button", {onclick: setupDone}, "Skip this")));
+  show(h("div.login.setup", {}, h("h1", {}, "Sportarr"), steps(3), await sportarrPart(setupSportarr, true), h("button", {onclick: setupDone}, "Skip this")));
 }
 async function setupArrs() {
   const done = () => setupSportarr();
   const part = await arrsPart(done, true);
-  show(h("div.login.setup", {}, h("h1", {}, "Radarr and Sonarr"), steps(2), part, h("button", {onclick: done}, "Skip this")));
+  show(h("div.login.setup", {}, h("h1", {}, "Radarr and Sonarr"), steps(3), part, h("button", {onclick: done}, "Skip this")));
 }
 function setupDone() {
-  show(h("div.login.setup", {}, h("h1", {}, "All set"), steps(SETUP.quick ? 2 : 3), h("p", {}, "Tellynest is looking through your folders now. Films and shows appear as it finds them."),
+  show(h("div.login.setup", {}, h("h1", {}, "All set"), steps(SETUP.quick ? 3 : 4), h("p", {}, "Tellynest is looking through your folders now. Films and shows appear as it finds them."),
     h("details.person", {}, h("summary", {}, h("b", {}, "Coming from Tunerkit?")), importPart(() => setupDone())),
     h("p.mut", {}, "Live TV, inviting the family and watching away from home can wait. They're on a short list in Settings > Dashboard."),
     h("button.main", {onclick: async () => { history.replaceState(null, "", "#/"); await load(); route(); }}, "Start watching")));
+}
+// 0.72: the free TMDB key: descriptions, posters and people pages, without Radarr or Sonarr
+async function tmdbPart(after, wizard) {
+  const d = await api("settings/tmdb"), key = h("input", {type: "password", autocomplete: "off", placeholder: d.key ? "Kept (type a new one to change it)" : "API key", "aria-label": "TMDB API key"});
+  const site = h("a", {href: "https://www.themoviedb.org/settings/api", target: "_blank", rel: "noopener noreferrer"}, "themoviedb.org");
+  const credit = h("p.sub", {}, "This product uses the TMDB API but is not endorsed or certified by TMDB."), n = x => x.toLocaleString(), lost = d.info.lost;
+  const far = !d.on ? d.host ? "This server's own job for it isn't running at the moment." : "" : d.done < d.titles ? `${n(d.done)} of ${n(d.titles)} titles looked up so far.` : `All ${n(d.titles)} titles are looked up.`;
+  const about = d.host ? "Press an actor, director or writer to see everything they've made, with what's in your library first."
+    : "Posters, descriptions, episode names and who's in it, for everything in your folders. It also lets you press an actor to see what else they've made.";
+  return [wizard ? null : h("h2", {}, d.host ? "People pages" : "Posters and descriptions"), h("p.mut", {}, about), far && !wizard ? h("p.mut", {}, far) : null,
+    ...[...new Set([d.note, d.info.note])].filter(Boolean).map(x => h("p.warn", {}, x)),
+    lost.length ? h("details.person", {}, h("summary", {}, h("b", {}, `${plural(lost.length, "title")} not found`)), h("p", {}, lost.join(", ")), h("p.sub", {}, "Name the folder like \"Sintel (2010)\". If it's still not found, or it's the wrong one, put TMDB's number at the end: \"Sintel (2010) {tmdb-45745}\".")) : null,
+    d.host ? null : h("p.mut", {}, "It needs a free key. Make an account at ", site, ", go to Settings > API, and copy the API key here."),
+    d.host ? null : form([field("TMDB key", key)], "Save", async () => { if (!key.value.trim()) throw new Error(wizard ? "Paste the key first, or press Skip this." : "Paste the key first."); const x = await api("settings/tmdb", {key: key.value.trim()}); toast(x.said); after(); }),
+    d.key && !wizard ? sure("Take the key away", "Press again to take it away", async () => { await api("settings/tmdb", {key: ""}); toast("Taken away."); after(); }) : null, credit].filter(Boolean);
+}
+async function setupTmdb() {
+  const next = () => SETUP.quick ? setupDone() : setupArrs();
+  show(h("div.login.setup", {}, h("h1", {}, "Posters and descriptions"), steps(2), await tmdbPart(next, true), h("button", {type: "button", onclick: next}, "Skip this"), h("p.sub", {}, "You can add it later in Settings > Libraries. Pictures called poster.jpg in a film's own folder are used without a key.")));
 }
 // Radarr/Sonarr: the address and key of each, kept on the server; the key is never shown again
 async function arrsPart(after, wizard) {
@@ -1726,7 +1747,7 @@ async function arrsPart(after, wizard) {
   const f = form(rows.map(r => r.box), wizard ? "Save and finish" : "Save", async () => {
     await api("settings/arrs", {change: Object.fromEntries(rows.map(r => [r.k, {url: r.url.value.trim(), key: r.key.value.trim()}]))}); toast("Saved."); after();
   });
-  return [h("h2", {}, "Radarr & Sonarr"), h("p.mut", {}, "Optional. With these, posters show what's downloading, \"Something's wrong\" can fetch a new copy, and films and shows get their descriptions and posters. The API key is in each one under Settings > General. Leave the 4K ones empty if you don't have them."), f];
+  return [h("h2", {}, "Radarr & Sonarr"), h("p.mut", {}, "Optional. With these, posters show what's downloading, \"Something's wrong\" can fetch a new copy, and films and shows get their descriptions and posters from them. The API key is in each one under Settings > General. Leave the 4K ones empty if you don't have them."), f];
 }
 // sign a TV in with the code it shows
 function tvPart(code) {
@@ -2360,7 +2381,7 @@ function watchingCards(l, act) {
   return [h("p.mut", {}, [(n => n === 1 ? "1 person watching" : `${n} people watching`)(new Set(l.map(w => w.who)).size), away.length ? `${away.length} away from home, using ${mb(sum(away))} of your upload` : null].filter(Boolean).join(" · ")), h("ul.nowcards", {}, l.map(card))];
 }
 const TODO = {folders: ["Your films and shows", "Nothing has been found yet. Check which folders are used.", "libraries"], live: ["Live TV", "Add an IPTV playlist or connect a tuner.", "live"], family: ["Invite the family", "Everyone gets their own account and history.", "users"],
-  away: ["Watch away from home", "See what's needed to use it outside your home.", "remote"], apps: ["Connect Radarr and Sonarr", "Shows what's downloading, and can fetch a new copy of a bad file.", "arrs"]};
+  away: ["Watch away from home", "See what's needed to use it outside your home.", "remote"], info: ["Get posters and descriptions", "Needs a free key from TMDB.", "libraries"], apps: ["Connect Radarr and Sonarr", "Shows what's downloading, and can fetch a new copy of a bad file.", "arrs"]};
 function todoPart(l, act) {
   if (!l) return [];
   return [h("h2", {}, "Finish setting up"), h("p.mut", {}, "All optional, in any order."), h("ul.lines", {}, l.map(({id, done}) => h("li" + (done ? ".tododone" : ""), {}, h("div", {}, h("b", {}, (done ? "✓ " : "") + TODO[id][0]), h("div.sub", {}, done ? "Done" : TODO[id][1])),
@@ -2407,12 +2428,7 @@ function ldoctorPart(L) {
     sure("Unpair", "Press again: the card goes from here", async () => { await api("settings/ldoctor/unlink", {}); toast("Unpaired. Remove Tellynest under Library Doctor's Settings → Phone app too."); route(); })];
 }
 async function setLibraries({act, again}) {
-  const pp = await api("settings/tmdb"), pk = h("input", {type: "password", autocomplete: "off", placeholder: pp.key ? "Kept (type a new one to change it)" : "API key", "aria-label": "TMDB API key"});
-  const progress = !pp.on ? pp.host ? "This server's own job for it isn't running at the moment." : "" : pp.done < pp.titles ? `${pp.done.toLocaleString()} of ${pp.titles.toLocaleString()} titles looked up so far.` : `All ${pp.titles.toLocaleString()} titles are looked up.`;
-  const people = [h("h2", {}, "People pages"), h("p.mut", {}, "Press an actor, director or writer to see everything they've made, with what's in your library first."), progress ? h("p.mut", {}, progress) : null, pp.note ? h("p.warn", {}, pp.note) : null,
-    pp.host ? null : [h("p.mut", {}, "It needs a free key from themoviedb.org: make an account there, then Settings > API."), form([field("TMDB key", pk)], "Save", async () => { if (!pk.value.trim()) throw new Error("Paste the key first."); const r = await api("settings/tmdb", {key: pk.value.trim()}); toast(r.said); again(); }),
-      pp.key ? sure("Take the key away", "Press again to take it away", async () => { await api("settings/tmdb", {key: ""}); toast("Taken away."); again(); }) : null],
-    h("p.sub", {}, "This product uses the TMDB API but is not endorsed or certified by TMDB.")].flat().filter(Boolean);
+  const people = await tmdbPart(again);
   const d = await api("settings"), rows = d.libs.map(l => {
     const on = h("input", {type: "checkbox", "aria-label": "Show " + l.name}), name = h("input", {value: l.name, maxlength: 40, required: true, "aria-label": "Name"}); on.checked = l.on;
     return {id: l.id, on, name, row: h("div.librow", {}, on, name, h("div.sub", {}, `${l.kind === "film" ? plural(l.titles, "film") : plural(l.titles, "show") + ", " + plural(l.files, "episode")}, ${gb(l.size)}`))}; });

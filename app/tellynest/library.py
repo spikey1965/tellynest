@@ -17,6 +17,7 @@ EPISODE = re.compile(r"S(\d{1,4})E(\d{1,4})(?:-?E(\d{1,4})|-(\d{2,3})(?!\d))?", 
 EXTRA_KINDS = {"trailer": "Trailer", "featurette": "Featurette", "behindthescenes": "Behind the scenes", "deleted": "Deleted scene", "interview": "Interview"}
 SKIP_DIRS = {"plex versions"}          # Plex's own copies
 EXTRA_DIRS = {"trailers", "extras", "featurettes", "behind the scenes", "deleted scenes", "interviews", "samples", "sample"}
+INFO = "tmdb-info.json"             # 0.72: what titleinfo.py found; Radarr's and Sonarr's own details win
 _lock = threading.Lock()
 state = {"running": False, "last": None, "error": None, "files": 0, "titles": 0}
 
@@ -203,13 +204,22 @@ def scan():
     return True
 
 
+def _json(name):
+    """One of the files in /config, or None when there isn't one"""
+    try:
+        with open(os.path.join(db.DATA, name)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
 def load_metadata():
     """Descriptions written by tools/import_metadata.py (read from Radarr/Sonarr on the host)."""
-    p = os.path.join(db.DATA, "metadata.json")
-    if not os.path.exists(p):
+    data = _json("metadata.json") or {}
+    mine = {k: i for k, i in (_json(INFO) or {}).items() if i.get("tmdb") and k not in data.get("titles", {})}
+    if not data and not mine:
         return
-    with open(p) as f:
-        data = json.load(f)
+    data = {"titles": data.get("titles", {}) | {k: i["title"] for k, i in mine.items()}, "episodes": data.get("episodes", []) + [[k, *e] for k, i in mine.items() for e in i["episodes"]]}
     with db.conn() as c:
         for key, m in data["titles"].items():
             c.execute("UPDATE titles SET title=?, year=COALESCE(?,year), overview=?, genres=?, rating=?, cert=?, runtime=?, cinema=?, home=?, collection=? WHERE key=?",
@@ -220,11 +230,10 @@ def load_metadata():
 
 def load_details():
     """Cast, reviews and similar titles, also written by tools/import_metadata.py."""
-    p = os.path.join(db.DATA, "details.json")
-    if not os.path.exists(p):
+    data, mine = _json("details.json"), _json(INFO)
+    if data is None and mine is None:
         return
-    with open(p) as f:
-        data = json.load(f)
+    data = {k: {"cast": i["cast"], "directors": i["directors"], "scores": i["scores"]} for k, i in (mine or {}).items() if i.get("tmdb")} | (data or {})
     with db.conn() as c:
         c.execute("DELETE FROM people_in")
         c.execute("DELETE FROM details")

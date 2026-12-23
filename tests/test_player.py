@@ -2076,7 +2076,7 @@ def test_setup_makes_the_first_admin_once(fresh):
     assert c.get("/api/setup").json() == {"needed": False}
     # 0.71: a new install gets a list of what's left, and each can be put away
     todo = lambda: {x["id"]: x["done"] for x in c.get("/api/dashboard").json()["todo"] or []}
-    assert todo() == {"folders": False, "live": False, "family": False, "away": bool(main.CAST_URL), "apps": False}
+    assert todo() == {"folders": False, "live": False, "family": False, "away": bool(main.CAST_URL), "apps": False, "info": False}
     assert c.post("/api/setup/checklist", json={"skip": "live"}).status_code == 200 and "live" not in todo() and c.post("/api/setup/checklist", json={"skip": "x"}).status_code == 400
     assert c.post("/api/setup/checklist", json={"skip": "all"}).status_code == 200 and c.get("/api/dashboard").json()["todo"] is None
     assert not c.get("/api/library").json()["menu"]["advanced"] and c.post("/api/account/advanced", json={"on": True}).status_code == 200 and c.get("/api/library").json()["menu"]["advanced"]

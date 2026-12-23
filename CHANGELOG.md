@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased (0.71.2)
+## 0.72.0 (beta)
 
-Not released yet.
+The first version for people to try, with ready-made images.
+
+- Posters, descriptions, casts and episode names without Radarr or Sonarr, with your own free TMDB key.
+- A `poster.jpg` in a film's own folder is used, with no key.
+- The film player keeps its buttons in one row on a laptop.
+- Images for x86-64 and 64-bit ARM.
+
+## 0.71.2
 
 Added since 0.61.4:
 

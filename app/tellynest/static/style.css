@@ -584,3 +584,9 @@ ol.steps li.on{background:var(--acc);color:var(--on-acc)}ol.steps li.done{color:
 .advmore{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;margin:16px 0 0;padding:16px 22px;border:1px dashed rgba(127,140,160,.4);border-radius:16px}.advmore>div{flex:1 1 220px;min-width:0}
 .setnav .advnav{display:flex;align-items:center;gap:10px;background:none;border:0;color:var(--mut);font:inherit;text-align:left;padding:7px 10px;min-height:44px;white-space:nowrap;cursor:pointer}.setnav .advnav:hover{color:var(--fg)}
 .setkind{display:grid;gap:4px;text-align:left;padding:16px 18px;height:auto;white-space:normal;line-height:1.4}.setkind b{font-size:18px}.setkind span{font-weight:400;font-size:15px}.tododone{opacity:.65}
+/* 0.71.2: the free space sits beside "Recordings", clear of the round buttons; the player's text gives way before a button drops to a second row */
+.recbar h1{margin-right:0}
+@media(min-width:701px){.ctl>.sub{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ctl>.sub~.gap{flex:none}.ctl button{white-space:nowrap}}
+.ui .headx{margin-left:auto;display:flex;gap:8px;flex:none}.ui .headx button{white-space:nowrap}.ui .headx:empty{display:none}
+@media(min-width:701px) and (max-width:1700px){.ctl .vol{width:100px}.ctl select{max-width:118px}}
+@media(max-width:700px){.ui .head{flex-wrap:wrap}.ui .head>div:not(.headx){flex:1 1 0}.ui .headx{margin:0;width:100%}.ui .headx button{font-size:14px;padding:6px 12px}}

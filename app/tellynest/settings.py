@@ -65,7 +65,7 @@ def clean(key, v):
         return v
     if key == "checklist":
         v = DEFAULTS["checklist"] | v if isinstance(v, dict) else {}
-        if set(v) != set(DEFAULTS["checklist"]) or v["on"] not in (0, 1) or not isinstance(v["skip"], list) or not set(map(str, v["skip"])) <= {"folders", "live", "family", "away", "apps"}:
+        if set(v) != set(DEFAULTS["checklist"]) or v["on"] not in (0, 1) or not isinstance(v["skip"], list) or not set(map(str, v["skip"])) <= {"folders", "live", "family", "away", "apps", "info"}:
             raise ValueError("That list isn't right.")
         return v
     if key == "anywhere":

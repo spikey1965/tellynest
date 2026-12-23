@@ -1,10 +1,11 @@
 # Tellynest: a home media server for your films, TV shows and live TV.
-# Start it:  docker compose up -d   (the first time it builds the image, which takes a few minutes), then open http://<this machine>:8799
+# Start it:   docker compose up -d      then open http://<this machine>:8799
+# Update it:  docker compose pull && docker compose up -d
 name: tellynest
 services:
   tellynest:
-    build: .
-    image: tellynest:latest
+    image: ghcr.io/spikey1965/tellynest:latest
+    # build: .                           # to build it yourself from the code instead of using the ready-made image
     container_name: tellynest
     restart: unless-stopped
     init: true

@@ -1,0 +1,22 @@
+name: Something doesn't work
+description: Tell me what went wrong
+body:
+  - type: markdown
+    attributes: {value: "Issues are public. Please take out passwords, your TV provider's address and the setup code."}
+  - type: textarea
+    id: what
+    attributes: {label: What happened?, description: "What you pressed, what happened, and what you expected."}
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: Tellynest version, description: "Settings shows it, or open http://your-server:8799/health"}
+    validations: {required: true}
+  - type: input
+    id: server
+    attributes: {label: What does it run on?, placeholder: "Synology DS920+, mini PC with Debian, Raspberry Pi 5..."}
+  - type: input
+    id: device
+    attributes: {label: What were you watching on?, placeholder: "Chrome on Windows, Safari on iPhone, Apple TV..."}
+  - type: textarea
+    id: logs
+    attributes: {label: Log, description: "docker logs tellynest --tail 100, with anything private taken out", render: text}

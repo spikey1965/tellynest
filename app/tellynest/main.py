@@ -25,12 +25,13 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 
 from . import alerts, arrs, auth, bazarr, subfix, chansearch, livepics, sportart, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, mysports, nights, recorder, reports, screen, settings, setup
+from . import titleinfo
 from . import chancheck, fixtures, sportarr          # 0.61
 from . import anywhere, converting
 from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
 
-VERSION = "0.71.2"
+VERSION = "0.72.0"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -124,6 +125,7 @@ async def lifespan(_):
     threading.Thread(target=subfix.run_forever, args=(_stop,), daemon=True).start()        # 0.69: only with Bazarr connected in Settings
     threading.Thread(target=pack.run_forever, args=(_stop,), daemon=True).start()        # 0.70: Pack for a trip
     threading.Thread(target=peoplepages.run_forever, args=(_stop,), daemon=True).start()        # 0.70: only with a TMDB key in Settings
+    threading.Thread(target=titleinfo.run_forever, args=(_stop,), daemon=True).start()     # 0.72: descriptions and posters without Radarr or Sonarr
     threading.Thread(target=sportarr.run_forever, args=(_stop,), daemon=True).start()      # 0.61: only with Sportarr connected in Settings
     threading.Thread(target=livepics.run_forever, args=(_stop,), daemon=True).start()      # 0.54: small copies of live sport pictures          # 0.53: only with /config/arrs.json, never with host-jobs
     threading.Thread(target=sportart.run_forever, args=(_stop,), daemon=True).start()      # 0.60: photos for the top of the Sports page
@@ -682,14 +684,16 @@ def trip_remove(pid: int, request: Request):
 def tmdb_get(request: Request):
     admin(request)
     with db.conn() as c:
-        return peoplepages.status(c)
+        return peoplepages.status(c) | {"info": titleinfo.status()}
 
 
 @app.post("/api/settings/tmdb")
 def tmdb_save(request: Request, key: str = Body("", embed=True, max_length=400)):
     admin(request)
     try:
-        return {"said": peoplepages.save_key(key)}
+        said = peoplepages.save_key(key)
+        titleinfo.poke()
+        return {"said": said}
     except PermissionError as e:
         raise HTTPException(409, str(e))
     except ValueError as e:
@@ -2320,7 +2324,7 @@ def checklist(c):
         return None
     done = {"folders": bool(c.execute("SELECT 1 FROM titles LIMIT 1").fetchone()), "live": bool(live.playlist_url()),
             "family": c.execute("SELECT COUNT(*) FROM users WHERE parent IS NULL").fetchone()[0] > 1 or bool(c.execute("SELECT 1 FROM invites LIMIT 1").fetchone()),
-            "away": bool(CAST_URL), "apps": arrs.host_jobs() or any(a["key"] for a in arrs.status()["arrs"].values())}
+            "away": bool(CAST_URL), "info": arrs.host_jobs() or bool(peoplepages.key()) or any(a["key"] for a in arrs.status()["arrs"].values()), "apps": arrs.host_jobs() or any(a["key"] for a in arrs.status()["arrs"].values())}
     left = [{"id": k, "done": v} for k, v in done.items() if k not in x["skip"]]
     return left if any(not i["done"] for i in left) else None
 

@@ -1,8 +1,15 @@
 [
-  {"version": "0.71.2", "when": "December 2026", "all": [
-    "More live channels find their TV guide by themselves."
+  {"version": "0.72.0", "when": "December 2026", "all": [
+    "More films and shows have a poster, a description and episode names."
   ], "admin": [
-    "Freeview names from an HDHomeRun match the guide when only the spaces differ, like 5USA and 5 USA. Channel 5 is found too."
+    "Posters, descriptions, episode names and casts without Radarr or Sonarr, with a free TMDB key in Settings > Libraries. Pictures called poster.jpg in a film's own folder are used too, with no key."
+  ]},
+  {"version": "0.71.2", "when": "December 2026", "all": [
+    "More live channels find their TV guide by themselves.",
+    "The film player keeps its buttons in one row on a laptop. Something's wrong and Picture in picture are now at the top right."
+  ], "admin": [
+    "Freeview names from an HDHomeRun match the guide when only the spaces differ, like 5USA and 5 USA. Channel 5 is found too.",
+    "The free space on the Recordings page is no longer hidden behind the round buttons."
   ]},
   {"version": "0.71.1", "when": "December 2026", "all": [
     "Changing live channels is quicker when all your connections were in use."

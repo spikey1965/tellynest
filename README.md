@@ -2,7 +2,7 @@
 
 Your own films, TV shows and live TV in one place, on a browser, a phone or an Apple TV. It's like Plex, but it runs in your house, needs no account anywhere else, and sends no usage data to anyone.
 
-> **Not released yet.** This is the code as it runs at home. It works, but there are no ready-made images yet, so the first start builds one, which takes a few minutes. Expect rough edges.
+> **This is a beta.** My family uses it every day, but other homes will find things we haven't. Please [report a problem](https://github.com/spikey1965/tellynest/issues/new/choose) when something goes wrong, and keep your current media server until you trust this one. Tellynest only ever reads your films and shows.
 
 ![A film's page, with Play, Pack for a trip and Something's wrong](docs/film.jpg)
 
@@ -68,10 +68,14 @@ media/TV Shows/Show Name (2021)/Season 01/Show Name (2021) - S01E01 - Title.mkv
 
 The folder names don't matter: the setup asks which is which. `{tmdb-123}` or `{tvdb-123}` in a folder name helps it find the right details.
 
-1. Get the code: `git clone https://github.com/spikey1965/tellynest.git && cd tellynest`
+1. Make a folder for it and get the compose file:
+   ```bash
+   mkdir tellynest && cd tellynest
+   curl -fsSLO https://raw.githubusercontent.com/spikey1965/tellynest/main/compose.yaml
+   ```
 2. Make its folders and give them to the user it runs as: `mkdir -p config transcode recordings && sudo chown 1000:1000 config transcode recordings`. If you skip this, Docker makes them as root and Tellynest can't start.
 3. Edit `compose.yaml`: change `/path/to/media` to the folder that holds your films and TV folders. If you want it to run as someone other than `1000:1000`, change `user:` and use the same numbers in step 2.
-4. Start it: `docker compose up -d`. The first time, it builds the image.
+4. Start it: `docker compose up -d`. There are ready-made images for ordinary PCs and NAS boxes (x86-64) and for 64-bit ARM, such as a Raspberry Pi 4 or 5. A Pi can play files as they are, but it's too slow to convert video.
 5. Get the setup code: `docker logs tellynest` shows a line with "setup code". Only someone who can see the server's log can set it up, so nobody else on your network can claim it.
 6. Open `http://<server>:8799`, type the setup code, and make your account. You're the admin. Then choose:
    - **Quick setup**: check which folder is films and which is TV, and start watching.
@@ -79,7 +83,25 @@ The folder names don't matter: the setup asks which is which. `{tmdb-123}` or `{
 
    Settings > Dashboard then lists what's left, such as live TV and inviting the family. You can do any of it later.
 
-Posters and descriptions come from Radarr and Sonarr for now. Without them, films and shows play but have no pictures.
+### Posters and descriptions
+
+Setup asks for a TMDB key, which is free: make an account at [themoviedb.org](https://www.themoviedb.org), then go to Settings > API. Tellynest then finds posters, descriptions, casts and episode names from your folder names. You can skip it and add the key later in **Settings > Libraries**, which also lists anything it couldn't find.
+
+- Name folders with the year, like `Sintel (2010)`. If it finds the wrong film, put TMDB's number at the end: `Sintel (2010) {tmdb-45745}`.
+- A `poster.jpg` or `fanart.jpg` already in a film's or show's folder is used without a key.
+- If you connect Radarr and Sonarr, their details are used first.
+
+### Updating
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Your accounts, history and settings are in `config` and stay as they are. What's new is in the [changelog](CHANGELOG.md), and in **Settings** in the app. To be told about new versions, press **Watch > Custom > Releases** on GitHub.
+
+### When something goes wrong
+
+[Open an issue](https://github.com/spikey1965/tellynest/issues/new/choose) and say what you pressed, what happened and what you expected. `docker logs tellynest --tail 100` often shows why. **Take out passwords, your provider's address and the setup code before you paste anything**: issues are public.
 
 The setup only appears while there are no accounts. Once you've made yours, it's gone.
 
@@ -116,7 +138,7 @@ There's no account, telemetry or update check. It does fetch these:
 - YouTube, if you press a trailer that isn't on your server
 - pictures from wherever your guide or Sportarr keep them, and TheSportsDB's if you switch them on. Your browser loads some of these itself.
 - Google's Chromecast script, loaded by browsers that can cast
-- TMDB, if you run the optional scripts below. The connection check in Settings also sees whether TMDB answers.
+- TMDB, only once you've added your own key, or if you run the optional scripts below. The connection check in Settings also sees whether TMDB answers.
 - your own Gotify, Library Doctor, Radarr, Sonarr and Sportarr, if you connect them
 
 ## Extras that run on the server

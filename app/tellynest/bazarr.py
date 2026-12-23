@@ -65,7 +65,7 @@ def cues(text):
 
 def print_of(text):
     """The same for two copies with the same words at the same times, whatever the line ends or numbering"""
-    return "t:" + hashlib.sha1(json.dumps(cues(text) or text.strip()).encode()).hexdigest()
+    return "t:" + hashlib.sha1(json.dumps(cues(text) or text.strip()).encode(), usedforsecurity=False).hexdigest()
 
 
 def prints(files):
@@ -73,7 +73,7 @@ def prints(files):
 
 
 def _mark(c):
-    return "c:" + hashlib.sha1(json.dumps([c.get("provider"), c.get("url"), c.get("release_info"), c.get("uploader")]).encode()).hexdigest()
+    return "c:" + hashlib.sha1(json.dumps([c.get("provider"), c.get("url"), c.get("release_info"), c.get("uploader")]).encode(), usedforsecurity=False).hexdigest()
 
 
 def moved(a, b):
