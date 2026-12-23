@@ -74,18 +74,26 @@ jobs:
           sarif_file: gitleaks.sarif
           category: gitleaks
 
+  # The tests run inside the image itself, with the ffmpeg that people get, in three parts at once.
   tests:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: ffmpeg (the transcoding tests make and re-encode real video)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
-      - run: pip install --quiet -r requirements-dev.txt && PYTHONPATH=app python -m pytest -q -n 4 tests
+      - run: docker build -q -t tellynest:test .
+      - name: Tests
+        run: |
+          docker run --rm --user 0 -e PART=${{ matrix.part }} -v "$PWD/app:/app:ro" -v "$PWD/tests:/tests:ro" -v "$PWD/requirements-dev.txt:/r/requirements-dev.txt:ro" -v "$PWD/requirements.lock:/r/requirements.lock:ro" tellynest:test sh -c '
+            pip install -q --root-user-action=ignore --disable-pip-version-check -r /r/requirements-dev.txt && cd /tmp && export PYTHONPATH=/app
+            python -m pytest --collect-only -q -p no:cacheprovider /tests | grep :: | awk "NR%3==$PART" | sed "s#^[^:]*/##; s#^#/tests/#" > mine; test -s mine
+            python -m pytest -q -n 4 -p no:cacheprovider @mine' 2>&1 | tee out.txt; r=${PIPESTATUS[0]}
+          # what failed, on the run page, where it can be read without signing in
+          grep -E "^(FAILED|ERROR)" out.txt | cut -c1-300 | sed "s/^/::error::/"; exit $r
 
   build:
     needs: [tests, bandit, gitleaks]              # CodeQL reports on its own; an outage there shouldn't stop a release
