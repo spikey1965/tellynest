@@ -316,7 +316,7 @@ def _fetch(url, dst):
 
 
 def details_once(arrs):
-    titles, episodes, jobs = {}, [], []
+    titles, episodes, jobs, sets = {}, [], [], []
     art = os.path.join(db.DATA, "art")
     os.makedirs(art, exist_ok=True)
     for lib, arr in arrs.items():
@@ -328,8 +328,12 @@ def details_once(arrs):
                 titles.setdefault(key, {"title": m.get("title") or "", "year": m.get("year") or None, "overview": m.get("overview") or "", "genres": m.get("genres") or [],
                                         "rating": _rating(m.get("ratings")), "cert": m.get("certification") or "", "runtime": m.get("runtime") or None,
                                         "cinema": _day(m.get("inCinemas")), "home": _day(m.get("digitalRelease"), m.get("physicalRelease")),
-                                        "collection": re.sub(r"\s+Collection$", "", (m.get("collection") or {}).get("title") or "") or None})
+                                        "collection": library.set_name((m.get("collection") or {}).get("title")) or None})
                 jobs += [(_picture(m.get("images"), ("poster",)), key, "poster"), (_picture(m.get("images"), ("fanart",)), key, "fanart")]
+            try:                                       # box sets have a picture of their own
+                sets += [(_picture(x.get("images"), ("poster",)), library.set_name(x.get("title"))) for x in arr.call("collection", timeout=120) or []]
+            except Fail as e:
+                log.warning("box set pictures: %s", e)
         else:
             for s in arr.call("series", timeout=120) or []:
                 if not (s.get("statistics") or {}).get("episodeFileCount"):
@@ -343,6 +347,9 @@ def details_once(arrs):
                     episodes.append([key, e.get("seasonNumber"), e.get("episodeNumber"), e.get("title") or "", e.get("overview") or ""])
     for url, key, what in jobs:
         _fetch(url, os.path.join(art, library.art_name(key, what)))
+    for url, name in sets:
+        if name in {t["collection"] for t in titles.values()}:
+            _fetch(url, os.path.join(art, library.set_art(name)))
     p = os.path.join(db.DATA, "metadata.json")
     with open(p + ".part", "w") as f:
         json.dump({"titles": titles, "episodes": episodes}, f)

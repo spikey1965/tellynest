@@ -1,4 +1,5 @@
 """Finds films and episodes from file and folder names. Media is only ever read."""
+import hashlib
 import json
 import logging
 import os
@@ -241,6 +242,16 @@ def load_details():
             c.executemany("INSERT INTO people_in VALUES(?,?,?,?,?)", [(key, i, *x) for i, x in enumerate(d["cast"])])
             c.execute("INSERT INTO details(key, directors, reviews, similar, latest, scores, words) VALUES(?,?,?,?,?,?,?)",
                       (key, *(json.dumps(d.get(k, [])) for k in ("directors", "reviews", "similar", "latest")), json.dumps(d.get("scores") or {}), json.dumps(d.get("words", []))))
+
+
+def set_name(title):
+    """A film series as it's shown: "Blade Runner Collection" is "Blade Runner"."""
+    return re.sub(r"\s+Collection$", "", title or "")
+
+
+def set_art(name):
+    """The file name of a box set's own picture. The end keeps names without plain letters apart."""
+    return art_name(f"boxset:{name[:80]}:{hashlib.sha256(name.encode()).hexdigest()[:8]}", "poster")
 
 
 def art_name(key, what):

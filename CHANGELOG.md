@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.75.2 (beta)
+
+Changes from the first round of testing, since 0.72.0:
+
+- The side menu can be put in your own order: press Organise menu, drag things where you want them (below More hides them), then Done. Each person has their own.
+- A Back button on films, shows and lists that returns you to the same place on the page.
+- New player controls: icons for play, skip and sound, with lists for Subtitles and Settings.
+- Film series are now called Box sets, and TV Shows no longer has a Collections tab.
+- My Sports has a new look, with what's on now and coming up, and suggestions of leagues to follow.
+- In Discover, a title you already have opens straight away. "New to stream or buy" is now Latest releases.
+- "Something's wrong" is now Report an issue.
+- Home and My Sports open much faster, and box sets and big banner pictures are smaller to download.
+- A clearer page when the server can't be reached.
+
 ## 0.72.0 (beta)
 
 The first version for people to try, with ready-made images.

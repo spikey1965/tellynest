@@ -31,7 +31,7 @@ from . import anywhere, converting
 from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
 
-VERSION = "0.72.0"
+VERSION = "0.75.2"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -284,6 +284,46 @@ def logout(request: Request):
     return r
 
 
+_small_jobs = threading.BoundedSemaphore(3)
+
+
+def _small(p, width):
+    """0.75.1: a smaller copy of a big picture, made once and kept in art/small. The picture itself if that doesn't work"""
+    try:
+        out = os.path.join(db.DATA, "art", "small", f"{os.path.basename(p)[:-4]}-{width}.jpg")
+        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(p):
+            return out
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with _small_jobs:
+            part = f"{out}.{secrets.token_hex(4)}"
+            try:
+                subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-threads", "2", "-i", p, "-vf", f"scale='min({width},iw)':-2:flags=lanczos", "-frames:v", "1", "-q:v", "3", "-f", "image2", part],
+                               check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                os.replace(part, out)
+            finally:
+                if os.path.exists(part):
+                    os.remove(part)
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return p
+
+
+def _set_art(name):
+    return os.path.join(db.DATA, "art", library.set_art(name))
+
+
+@app.get("/api/boxset")
+def boxset(name: str, request: Request):
+    """The picture of a box set, for anyone with one of its films in their library."""
+    with db.conn() as c:
+        ids = {r["id"] for r in c.execute("""SELECT t.id FROM titles t WHERE t.kind='film' AND t.collection=?
+               AND EXISTS(SELECT 1 FROM files WHERE title_id=t.id AND root IN (SELECT value FROM json_each(?)))""", (name, json.dumps(request.state.acct["libs"])))}
+        ids -= _hidden(c, request)
+    if not ids or not os.path.exists(p := _set_art(name)):
+        raise HTTPException(404)
+    return FileResponse(_small(p, 400), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
+
+
 @app.get("/api/library")
 def lib(request: Request):
     """Everything the browse pages need, in one go."""
@@ -339,7 +379,8 @@ def lib(request: Request):
         k = t.pop("key")
         t["watched"] = k in done_films
         t["poster"] = f"/api/art/{t['id']}/poster" + (f"?v={mine[k]}" if k in mine else "")
-    return {"titles": titles, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "lists": own_lists, "menu": _menu(request.state.user), "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
+    sets = sorted(n for n in {t["collection"] for t in titles if t["kind"] == "film" and t["collection"]} if os.path.exists(_set_art(n)))
+    return {"titles": titles, "sets": sets, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "lists": own_lists, "menu": _menu(request.state.user), "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
             "scan": library.state if request.state.role == "admin" else {"running": library.state["running"]}, "user": request.state.user, "picture": auth.picture_mark(auth.picture(request.state.user)),
             "names": {k: v["name"] for k, v in settings.get("libs").items()}, "role": request.state.role, "version": VERSION, "url": settings.get("network")["url"] or URL, "most": highest(request),
             "rate": media.RATES[settings.get("encode")["rate"]], "never": bool(settings.get("encode")["never"]),
@@ -776,14 +817,14 @@ def own_poster(tid: int, request: Request, picture: str = Body(embed=True, max_l
 
 
 @app.get("/api/art/{tid}/{what}")
-def art(tid: int, what: str, request: Request):
+def art(tid: int, what: str, request: Request, small: bool = False):
     if what == "logo":
         with db.conn() as c:
             t = _title(c, tid, request, soon=True)
         p = t and os.path.join(db.DATA, "art", library.art_name(t["key"], "logo")[:-4] + ".png")
         if not p or not os.path.exists(p):
             raise HTTPException(404)
-        return FileResponse(p, media_type="image/png", headers={"Cache-Control": "private, max-age=86400"})
+        return FileResponse(p, media_type="image/png", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
     if what not in ("poster", "fanart", "wide") and not re.fullmatch(r"s\d{1,4}|e\d{1,4}x\d{1,4}", what):          # s1, s2: a season's own poster
         raise HTTPException(404)
     with db.conn() as c:
@@ -793,7 +834,9 @@ def art(tid: int, what: str, request: Request):
         p = own
     if not p or not os.path.exists(p):
         raise HTTPException(404)
-    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    if small and what == "fanart":            # the website's backdrops: a 4K picture is several MB
+        p = _small(p, 1600)
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
 
 
 def admin(request):
@@ -976,7 +1019,7 @@ def preview_sheet(fid: int, n: int, request: Request):
     path = os.path.join(previews.folder(previews.name(f)), f"{n}.jpg") if fid > 0 else ""
     if not os.path.isfile(path):
         raise HTTPException(404, "There's no picture for that.")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
 
 
 @app.get("/hls/{sid}/{name}")
@@ -1179,7 +1222,7 @@ def live_pic(pid: str, request: Request):
     live_allowed(request)
     if not livepics.ID.fullmatch(pid) or not os.path.exists(livepics.path(pid)):
         raise HTTPException(404, "No picture.")
-    return FileResponse(livepics.path(pid), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    return FileResponse(livepics.path(pid), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
 
 
 @app.get("/api/live/guide")
@@ -1448,7 +1491,7 @@ def discover_page(request: Request):
         r = asked.get(i["key"]) if may else None
         return discover.card(i) | {"id": have.get(i["key"]), "saved": i["key"] in saved,
                                    "request": {"state": r["state"], "said": discover.STATES[r["state"]], "note": r["note"]} if r else None}
-    return {"rows": [{"name": r["name"], "items": [one(i) for i in r["items"]]} for r in found["rows"]], "more": [one(i) for i in extra],
+    return {"rows": [{"name": "Latest releases" if r["name"] == "New to stream or buy" else r["name"], "items": [one(i) for i in r["items"]]} for r in found["rows"]], "more": [one(i) for i in extra],
             "made": found.get("made", 0), "may_request": may}
 
 
@@ -1594,7 +1637,7 @@ def discover_art(name: str, request: Request):
     p = discover.art_path(name)
     if not p or not os.path.isfile(p):
         raise HTTPException(404)
-    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
 
 
 @app.post("/api/discover/watchlist")
@@ -2223,7 +2266,7 @@ def own_picture(request: Request):
     data = auth.picture(request.state.user)
     if not data:
         raise HTTPException(404, "There's no picture yet.")
-    return Response(base64.b64decode(data), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    return Response(base64.b64decode(data), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
 
 
 MENU = ("home", "discover", "calendar", "watchlist", "films", "shows", "sports", "live", "recordings", "night")
@@ -2874,7 +2917,7 @@ def converting_look(sample: str, look: str, request: Request):
     f = converting.picture(sample, look)
     if not f:
         raise HTTPException(404, "There's no such picture.")
-    return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
 
 
 @app.get("/api/devices")

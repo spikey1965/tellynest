@@ -590,3 +590,40 @@ ol.steps li.on{background:var(--acc);color:var(--on-acc)}ol.steps li.done{color:
 .ui .headx{margin-left:auto;display:flex;gap:8px;flex:none}.ui .headx button{white-space:nowrap}.ui .headx:empty{display:none}
 @media(min-width:701px) and (max-width:1700px){.ctl .vol{width:100px}.ctl select{max-width:118px}}
 @media(max-width:700px){.ui .head{flex-wrap:wrap}.ui .head>div:not(.headx){flex:1 1 0}.ui .headx{margin:0;width:100%}.ui .headx button{font-size:14px;padding:6px 12px}}
+.goback{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:8px 18px 8px 14px;font-weight:600}.goback span{font-size:26px;line-height:.8;margin-top:-4px}
+.tophero>.goback{position:absolute;z-index:2;top:20px;left:36px;margin:0;background:rgba(17,21,28,.78);color:#fff}.tophero>.goback:hover{background:rgba(40,48,60,.95)}
+@media(max-width:700px){.tophero>.goback{left:14px;top:14px}}
+.lgtips{margin:0 0 16px}.lgtips summary{cursor:pointer;padding:12px 0;font-weight:600;min-height:44px;box-sizing:border-box}.lgtips p{margin:0 0 8px}.lgtips .lgadd{font-size:22px;color:var(--mut)}
+#menudots{background:none;color:var(--mut);padding:10px 12px;min-width:44px;min-height:44px;flex:none;align-self:flex-start;display:flex;align-items:center}#menudots:hover{color:var(--fg);background:var(--hover)}#menudots svg{width:24px;height:24px}
+html[data-menu=icons] #menudots{align-self:center}
+.ui .foot{position:relative}.ui .pb{background:none;min-width:46px;min-height:46px;padding:9px;display:inline-flex;align-items:center;justify-content:center;gap:8px;position:relative;border-radius:99px;flex:none}.ui .pb:hover,.ui .pb[aria-expanded=true]{background:rgba(255,255,255,.16)}
+.pb svg,#player .pb svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}.pb>b{position:absolute;inset:0;display:grid;place-items:center;font-size:9px;font-weight:700;padding-top:2px}.pb.word{padding:9px 14px}
+.ui .pb[hidden]{display:none}.ui .pb.big1{background:var(--acc);color:var(--on-acc)}.ui .pb.big1:hover{background:var(--acc);filter:brightness(1.1)}
+.ctl{margin-top:6px}.volpart{display:inline-flex;align-items:center}.volpart .vol{width:100px}
+.ctlpanel{position:absolute;right:max(18px,env(safe-area-inset-right));bottom:calc(100% - 26px);width:min(360px,calc(100vw - 28px));box-sizing:border-box;max-height:calc(100dvh - 210px);overflow:auto;background:rgba(22,27,35,.97);border:1px solid var(--line);border-radius:14px;padding:10px 16px 14px;z-index:3}.ctlpanel[hidden],.ctlrow[hidden]{display:none}
+.phead{display:flex;align-items:center;justify-content:space-between;font-size:17px}.ctlrow{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:52px;border-top:1px solid var(--line)}.ctlrow select{width:190px;max-width:62%;min-height:42px}.ctlpanel .sub{display:block;text-align:right;margin:-4px 0 8px;font-size:13px}.ctlpanel .sub:empty{display:none}
+.pacts{display:flex;flex-wrap:wrap;gap:8px;border-top:1px solid var(--line);padding-top:12px}.pacts:not(:has(>:not([hidden]))){display:none}
+.ui:has(.ctlpanel:not([hidden])){z-index:3}
+@media(max-width:700px){.volpart{display:none}.ui .foot .ctl{justify-content:center;gap:6px 10px}.ctl .gap{flex:0 0 100%;height:0}.ctlpanel{right:14px}}
+.foot:not(:has(.seek)) .ctlpanel{bottom:calc(100% - 4px)}
+#navmoreb,#navmore,.navpin,.navgrip{display:none}
+@media(min-width:701px){
+  #menudots{display:none}.navrow{position:relative;display:flex}.navrow:has(>a[hidden]){display:none}.navrow>a{flex:1;min-width:0}.navrow>a span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #navmoreb,#navorg{display:flex;align-items:center;gap:12px;background:none;color:var(--mut);padding:10px 12px;min-height:44px;font-size:16px;text-align:left;border-radius:var(--r);width:100%}#navmoreb:hover,#navorg:hover{background:var(--hover);color:var(--fg)}
+  #navmoreb svg{transition:transform .2s}#navmoreb[aria-expanded=true] svg{transform:rotate(90deg)}
+  #navmore:not([hidden]){display:flex;flex-direction:column;gap:2px}#top #navmore a.off{display:flex;color:var(--mut)}#navorg{font-size:15px}
+  html[data-menu=icons] #navorg,html[data-menu=icons] #navmoreb span{display:none}html[data-menu=icons] #navmoreb{justify-content:center;padding:10px 0}
+}
+@media(max-width:700px){.navrow:has(>a.off),.navrow:has(>a[hidden]){display:none}}
+/* 0.75: only while organising: a pin and a grip on every line, and Done */
+.organise .navpin:not([hidden]),.organise .navgrip{display:grid;place-items:center;position:absolute;right:2px;top:2px;width:40px;min-height:40px;padding:0;background:none;color:var(--mut)}.organise .navpin{right:42px!important}.organise .navpin:hover{background:var(--hover);color:var(--fg)}.organise .navgrip{cursor:grab;touch-action:none;color:var(--fg)}
+.organise .navrow>a{padding-right:84px!important;cursor:grab;-webkit-user-drag:none}.organise .navrow{user-select:none;-webkit-user-select:none}#top .navrow button svg{display:block;width:20px;height:20px}.navrow.dragging{z-index:2;background:var(--hover)!important;box-shadow:0 8px 24px rgba(0,0,0,.45)}.navrow.dragging *{cursor:grabbing!important}
+#top nav.organise #navorg{display:flex;justify-content:center;background:var(--acc);color:var(--on-acc);font-weight:650;margin-top:8px;border-radius:var(--r);min-height:44px;width:100%}#navusual{background:none;color:var(--mut);font-size:14px;padding:10px 12px;width:100%;text-align:center}#navusual:hover{color:var(--fg)}#navusual[hidden]{display:none}
+.organise #navmoreb{pointer-events:none}.organise .navrow{border-radius:var(--r);background:color-mix(in srgb,var(--panel) 55%,transparent)}
+@media(max-width:700px){
+  #top nav.organise{flex-direction:column;align-items:stretch;gap:4px;overflow:visible;max-height:70dvh;overflow-y:auto}#top nav.organise .navrow{position:relative;display:flex}#top nav.organise .navrow:has(>a[hidden]){display:none}
+  #top nav.organise .navrow>a,#top nav.organise #navmore a.off{display:flex;flex:1;min-height:44px;align-items:center;padding-left:12px}.organise #navmore{display:flex;flex-direction:column;gap:4px}.organise #menudots{display:none}
+  .organise #navmoreb{display:block;background:none;color:var(--mut);text-align:left;padding:8px 12px 0;min-height:0;font-size:14px}.organise #navmoreb svg{display:none}
+}
+@media(min-width:701px){.organise .navgrip{width:30px}.organise .navpin{width:28px;right:32px!important}.organise .navrow>a{padding-right:60px!important;padding-left:8px!important;gap:9px!important}}
+@media(min-width:701px) and (max-width:1023px){.organise .navrow>a svg{display:none!important}}

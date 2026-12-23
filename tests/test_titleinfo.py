@@ -6,7 +6,7 @@ from tellynest import arrs, db, filmography, library, people, titleinfo
 
 KEY = "0123456789abcdef0123456789abcdef"
 FILM = {"id": 45745, "title": "Sintel", "release_date": "2010-09-27", "overview": "A girl and her dragon.", "genres": [{"name": "Animation"}], "vote_average": 7.44, "vote_count": 900, "runtime": 15,
-        "poster_path": "/p.jpg", "backdrop_path": "/b.jpg", "belongs_to_collection": {"name": "Blender Collection"},
+        "poster_path": "/p.jpg", "backdrop_path": "/b.jpg", "belongs_to_collection": {"name": "Blender Collection", "poster_path": "/set.jpg"},
         "release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"certification": "R", "type": 3, "release_date": "2010-10-05T00:00:00Z"}]},
                                       {"iso_3166_1": "GB", "release_dates": [{"certification": "", "type": 3, "release_date": "2010-09-30T00:00:00Z"}, {"certification": "12A", "type": 4, "release_date": "2011-01-02T00:00:00Z"}]}]},
         "credits": {"cast": [{"id": 5, "name": "Halina Reijn", "character": "Sintel", "profile_path": "/h.jpg"}], "crew": [{"id": 6, "name": "Colin Levy", "job": "Director"}]}}
@@ -108,3 +108,11 @@ def test_pictures_in_the_folder_need_no_key(web, tm):
 def test_a_server_with_its_own_jobs_is_left_alone(web, tm):
     import threading
     open(f"{db.DATA}/host-jobs", "w").close(); titleinfo.run_forever(threading.Event()); assert not tm.seen and not os.path.exists(f"{db.DATA}/tmdb-info.json"); os.unlink(f"{db.DATA}/host-jobs")
+
+
+def test_a_box_set_gets_its_own_picture(web, tm):
+    titleinfo.once(KEY); assert "https://image.tmdb.org/t/p/w780/set.jpg" in tm.got
+    assert web.get("/api/library").json()["sets"] == ["Blender"]
+    r = web.get("/api/boxset", params={"name": "Blender"}); assert r.status_code == 200 and r.text.endswith("/set.jpg")
+    assert web.get("/api/boxset", params={"name": "../Blender"}).status_code == 404 == web.get("/api/boxset", params={"name": "VODO"}).status_code      # not a film series
+    assert library.set_art("\u4e03\u4eba") != library.set_art("\u6d6a\u4eba") and "/" not in library.set_art("../../x")

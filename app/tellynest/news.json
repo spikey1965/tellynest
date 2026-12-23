@@ -1,4 +1,37 @@
 [
+  {"version": "0.75.2", "when": "December 2026", "all": [
+    "Your Sports is now called My Sports."
+  ], "admin": [
+    "Only the name changed. Everyone's teams and leagues stay as they were."
+  ]},
+  {"version": "0.75.1", "when": "December 2026", "all": [
+    "Fixed: the Home page didn't open, and nor did Home page under Account.",
+    "Home and Sports open much faster, and box sets and big banner pictures load faster."
+  ], "admin": [
+    "Smaller copies of big pictures are made once and kept, so pages have less to download."
+  ]},
+  {"version": "0.75.0", "when": "December 2026", "all": [
+    "Organise menu: drag things where you want them, or below More to hide them, then press Done."
+  ], "admin": [
+    "The grips only show while someone is organising their menu. Each person has their own order."
+  ]},
+  {"version": "0.74.0", "when": "December 2026", "all": [
+    "The side menu works more like Plex: three dots on each line to move it up or down or unpin it, and More for anything unpinned",
+    "A new look at the top of Your Sports, with what's on now and coming up"
+  ], "admin": [
+    "What's new shows again on the About page."
+  ]},
+  {"version": "0.73.0", "when": "December 2026", "all": [
+    "Player: tidier controls. Subtitles and Settings (quality, sound, sleep timer) each open in a small list",
+    "A Back button on every film and series page, which takes you back to the same place in the list",
+    "Films: Collections are now Box sets, each with its own picture",
+    "Your Sports: suggestions of leagues to follow",
+    "Discover: something you already have opens straight on its own page",
+    "Side menu: the three dots under it put it in your own order"
+  ], "admin": [
+    "Box set pictures come from Radarr, or from TMDB with the free key in Settings > Libraries.",
+    "The side menu's order has moved from Account to the three dots under the menu."
+  ]},
   {"version": "0.72.0", "when": "December 2026", "all": [
     "More films and shows have a poster, a description and episode names."
   ], "admin": [

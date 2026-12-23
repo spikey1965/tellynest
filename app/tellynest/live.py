@@ -3,6 +3,7 @@
 Tunerkit opens the provider once per channel, shares it between viewers, and refuses when every connection is in use.
 Settings: <data>/livetv.json  {"playlist": "http://tunerkit:8795/o/<token>/playlist.m3u"}   (private: it holds the token)
 Every channel is converted: broadcasts are often interlaced or damaged, which browsers can't show as they are."""
+import functools
 import gzip
 import http.client
 import io
@@ -219,6 +220,11 @@ def refresh():
         except Exception as e:          # keep showing the last good list
             state["error"] = ("The channel list couldn't be updated" if builtin() else "Tunerkit can't be reached") + ", so this list may be out of date."
             log.warning("live TV refresh: %s: %s", type(e).__name__, clean(e))
+            return
+        try:                            # so the first person on Sports or Home doesn't wait for it
+            sport("")
+        except Exception as e:
+            log.warning("live sport: %s: %s", type(e).__name__, clean(e))
 
 
 def refresh_forever(stopped):
@@ -304,6 +310,7 @@ KINDS = (("Darts", r"darts"), ("Cricket", r"cricket|\bodi\b|\bt20\b|\btest\b|\bb
          ("Motor racing", r"\bf1\b|formula|motogp|indycar|nascar|grand prix|rally"), ("Skiing", r"\bski"), ("Football", r"football|premier league|\bpl\b|\befl\b|laliga|la liga|serie a|bundesliga|ligue 1|supercup|\bcup\b|\bspfl\b|\bwsl\b|\bmnf\b|champions league|europa"))
 
 
+@functools.lru_cache(20000)          # 0.75.1: the guide's texts hardly change, and working them out again took a second for every press on Sports
 def sport_kind(text):
     for name, rx in KINDS:
         if re.search(rx, text, re.I):
@@ -314,6 +321,7 @@ def sport_kind(text):
 NEW = re.compile(r"(?i)\s*\[new\]\s*$")          # some guides end a title with it
 
 
+@functools.lru_cache(20000)
 def sport_title(title):
     """'Live World Darts Championship' -> 'World Darts Championship', or None when it isn't live sport"""
     m = re.match(r"(?i)live\b:?\s*(.+)", (title or "").strip())
@@ -332,6 +340,7 @@ OLD = re.compile(r"(?i)^\W*(?:extended |the best |a look back|best of|all the |u
 PLUS1 = re.compile(r"\+\s?\d\s*$")
 
 
+@functools.lru_cache(60000)
 def free_sport(title, sub="", descr="", cat="", chname=""):
     """The game's name when a guide entry on an ordinary channel is a live game, else None. Either the guide files it under sport, or its title
     names a sport and two sides. Highlights, replays, quizzes and films don't count, and nor do +1 channels."""
@@ -359,6 +368,7 @@ NOT_FIGHT = re.compile(r"(?i)unboxing|unfiltered|year of the fighter|road to the
                        r"boxing day|\bchannel\b|\btv$|fight pass|vault|lineage|recharged|reloaded|specials|\bsale\b|food fight|light fight|ultimate fighter|flashback")
 
 
+@functools.lru_cache(60000)
 def fight_title(title, cat=""):
     """The fight's name when a guide entry is a boxing or UFC/MMA event, else None. 'Live' at the start is taken off."""
     t = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "", (title or "")).strip()
@@ -387,6 +397,7 @@ def _sportarr():
         return [], {}
 
 
+@functools.lru_cache(5000)
 def is_sport_channel(name):
     return bool(SPORT_CH.search(name or "")) and not NOT_SPORT_CH.search(name or "")
 

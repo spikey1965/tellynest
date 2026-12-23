@@ -534,6 +534,10 @@ def test_collections_follow_access(web):
     library.scan(); assert {t["title"]: t["collection"] for t in web.get("/api/library").json()["titles"]} == {"Test Film": "Test", "Show": "BBC One"}
     web.post("/api/people/kid", json={"role": "viewer", "libs": ["movies"], "live": False, "streams": 1})
     k = TestClient(main.app); k.post("/api/login", json={"username": "kid", "password": "correct-horse2"}); assert [t["collection"] for t in k.get("/api/library").json()["titles"]] == ["Test"]
+    with db.conn() as c: c.execute("UPDATE titles SET collection='Shared', cert='18' WHERE title='Test Film'")
+    os.makedirs(f"{db.DATA}/art", exist_ok=True); open(f"{db.DATA}/art/{library.set_art('Shared')}", "w").write("x"); pic = lambda w: w.get("/api/boxset", params={"name": "Shared"}).status_code
+    assert (pic(web), pic(k), pic(TestClient(main.app))) == (200, 200, 401)                                    # its picture too
+    web.post("/api/people/kid", json={"role": "viewer", "libs": ["tv"], "live": False, "streams": 1}); assert pic(k) == 404
 
 
 def test_film_page_details_follow_access(web):
@@ -1116,6 +1120,9 @@ def disc(env):
 def test_discover_cards(web, disc):
     d = web.get("/api/discover").json(); cards = {i["key"]: i for r in d["rows"] for i in r["items"]}
     assert d["may_request"] and [r["name"] for r in d["rows"]] == ["New in cinemas", "New series"]
+    was = json.load(open(f"{db.DATA}/discover.json")); json.dump(was | {"rows": [{"slug": "home", "name": "New to stream or buy", "items": []}]}, open(f"{db.DATA}/discover.json", "w"))
+    assert [r["name"] for r in web.get("/api/discover").json()["rows"]] == ["Latest releases"]                         # plainer name for the nightly list
+    json.dump(was, open(f"{db.DATA}/discover.json", "w"))
     assert cards["film:tmdb:1"]["id"] and cards["show:tvdb:2"]["id"] and not cards["film:tmdb:77"]["id"]           # in the library or not
     assert cards["film:tmdb:77"]["poster"] == "/api/discover/art/m77-p.jpg" and "tmdb" not in cards["film:tmdb:77"]
     assert web.get("/api/discover/art/m1-p.jpg").content.startswith(b"\xff\xd8") and web.get("/api/discover/art/..%2Fplayer.db").status_code == 404

@@ -184,11 +184,13 @@ def ask(get, key, title, year, have):
            "title": {"title": (d.get("title") if film else d.get("name")) or title, "year": filmography._year(d.get("release_date") if film else d.get("first_air_date")) or year,
                      "overview": d.get("overview") or "", "genres": [g["name"] for g in d.get("genres") or [] if g.get("name")], "rating": round(vote, 1) if vote else None,
                      "cert": _cert(d, film), "runtime": run or None, "cinema": cinema, "home": home,
-                     "collection": re.sub(r"\s+Collection$", "", (d.get("belongs_to_collection") or {}).get("name") or "") or None if film else next((n.get("name") for n in d.get("networks") or []), None)},
+                     "collection": library.set_name((d.get("belongs_to_collection") or {}).get("name")) or None if film else next((n.get("name") for n in d.get("networks") or []), None)},
            "cast": [[p[2], p[4], p[5]] for p in crew if p[3] == "Cast"], "directors": [p[2] for p in crew if p[3] in ("Director", "Creator")][:3],
            "scores": {"tmdb": round(vote * 10)} if vote else {}}
     pic = lambda size, p: IMG + size + p if re.fullmatch(r"/[A-Za-z0-9_-]+\.(jpg|jpeg|png)", p or "") else ""
     out["art"] = {"poster": pic("w780", d.get("poster_path")), "fanart": pic("w1280", d.get("backdrop_path"))}
+    if film and out["title"]["collection"]:
+        out["art"]["set"] = pic("w780", d["belongs_to_collection"].get("poster_path"))
     for s, eps in ({} if film else have).items():
         n = get(f"tv/{ident}/season/{s}") or {}
         out["art"][f"s{s}"] = pic("w342", n.get("poster_path"))
@@ -259,7 +261,8 @@ def once(k, stop=None):
                     info[key] = old | {"at": got["at"]}
                     continue
                 if got["tmdb"]:
-                    list(pool.map(lambda x: arrs._fetch(x[1], _art(key, x[0])), got.pop("art").items()))
+                    pics, box = got.pop("art"), got["title"]["collection"]
+                    list(pool.map(lambda x: arrs._fetch(x[1], os.path.join(db.DATA, "art", library.set_art(box)) if x[0] == "set" else _art(key, x[0])), pics.items()))
                     _keep(key, got)
                     got.pop("crew")
                 info[key] = got
