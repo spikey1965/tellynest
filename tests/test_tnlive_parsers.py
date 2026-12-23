@@ -23,6 +23,16 @@ def test_m3u_parse():
     assert len({e["ext_id"] for e in entries}) == 6
 
 
+
+def test_hdhomerun_names_lose_their_number():
+    """0.61.5: "101 BBC ONE HD" never matched a guide. The stream's id stays the same, so channels already set up keep their settings."""
+    l = ['#EXTM3U', '#EXTINF:-1 channel-id="101" channel-number="101" tvg-name="BBC ONE HD",101 BBC ONE HD', 'http://192.0.2.1:5004/auto/v101',
+         '#EXTINF:-1 tvg-chno="4" tvg-name="4 Music",4 Music', 'http://192.0.2.1:5004/auto/v4']
+    a, b = m3u.with_ext_ids(m3u.parse(l))
+    assert (a["name"], a["chno"], a["ext_id"]) == ("BBC ONE HD", "101", "101 BBC ONE HD||") and matching.key(a["name"]) == matching.key("BBC One")
+    assert (b["name"], b["chno"]) == ("4 Music", "4")
+
+
 def test_ext_ids_repeat():
     es = list(m3u.with_ext_ids([{"name": "A", "group": "", "tvg_id": ""}, {"name": "A", "group": "", "tvg_id": ""}]))
     assert es[0]["ext_id"] != es[1]["ext_id"]

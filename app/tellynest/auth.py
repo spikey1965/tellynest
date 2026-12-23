@@ -108,6 +108,10 @@ def _count_try(now, limits):
             c.execute("UPDATE login_fail SET until=? WHERE ip=? AND count>=?", (now + seconds, key, most))
 
 
+class NotAway(ValueError):
+    """The right password, for an account that may only be used at home"""
+
+
 class NeedCode(ValueError):
     """The password was right, and this account also asks for a code when signing in from away"""
 
@@ -218,7 +222,12 @@ def new_session(username, device=""):
 
 
 def login(username, password, ip, device="", outside=False, code=None):
-    return new_session(verify(username, password, ip, outside, code, twostep=True), device)
+    name = verify(username, password, ip, outside, code, twostep=True)
+    if outside:
+        with db.conn() as c:
+            if not c.execute("SELECT away FROM users WHERE username=?", (name,)).fetchone()["away"]:
+                raise NotAway("This account only works at home.")
+    return new_session(name, device)
 
 
 def _public(r):
@@ -304,7 +313,7 @@ def set_password(username, password, keep=None):
         c.execute("DELETE FROM sessions WHERE (username=? COLLATE NOCASE OR home=? COLLATE NOCASE) AND token<>?", (username, username, _key(keep)))
 
 
-OWN_TABLES = ("sessions", "progress", "live_fav", "watchlist", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports", "screen_time", "nights", "night_votes", "users")      # recordings stay, for the admins
+OWN_TABLES = ("sessions", "progress", "live_fav", "watchlist", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports", "screen_time", "nights", "night_votes", "packed", "users")      # recordings stay, for the admins
 
 
 def delete(username):
@@ -377,19 +386,19 @@ def _key(token):
     return ("tv:" if token.startswith("tv_") else "s:") + hashlib.sha256(token.encode()).hexdigest()
 
 
-def session_user(token):
+def session_user(token, agent="", outside=False):
     if not token:
         return None
     now, key = int(time.time()), _key(token)
     with db.conn() as c:
-        r = c.execute("""SELECT u.*, s.expires, s.name, s.seen FROM sessions s JOIN users u ON u.username=s.username
+        r = c.execute("""SELECT u.*, s.expires, s.name, s.seen, s.device, s.outside FROM sessions s JOIN users u ON u.username=s.username
                          WHERE s.token=? AND s.expires>?""", (key, now)).fetchone()
         if r and r["name"] and r["expires"] < now + (TV_DAYS - 1) * 86400:
             c.execute("UPDATE sessions SET expires=? WHERE token=?", (now + TV_DAYS * 86400, key))
         if not r:
             return None
-        if r["seen"] < now - 600:
-            c.execute("UPDATE sessions SET seen=? WHERE token=?", (now, key))
+        if r["seen"] < now - 600 or bool(r["outside"]) != bool(outside):
+            c.execute("UPDATE sessions SET seen=?, outside=?, device=? WHERE token=?", (now, int(bool(outside)), r["device"] or ("" if r["name"] or not agent else device(agent)), key))
         on = settings.libs_on(c)
         p = c.execute("SELECT * FROM users WHERE username=?", (r["parent"],)).fetchone() if r["parent"] else None
         if r["parent"] and not p:
@@ -401,9 +410,28 @@ def session_user(token):
                       "home": p["username"], "profile": r["display"]}
     else:
         who = _public(r) | {"maxage": None, "unrated": True, "home": r["username"], "profile": r["username"]}
-    who["tv"] = r["name"]
+    who["tv"], who["away"] = r["name"], bool((p or r)["away"])
     who["libs"] = [x for x in who["libs"] if x in on]           # a library that's switched off is hidden from everyone
     return who
+
+
+def _called(r):
+    return r["label"] or r["name"] or r["device"] or "A browser"
+
+
+def device_rename(rid, label):
+    """The owner's own name for a device. Empty goes back to the usual one"""
+    label = re.sub(r"[\x00-\x1f\x7f]", "", label or "").strip()
+    if len(label) > 40:
+        raise ValueError("Keep the name to 40 characters.")
+    with db.conn() as c:
+        if not c.execute("UPDATE sessions SET label=? WHERE rowid=?", (label, rid)).rowcount:
+            raise ValueError("That device has been signed out.")
+
+
+def device_watched(token, what):
+    with db.conn() as c:
+        c.execute("UPDATE sessions SET watched=?, watched_at=? WHERE token=?", (what[:200], int(time.time()), _key(token)))
 
 
 def devices(token):
@@ -412,8 +440,8 @@ def devices(token):
     with db.conn() as c:
         rows = c.execute("""SELECT s.rowid, s.*, CASE WHEN u.parent IS NULL THEN s.username ELSE u.parent || ' › ' || u.display END who
                             FROM sessions s LEFT JOIN users u ON u.username=s.username WHERE s.expires>?""", (int(time.time()),)).fetchall()
-    out = [{"id": r["rowid"], "user": r["username"], "who": r["who"] or r["username"], "name": r["name"] or r["device"] or "A browser", "tv": bool(r["name"]), "this": r["token"] == me,
-            "created": r["created"] or r["expires"] - SESSION_DAYS * 86400,
+    out = [{"id": r["rowid"], "user": r["username"], "who": r["who"] or r["username"], "name": _called(r), "own": r["label"], "kind": r["name"] or r["device"] or "A browser", "tv": bool(r["name"]), "this": r["token"] == me,
+            "mark": r["token"].partition(":")[2][:16], "outside": bool(r["outside"]), "watched": r["watched"], "watched_at": r["watched_at"], "created": r["created"],
             "used": max(r["seen"], r["expires"] - TV_DAYS * 86400 if r["name"] else r["expires"] - SESSION_DAYS * 86400)} for r in rows]
     return sorted(out, key=lambda d: (d["user"].lower(), -d["used"]))
 
@@ -421,8 +449,8 @@ def devices(token):
 def device_label(token):
     """What this phone, browser or TV is called, as the devices list shows it"""
     with db.conn() as c:
-        r = c.execute("SELECT name, device FROM sessions WHERE token=?", (_key(token),)).fetchone()
-    return (r["name"] or r["device"] or "A browser") if r else "A browser"
+        r = c.execute("SELECT label, name, device FROM sessions WHERE token=?", (_key(token),)).fetchone()
+    return _called(r) if r else "A browser"
 
 
 def own_devices(home, token):
@@ -431,7 +459,7 @@ def own_devices(home, token):
     with db.conn() as c:
         rows = c.execute("""SELECT s.rowid, s.*, COALESCE(NULLIF(u.display, ''), u.username) who FROM sessions s LEFT JOIN users u ON u.username=s.username
                             WHERE s.expires>? AND (s.home=? COLLATE NOCASE OR s.home='' AND s.username=? COLLATE NOCASE)""", (int(time.time()), home, home)).fetchall()
-    out = [{"id": r["rowid"], "name": r["name"] or r["device"] or "A browser", "tv": bool(r["name"]), "this": r["token"] == me, "profile": r["who"],
+    out = [{"id": r["rowid"], "name": _called(r), "tv": bool(r["name"]), "this": r["token"] == me, "profile": r["who"],
             "used": max(r["seen"], r["expires"] - TV_DAYS * 86400 if r["name"] else r["expires"] - SESSION_DAYS * 86400)} for r in rows]
     return sorted(out, key=lambda d: (not d["this"], -d["used"]))
 
@@ -650,7 +678,7 @@ def pair_collect(secret):
 
 def tvs(username):
     with db.conn() as c:
-        return [{"id": r["rowid"], "name": r["name"], "created": r["created"], "used": r["expires"] - TV_DAYS * 86400} for r in c.execute(
+        return [{"id": r["rowid"], "name": _called(r), "created": r["created"], "used": r["expires"] - TV_DAYS * 86400} for r in c.execute(
             "SELECT rowid, * FROM sessions WHERE username=? COLLATE NOCASE AND name<>'' AND expires>? ORDER BY created DESC", (username, int(time.time())))]
 
 

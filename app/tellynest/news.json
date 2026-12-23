@@ -1,0 +1,112 @@
+[
+  {"version": "0.71.1", "when": "December 2026", "all": [
+    "Changing live channels is quicker when all your connections were in use."
+  ], "admin": [
+    "A live channel you've closed gives its connection back after about 5 seconds. Before, it could hold on to it for longer."
+  ]},
+  {"version": "0.71.0", "when": "December 2026", "all": [
+    "Settings are simpler to look through."
+  ], "admin": [
+    "The technical settings are hidden until you press Show advanced settings, at the end of the Settings menu. Nothing you've set has changed.",
+    "New installs can choose Quick setup: an account, your folders, and you're watching. The Dashboard then lists what's left to do."
+  ]},
+  {"version": "0.70.3", "when": "December 2026", "all": [
+    "What's new on the About page now shows the latest version, with the earlier ones folded away under it."
+  ], "admin": [
+    "Watching now on the Dashboard has picture cards: who's watching, on what, how far in they are, and how much of your upload they use.",
+    "What each device gets, in Settings > Video, can now be changed for the Apple TV app, browsers and phones, Chromecast, and away from home.",
+    "Activity shows the latest day of history and Backups shows the latest backup, with the earlier ones folded away under them.",
+    "Connected Devices shows a logo for each device and its browser."
+  ]},
+  {"version": "0.70.2", "when": "December 2026", "all": [
+    "Import from Plex is now in your own account settings: ask for your Plex history, bring it over when you like, and choose whether it catches up every night."
+  ], "admin": [
+    "Import from Plex moved out of Settings. You choose which Plex user someone is in Users & sharing, and the bell tells you when somebody asks."
+  ]},
+  {"version": "0.70.1", "when": "December 2026", "all": [
+    "Away from home, films can now play in 4K when your server's owner allows it."
+  ], "admin": [
+    "Best quality away from home now goes up to 4K, in Settings > Anywhere Access. It stays at 1080p until you change it.",
+    "Settings has a new Connected Devices page: name each device, see what it's watching, and sign it out.",
+    "Missing subtitles and Library health are now on the Reports page, in Settings."
+  ]},
+  {"version": "0.70.0", "when": "December 2026", "all": [
+    "Press an actor, director or writer to see everything they've made: what's in the library first, then what isn't.",
+    "Pack for a trip: download films and the next episodes of your shows, to watch without internet. It's on each film and show, and in the menu under your picture.",
+    "Like trailers? Choose one or two before each film in Account > Playback. It's off unless you switch it on."
+  ], "admin": [
+    "You can request what's missing straight from someone's page, the same way as in Discover.",
+    "Room and time limits for packed files are in Settings > Transcoding. Packing waits whenever someone's video needs converting."
+  ]},
+  {"version": "0.69.0", "when": "December 2026", "all": [
+    "No subtitles? Press Find subtitles while you watch, and Tellynest looks for some.",
+    "Subtitles out of time, or the wrong ones? Press Subtitles wrong? to fix the timing, try different ones, or put the old ones back."
+  ], "admin": [
+    "The new subtitle buttons use Bazarr. Settings > Subtitles shows what's still missing and what people asked for."
+  ]},
+  {"version": "0.68.1", "when": "December 2026", "all": [
+    "Small tidy-ups."
+  ], "admin": [
+    "Your IPTV sources in Settings are easier to read, and one whose account ends within a month stands out.",
+    "The long channel list in Settings folds away, and stays open or closed as you left it.",
+    "Sportarr and Sports data are now under Sport, in Settings > Live TV & DVR."
+  ]},
+  {"version": "0.68.0", "when": "December 2026", "all": [
+    "Searching for a game finds what's on event channels today, with the right start time. Old games on them no longer come up."
+  ], "admin": [
+    "Search every channel and Where to watch read your provider's current channel names, so EFL, ESPN+, DAZN and other event channels are found."
+  ]},
+  {"version": "0.67.0", "when": "December 2026", "all": [
+    "When you change your profile picture, you can drag it into place and zoom in."
+  ], "admin": [
+    "The Docker image is built from a version of ffmpeg that stays available, so building it again keeps working."
+  ]},
+  {"version": "0.66.0", "when": "December 2026", "all": [
+    "Sound, in the player: Clearer speech lifts voices over music and effects. Night does that and keeps loud parts down. Your choice is remembered.",
+    "Subtitle timing, in the player: move subtitles earlier or later when they don't match. It's remembered for that film or episode."
+  ], "admin": [
+    "New subtitle timing counts for everyone on your server, until that file or its subtitles are replaced."
+  ]},
+  {"version": "0.65.0", "when": "December 2026", "all": [
+    "Pick a country at the top of Live TV, when your server has channels for more than one.",
+    "DAZN and PPV have their own sections in Live TV again. Channels with an event come first, and empty ones go to the bottom.",
+    "Events on those channels show at their own time in the guide, when the provider gives one."
+  ], "admin": [
+    "Import from Tunerkit: bring your sources, channels and guides over from a Tunerkit backup, with an undo."
+  ]},
+  {"version": "0.63.0", "when": "December 2026", "all": [
+    "BBC, ITV and other free channels count when Tellynest looks for a game on TV.",
+    "This page, so you can see what's new after an update."
+  ], "admin": [
+    "Anywhere Access replaces Remote access: an on/off switch, plain checks, limits, who can use it, and who's connected from outside.",
+    "A new Transcoding page: picture quality, how HDR looks on ordinary screens, limits, a test, and what's being converted now.",
+    "Channel names from an HDHomeRun lose the number in front, so they match the TV guide."
+  ]},
+  {"version": "0.61.4", "when": "December 2026", "all": [
+    "My sports: follow your own leagues and teams, and see only those.",
+    "Your games in a sports calendar, and Where to watch to find the channel.",
+    "Search every channel for a game.",
+    "Live TV moves to the next channel by itself when one fails.",
+    "A sports folder for each person's recordings, with a Keep button. Sport recordings clear themselves away after a while.",
+    "When two people record the same programme, they share one recording.",
+    "Show me around: a quick tour of what everything does."
+  ], "admin": [
+    "Live TV is built in: add your playlist or IPTV login and its guide in Settings.",
+    "Connect Sportarr for leagues, teams, badges and coming games."
+  ]},
+  {"version": "0.53.0", "when": "December 2026", "all": [
+    "Movie night: everyone votes on their own phone, and Tellynest picks a film you all like.",
+    "Screen time and bedtimes for children's profiles.",
+    "“Something's wrong” on films and episodes, to report a problem.",
+    "Download progress on posters, and a bell when something is ready to watch.",
+    "Profiles with age limits and PINs, Chromecast and AirPlay."
+  ], "admin": [
+    "First-run setup in the browser, and Radarr and Sonarr connected from Settings."
+  ]},
+  {"version": "0.31.0", "when": "December 2026", "all": [
+    "A sports library, with a poster for each league and a picture for each event.",
+    "A calendar of new episodes, cinema films and new series.",
+    "Badges on posters, scores from IMDb and others, and your own reviews.",
+    "Change the order of the side menu, or hide what you don't use."
+  ], "admin": []}
+]

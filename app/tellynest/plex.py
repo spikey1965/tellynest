@@ -154,12 +154,35 @@ def link(username, who):
     with db.conn() as c:
         if not c.execute("UPDATE users SET plex_at=CASE WHEN plex IS ? THEN plex_at ELSE 0 END, plex=? WHERE username=?", (who, who, username)).rowcount:
             raise ValueError("That account doesn't exist.")
+        asked = c.execute("SELECT username, plex_ask FROM users WHERE username=?", (username,)).fetchone()
+        if who is not None and asked["plex_ask"]:           # what they asked for: tell them, and tidy the admins' bells
+            c.execute("UPDATE users SET plex_ask=0 WHERE username=?", (username,))
+            c.execute("DELETE FROM notices WHERE key=?", ("plexask:" + asked["username"],))
+            c.execute("INSERT INTO notices(username, key, title_id, text, at, seen) VALUES(?,'plexlinked',NULL,'Your Plex history has been brought over.',?,0)", (asked["username"], int(time.time())))
+
+
+def ask(username, on):
+    """Someone would like their Plex history. An admin says which Plex user they are, so nobody can pick someone else's"""
+    with db.conn() as c:
+        u = c.execute("SELECT username, parent, display FROM users WHERE username=?", (username,)).fetchone()
+        c.execute("UPDATE users SET plex_ask=? WHERE username=?", (int(time.time()) if on else 0, username))
+        c.execute("DELETE FROM notices WHERE key=?", ("plexask:" + u["username"],))
+        if on:
+            name = f"{u['parent']} › {u['display']}" if u["parent"] else u["username"]
+            c.executemany("INSERT INTO notices(username, key, title_id, text, at, seen) VALUES(?,?,NULL,?,?,0)",
+                          [(a["username"], "plexask:" + u["username"], f"{name} would like their Plex history. Choose who they are in Settings > Users & sharing.", int(time.time()))
+                           for a in c.execute("SELECT username FROM users WHERE role='admin' AND parent IS NULL").fetchall()])
+
+
+def nightly(username, on):
+    with db.conn() as c:
+        c.execute("UPDATE users SET plex_off=? WHERE username=?", (int(not on), username))
 
 
 def sync_all():
-    """Everyone linked to a Plex user, with one read of Plex's data. Returns {username: changed}."""
+    """Everyone linked to a Plex user who hasn't switched it off for themselves, with one read of Plex's data. Returns {username: changed}."""
     with db.conn() as c:
-        linked = [(r["username"], r["plex"], r["plex_at"]) for r in c.execute("SELECT username, plex, plex_at FROM users WHERE plex IS NOT NULL")]
+        linked = [(r["username"], r["plex"], r["plex_at"]) for r in c.execute("SELECT username, plex, plex_at FROM users WHERE plex IS NOT NULL AND plex_off=0")]
     if not linked or not available():
         return {}
     found, out = people(), {}

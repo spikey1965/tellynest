@@ -5,6 +5,7 @@ Settings: <data>/livetv.json  {"playlist": "http://tunerkit:8795/o/<token>/playl
 Every channel is converted: broadcasts are often interlaced or damaged, which browsers can't show as they are."""
 import gzip
 import http.client
+import io
 import json
 import logging
 import os
@@ -94,7 +95,7 @@ def every_channel():
     """For the admin's list, hidden ones too"""
     off = set(settings.get("hidden"))
     with db.conn() as c:
-        return [{"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "on": r["id"] not in off} for r in c.execute("SELECT * FROM live_channels ORDER BY ord")]
+        return [{"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "on": r["id"] not in off} for r in c.execute(f"SELECT * FROM live_channels WHERE id {MAIN} ORDER BY ord")]
 
 
 def stream_url(cid):
@@ -145,6 +146,46 @@ def parse_guide(fh, names, now):
             root.clear()
 
 
+MAIN = "NOT IN (SELECT channel FROM live_extra)"          # the main list: what the home page, Sports and the TV app use
+
+
+def _lists():
+    """0.65: every country's list, from the built-in tuner. The main list carries on without them when they can't be read."""
+    if not builtin():
+        return []
+    try:
+        return _tuner().other_lists()
+    except Exception as e:
+        log.warning("live TV lists: %s: %s", type(e).__name__, clean(e))
+        return []
+
+
+def _keep_lists(c, main, lists):
+    """Keep them. Returns [(names, guide)] for the channels that aren't in the main list."""
+    for t in ("live_lists", "live_list_channels", "live_extra"):
+        c.execute(f"DELETE FROM {t}")
+    if len(lists) < 2:
+        return []
+    out, mine = [], {x[0] for x in main}
+    for n, (lid, name, text, xml) in enumerate(lists):
+        chans = main if text is None else parse_m3u(text)
+        c.execute("INSERT INTO live_lists VALUES(?,?,?)", (lid, n, name))
+        c.executemany("INSERT OR IGNORE INTO live_list_channels VALUES(?,?,?,?)", [(lid, x[0], x[1], x[2]) for x in chans])
+        new = [x for x in chans if x[0] not in mine]
+        mine |= {x[0] for x in new}
+        c.executemany("INSERT OR IGNORE INTO live_channels VALUES(?,?,?,?,?,?)", [(x[0], 100000 * n + x[1], *x[2:]) for x in new])
+        c.executemany("INSERT OR IGNORE INTO live_extra VALUES(?)", [(x[0],) for x in new])
+        if new:
+            out.append(({x[0]: x[3] for x in new}, xml))
+    return out
+
+
+def which(c, want):
+    """The list asked for when there is one, else None: the main list"""
+    r = c.execute("SELECT id FROM live_lists WHERE id=? AND ord>0", (want,)).fetchone() if want else None
+    return r["id"] if r else None
+
+
 def refresh():
     url = playlist_url()
     if not url:
@@ -155,16 +196,21 @@ def refresh():
                 chans = parse_m3u(r.read(20_000_000).decode("utf-8", "replace"))
             if not chans and builtin():           # a new IPTV source: nothing has been switched on yet, which isn't a fault
                 with db.conn() as c:
-                    c.execute("DELETE FROM live_channels"); c.execute("DELETE FROM live_prog")
+                    for t in ("live_channels", "live_prog", "live_lists", "live_list_channels", "live_extra"):
+                        c.execute(f"DELETE FROM {t}")
                 state.update(last=int(time.time()), error="No channels are switched on yet. An admin can turn them on in Settings > Live TV & DVR, under Channels.")
                 return
             if not chans:
                 raise ValueError("the channel list is empty")
+            lists = _lists()
             with db.conn() as c:
                 c.execute("DELETE FROM live_channels")
                 c.executemany("INSERT OR IGNORE INTO live_channels VALUES(?,?,?,?,?,?)", chans)
+                extra = _keep_lists(c, chans, lists)
             with urllib.request.urlopen(re.sub(r"playlist\.m3u8?$", "epg.xml.gz", url), timeout=120) as r, gzip.GzipFile(fileobj=r) as g:
                 progs = list(parse_guide(g, {x[0]: x[3] for x in chans}, time.time()))
+            for names, xml in extra:
+                progs += parse_guide(io.BytesIO(xml), names, time.time())
             with db.conn() as c:
                 c.execute("DELETE FROM live_prog")
                 c.executemany("INSERT OR IGNORE INTO live_prog(channel, start, stop, title, sub, descr, icon, cat) VALUES(?,?,?,?,?,?,?,?)", progs)
@@ -188,7 +234,7 @@ def booked(c, user):
     return {tuple(r) for r in c.execute(f"SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording') AND {recorder.MINE}", {"u": user})}
 
 
-def channels(user):
+def channels(user, want=None):
     now = int(time.time())
     with db.conn() as c:
         favs = {r[0] for r in c.execute("SELECT channel FROM live_fav WHERE username=?", (user,))}
@@ -199,14 +245,19 @@ def channels(user):
             if len(g) < 2:
                 g.append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in bk})
         out, off = [], set(settings.get("hidden", c))
-        for r in c.execute("SELECT * FROM live_channels ORDER BY ord"):
+        at = which(c, want)
+        lists = [{"id": r["id"], "name": r["name"], "main": not r["ord"]} for r in c.execute("SELECT * FROM live_lists ORDER BY ord")]
+        for r in c.execute("SELECT ch.id, l.num, ch.name, ch.grp, ch.logo FROM live_list_channels l JOIN live_channels ch ON ch.id=l.channel WHERE l.list=? ORDER BY l.ord" if at else
+                           f"SELECT * FROM live_channels WHERE id {MAIN} ORDER BY ord", (at,) if at else ()).fetchall():
             if r["id"] in off:
                 continue
             g = guide.get(r["id"], [])
             on = g[0] if g and g[0]["start"] <= now else None
             out.append({"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "logo": r["logo"], "sport": sporty(r["name"], r["grp"]),
                         "fav": r["id"] in favs, "now": on, "next": (g[1] if len(g) > 1 else None) if on else (g[0] if g else None)})
-    return {"channels": out, "error": state["error"], "time": now}
+            if EVENTS.search(r["grp"]):
+                out[-1] |= slot(c, r, on, now)
+    return {"channels": out, "error": state["error"], "time": now, "lists": lists, "list": at or next((x["id"] for x in lists if x["main"]), None)}
 
 
 # ---------- 0.51: live sport, straight from the guide ----------
@@ -219,10 +270,29 @@ SPORTY = re.compile(r"(?i)\bsports?\b|sportsnet|sportv|\bespn|eurosport|\bdazn|\
 NOT_SPORTY = re.compile(r"(?i)24/7|\bkids?\b|\bmovies?\b|\bcinema\b|\bradio\b|\bfood\b")
 
 
+# 0.64: groups that are a section of their own, like DAZN and PPV: numbered channels that are empty until there's an event
+EVENTS = re.compile(r"(?i)\bdazn|\bppv\b|pay.per.view|box office")
+ALIKE = re.compile(r"[a-z0-9]+")
+
+
+def slot(c, r, on, now):
+    """Where a channel goes in its section: 0 an event that's on, 1 one that's coming (soonest first), 2 a channel that always shows
+    something, 3 an event that has ended, 4 nothing"""
+    if on:
+        t = on["title"].lower()
+        if re.search(r" \(ended \d{1,2} [a-z]{3}\)$", t):
+            return {"slot": 3}
+        return {"slot": 2 if set(ALIKE.findall(t)) - {"uk", "hd"} <= set(ALIKE.findall(r["name"].lower())) else 0}
+    p = c.execute("SELECT start, title FROM live_prog WHERE channel=? AND start>? ORDER BY start LIMIT 1", (r["id"], now)).fetchone()
+    return {"slot": 1, "coming": dict(p)} if p else {"slot": 4}
+
+
 def sporty(name, group=""):
     """By its name, or because the provider's group is only for sport ("UK Sports", not "News & Sport")"""
     if NOT_SPORTY.search(name or ""):
         return False
+    if EVENTS.search(group or "") and not re.search(r"(?i)movie|cinema|film", group):          # "Live Event 04" in PPV
+        return True
     return bool(SPORTY.search(name or "") or re.search(r"(?i)\bsports?\b", group or "") and not re.search(r"(?i)news|entertain|general|movie|kids|&|\band\b", group or ""))
 
 
@@ -250,6 +320,34 @@ def sport_title(title):
     if not m or NOT_EVENT.search(m[1]):
         return None
     return NEW.sub("", m[1])
+
+
+# ---------- 0.61.5: live sport on channels that aren't for sport: BBC, ITV, Channel 4... Only for showing. What counts as a sport recording
+# (kept in the sports folder, deleted after a while) stays with is_sport_channel and the word Live. ----------
+SPORT_CAT = re.compile(r"(?i)\b(sports?|football|soccer|rugby|cricket|tennis|golf|darts|snooker|athletics|cycling|motor ?sports?|basketball|hockey|horse racing|olympics?|skiing)\b")
+OTHER_CAT = re.compile(r"(?i)talk|classic|wrestling|fishing|movie|film|comedy|drama|documentary|factual|children|entertainment|music|news|cooking|cartoon")
+PAIR = re.compile(r"(?i)\w\S*\s+(?:v|vs|vs\.|versus)\s+\w")
+OLD = re.compile(r"(?i)^\W*(?:extended |the best |a look back|best of|all the |uchafbwyntiau|classic|another chance|repeat)|\bhighlights\b|\baction from\b|\blook(?:ing)? back\b|\bfirst shown\b|"
+                 r"\bpost.?(?:game|match)|\bpre.?(?:game|match)|gametime|overtime\b|\btaste\b|\bclassic\b|\bmini\b|greatest|legendary|\brelive|\brevive\b|\bwatch back|\b\d{1,2}/\d{1,2}/\d{4}|\(\d{1,2} \w+ \d{4}\)|'\d\d\b")
+PLUS1 = re.compile(r"\+\s?\d\s*$")
+
+
+def free_sport(title, sub="", descr="", cat="", chname=""):
+    """The game's name when a guide entry on an ordinary channel is a live game, else None. Either the guide files it under sport, or its title
+    names a sport and two sides. Highlights, replays, quizzes and films don't count, and nor do +1 channels."""
+    title, sub, descr, cat = ((x or "").strip() for x in (title, sub, descr, cat))
+    both = f"{title} {sub}"
+    if PLUS1.search(chname or "") or NOT_EVENT.search(both) or OLD.search(both) or OLD.search(descr[:160]):
+        return None
+    if any(abs(int(y) - time.localtime().tm_year) > 1 for y in re.findall(r"\b(?:19|20)\d\d\b", both)):
+        return None                                     # "World Cup Final 1966: England v West Germany"
+    pair, filed = PAIR.search(both), SPORT_CAT.search(cat)
+    if OTHER_CAT.search(cat) or not (filed and (pair or is_live(title, sub, descr)) or not cat and pair and sport_kind(both) not in ("Sport", FIGHT)):
+        return None
+    name = NEW.sub("", re.sub(r"(?i)^live\b\W*", "", title)).strip()
+    if pair and not PAIR.search(title) and sub:                    # "FA Cup" with "Arsenal v Leeds" under it: two games at once stay two
+        name += ": " + re.sub(r"(?i)^live\b\W*", "", sub)
+    return name or None
 
 
 # ---------- 0.54: boxing and UFC/MMA, on any channel, live or not ----------
@@ -305,20 +403,22 @@ def sport(user, admin=False, ahead=7 * 86400, follows=()):
         bk = booked(c, user)
         leagues = [(_norm(r["title"]), r["id"]) for r in c.execute("SELECT t.id, t.title FROM titles t WHERE t.kind='show' AND EXISTS(SELECT 1 FROM files f WHERE f.title_id=t.id AND f.root='sports')")]
         out = {}
-        for r in c.execute("""SELECT p.*, ch.name chname, ch.logo FROM live_prog p JOIN live_channels ch ON ch.id=p.channel
-                              WHERE p.stop>? AND p.start<? ORDER BY p.start, ch.ord""", (now, now + ahead)):
+        for r in c.execute(f"""SELECT p.*, ch.name chname, ch.logo FROM live_prog p JOIN live_channels ch ON ch.id=p.channel
+                              WHERE ch.id {MAIN} AND p.stop>? AND p.start<? ORDER BY p.start, ch.ord""", (now, now + ahead)):
             if r["channel"] in off:
                 continue
             name, fight = (sport_title(r["title"]) if r["title"][:4].lower() == "live" and is_sport_channel(r["chname"]) else None), False
             if not name or FIGHT_TITLE.search(name):
                 f = fight_title(r["title"], r["cat"])
                 name, fight = (f, True) if f else (name, False)
+            if not name and not is_sport_channel(r["chname"]):
+                name = free_sport(r["title"], r["sub"], r["descr"], r["cat"], r["chname"])
             if not name:
                 continue
             # the same event on another channel, or its next part, joins up when it overlaps or follows on within 15 minutes
             e = next((x for x in out.setdefault(name.lower(), []) if x["start"] <= r["start"] <= x["stop"] + 900), None)
             if not e:
-                e = {"name": name, "sub": r["sub"] if r["sub"] != name else "", "descr": r["descr"], "kind": FIGHT if fight else sport_kind(f"{name} {r['chname']}"),
+                e = {"name": name, "sub": r["sub"] if r["sub"] and r["sub"] not in name else "", "descr": r["descr"], "kind": FIGHT if fight else sport_kind(f"{name} {r['chname']}"),
                      "start": r["start"], "stop": r["stop"], "channels": [], "fight": fight, "live": not fight or is_live(r["title"], r["sub"], r["descr"]),
                      "pic": None, "_urls": []}
                 out[name.lower()].append(e)
@@ -364,7 +464,7 @@ def sport(user, admin=False, ahead=7 * 86400, follows=()):
     return {"events": events, "recorded": recorded[:30], "time": now}
 
 
-def grid(start=0, user=""):
+def grid(start=0, user="", want=None):
     """Three hours of every channel's guide, from a half hour. The channels themselves come from channels()."""
     now = int(time.time())
     off = set(settings.get("hidden"))
@@ -372,7 +472,9 @@ def grid(start=0, user=""):
     stop, rows = start + 3 * 3600, {}
     with db.conn() as c:
         bk = booked(c, user)
-        for r in c.execute("SELECT * FROM live_prog WHERE stop>? AND start<? ORDER BY channel, start", (start, stop)):
+        at = which(c, want)
+        some = "IN (SELECT channel FROM live_list_channels WHERE list=?)" if at else MAIN
+        for r in c.execute(f"SELECT * FROM live_prog WHERE stop>? AND start<? AND channel {some} ORDER BY channel, start", (start, stop) + ((at,) if at else ())):
             if r["channel"] in off:
                 continue
             rows.setdefault(r["channel"], []).append({k: r[k] for k in ("start", "stop", "title", "sub", "descr")} | {"rec": (r["channel"], r["start"]) in bk})
@@ -537,6 +639,8 @@ def start(user, cid, quality, replaces=None, limit=0, audio=None, surround=False
     t = media.pick_audio(known_sound(cid), audio, lang)         # what it sent last time; nothing the first time
     s = LiveSession(user, dict(ch), *media.picture(quality, settings.get("convert")["quality"]), t and t["index"], 6 if surround and t and t["ch"] > 2 else 2,
                     (v := known_video(cid)) and hdr and v["range"] or "")
-    s.device = device
+    s.device, s.why = device, "Live TV is always converted"
+    if not s.range:                 # HDR for an Apple TV stays as it is
+        s.kbps = int(s.kbps * media.RATES[settings.get("encode")["rate"]])
     return media.admit(s, lambda all_: f"The player can show {most} live channel{'s' if most > 1 else ''} at once, and {'they\'re all' if most > 1 else 'it\'s'} in use."
                        if sum(x.live for x in all_) >= most else None, limit)

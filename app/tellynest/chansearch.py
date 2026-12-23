@@ -9,6 +9,8 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from tnlive import events as evnames
+
 from . import db, live, settings
 
 MOST = 200
@@ -75,16 +77,55 @@ def _close(x, at, secs):
     return x is None or at is None or abs(x - at) <= secs
 
 
+MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+SIDES = re.compile(r"(?i)\S\s+(?:vs?\.?|versus|x|at)\s+\S|\S\s*@\s+(?!\d|" + MON + r"\s+\d)\S")
+
+
+def _holds(name, now):
+    """Does this name hold an event: a time, or one side against another?"""
+    return bool(_when(name, now) or SIDES.search(name or ""))
+
+
+def _now(r, now):
+    """0.68: what's on an event channel now. The provider puts each game in the stream's name, while the channel keeps the name it had when it
+    was first seen. Returns the row with `text` (what to search and read) and a `cname` fit to show, or None when only an old event is left."""
+    old, name = r["cname"], (r.get("sname") or "").strip() or r["cname"]
+    if EMPTY.search(name):
+        return None
+    was = _holds(old, now)
+    if not _holds(name, now):
+        if was and _when(old, now):
+            return None
+        name = old
+    return r | {"text": name, "cname": name if was else old}
+
+
 def _when(name, now, where=""):
     """The time an event channel's name gives, in seconds, or None. US-style times without a zone are taken as Eastern."""
-    y = datetime.fromtimestamp(now, UK).year
+    if g := evnames.game(name, now):
+        return g[2]
+    m = re.search(r"\bstart:\s*(20\d\d) (\d\d) (\d\d) (\d\d):(\d\d)", name)       # UFC event 01 : ... start:2026 12 20 02:55:00
+    if m:
+        try:
+            return int(datetime(*map(int, m.groups()), tzinfo=UK).timestamp())
+        except ValueError:
+            return None
+    m = re.search(r"(?i)\b(20\d\d) (\d\d) (\d\d) (\d\d):(\d\d) ([ap]m) e[sd]?t\b", name)       # | 2026 12 23 01:00 PM EST
+    if m:
+        try:
+            return int(datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4]) % 12 + (12 if m[6].lower() == "pm" else 0), int(m[5]), tzinfo=ET).timestamp())
+        except ValueError:
+            return None
     m = re.search(r"\((20\d\d) (\d\d) (\d\d) (\d\d):(\d\d)(?::\d\d)?\)?", name)              # (2026 12 20 00:00:15): Eastern on US/CA channels, else UK
     if m:
         return int(datetime(*map(int, m.groups()), tzinfo=ET if where in ("US", "CA") else UK).timestamp())
     m = re.search(r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? (\d{1,2}),? (\d{1,2}):(\d\d) ?([ap]m)", name)   # Dec 20 5:00 PM (Eastern)
     if m:
         mo, d, hh, mm, ap = MONTHS[m[1].lower()], int(m[2]), int(m[3]) % 12, int(m[4]), m[5].lower()
-        return int(datetime(y, mo, d, hh + (12 if ap == "pm" else 0), mm, tzinfo=ET).timestamp())
+        return evnames.near(now, ET, mo, d, hh + (12 if ap == "pm" else 0), mm)
+    m = re.search(r"(?i)@ " + MON + r" (\d{1,2}),? (\d{1,2}):(\d\d)\b(?! ?[ap]m)", name)           # @ Dec 22 10:30 :TSN+  24 (Eastern)
+    if m:
+        return evnames.near(now, ET, MONTHS[m[1].lower()], int(m[2]), int(m[3]), int(m[4]))
     m = re.search(r"(?i)\b(\d{1,2}) (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* (20\d\d),? (\d{1,2}):(\d\d)\b(?! ?[ap]m)", name)     # Saturday, 12 December 2026 15:00
     if m and 1 <= int(m[1]) <= 31 and int(m[4]) < 24:
         try:
@@ -95,12 +136,15 @@ def _when(name, now, where=""):
     if m:
         mo, d, hh, mm, ap = int(m[1]), int(m[2]), int(m[3]) % 12, int(m[4]), m[5].lower()
         if 1 <= mo <= 12 and 1 <= d <= 31:
-            return int(datetime(y, mo, d, hh + (12 if ap == "pm" else 0), mm, tzinfo=ET).timestamp())
+            return evnames.near(now, ET, mo, d, hh + (12 if ap == "pm" else 0), mm)
     return None
 
 
 def event_name(name):
     """The event in an event channel's name: '(UK) (Dazn 004) | NHL.TV | Blues @ Capitals (2026 12 20 00:00:15)' -> 'Blues @ Capitals'"""
+    if g := evnames.game(name, time.time()):
+        return g[0]
+    name = re.sub(r"(?i)\s*\|?\s*\b20\d\d \d\d \d\d \d\d:\d\d [ap]m e[sd]?t\s*$|\s*\bstart:\s*20\d\d .*$", "", name)
     parts = [p.strip() for p in re.split(r"\s\|\s|\s:(?=\S)", name) if p.strip()]
     best = next((p for p in parts if re.search(r"(?i)\bvs?\.?\b|@|\bat\b|\bx\b", p)), None) or max(parts, key=len, default=name)
     best = re.sub(r"\s*\((?:20\d\d \d\d \d\d|\d{1,2}\.\d{1,2} )[^)]*\)?.*$", "", best)              # the time on the end
@@ -137,9 +181,11 @@ def search(q, user, admin, now=None):
     like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     with db.conn() as c:
         allowed = _allowed(c, user, admin)
-        mine = {r["id"] for r in c.execute("SELECT id FROM live_channels")} - set(settings.get("hidden", c))
+        mine = {r["id"] for r in c.execute(f"SELECT id FROM live_channels WHERE id {live.MAIN}")} - set(settings.get("hidden", c))
         booked = live.booked(c, user)
     progs, chans = _from_addon(like, now) if live.builtin() else _from_list(like, now)
+    low = q.lower()
+    chans = [r for r in (_now(r, now) for r in chans) if r and (low in r["text"].lower() or low in r["cname"].lower())][:MOST]
     events = []
 
     # the guide: the same title starting within 15 minutes is one event
@@ -157,13 +203,13 @@ def search(q, user, admin, now=None):
     for r in chans:
         if allowed is not None and r["cid"] not in allowed or EMPTY.search(r["cname"]):
             continue
-        name, at = event_name(r["cname"]), _when(r["cname"], now, country(r["cname"], r["grp"]))
+        name, at = event_name(r["text"]), _when(r["text"], now, country(r["text"], r["grp"]))
         if at and at < now - OLD:
             continue                                    # an old listing
         key = _norm(name)
         e = next((x for x in events if _same(x["key"], key) and _close(x["start"], at, 4 * 3600)), None)
         if not e:
-            e = {"key": key, "name": name, "sub": "", "start": at, "stop": at + 3 * 3600 if at else None, "from": "channel", "channels": []}
+            e = {"key": key, "name": name, "sub": (evnames.game(r["text"], now) or ("", "", 0))[1], "start": at, "stop": at + 3 * 3600 if at else None, "from": "channel", "channels": []}
             events.append(e)
         if not any(x["id"] == r["cid"] for x in e["channels"]):
             e["channels"].append(_chan(r, False, mine))
@@ -184,7 +230,7 @@ def where(name, at, timed, league, fight, user, admin, now=None):
     lg = None if both else mysports._league_pattern(league) if league else None
     with db.conn() as c:
         allowed = _allowed(c, user, admin)
-        mine = {r["id"] for r in c.execute("SELECT id FROM live_channels")} - set(settings.get("hidden", c))
+        mine = {r["id"] for r in c.execute(f"SELECT id FROM live_channels WHERE id {live.MAIN}")} - set(settings.get("hidden", c))
         booked = live.booked(c, user)
     if not both and not lg:
         return {"channels": [], "time": now}
@@ -198,15 +244,17 @@ def where(name, at, timed, league, fight, user, admin, now=None):
             continue
         out.setdefault(r["cid"], _chan(r, True, mine) | {"start": r["start"], "stop": r["stop"], "rec": (r["cid"], r["start"]) in booked})
     for r in chans:
-        if r["cid"] in out or allowed is not None and r["cid"] not in allowed or EMPTY.search(r["cname"]) or not mysports.same_game(name, both, r["cname"]):
+        if r["cid"] in out or allowed is not None and r["cid"] not in allowed or not (r := _now(r, now)) or not mysports.same_game(name, both, r["text"]):
             continue
-        t = _when(r["cname"], now, country(r["cname"], r["grp"]))
+        t = _when(r["text"], now, country(r["text"], r["grp"]))
         if t is None and at > now + 36 * 3600 or t is not None and abs(t - at) > (4 * 3600 if timed else 86400):
             continue                                    # another day's meeting of the same two
         out[r["cid"]] = _chan(r, False, mine)
     return {"channels": sorted(out.values(), key=_best)[:60], "time": now}
 
 
+# what a channel's first stream is called now
+SNAME = "(SELECT s.name FROM channel_streams x JOIN streams s ON s.id=x.stream_id WHERE x.channel_id=ch.id ORDER BY x.priority, x.stream_id LIMIT 1)"
 PAIR = "(ch.name LIKE '% v%' OR ch.name LIKE '%@%' OR ch.name LIKE '% x %' OR ch.name LIKE '% at %')"
 
 
@@ -219,8 +267,8 @@ def _window_addon(lo, hi, names):
                FROM programmes p JOIN channels ch ON ch.epg_source_id=p.source_id AND ch.epg_xml_id=p.xml_id
                WHERE p.start<=? AND p.stop>=? AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)""", (lo, hi) if hi - lo < 7200 else (hi, lo))]
         chans = [dict(r) for r in c.execute(
-            f"""SELECT ch.id cid, ch.name cname, ch.group_title grp, ch.logo, ch.enabled FROM channels ch
-                WHERE {PAIR} AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)""")] if names else []
+            f"""SELECT * FROM (SELECT ch.id cid, ch.name cname, ch.group_title grp, ch.logo, ch.enabled, {SNAME} sname FROM channels ch)
+                WHERE {PAIR.replace("ch.name", "sname")} OR sname GLOB '* [0-9]*:[0-9][0-9] *[0-9]/[0-9]*'""")] if names else []
     return progs, chans
 
 
@@ -241,8 +289,9 @@ def _from_addon(like, now):
                WHERE p.stop>? AND p.start<? AND p.title LIKE ? ESCAPE '\\' AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)
                ORDER BY p.start LIMIT ?""", (now, now + AHEAD, like, MOST))]
         chans = [dict(r) for r in c.execute(
-            """SELECT ch.id cid, ch.name cname, ch.group_title grp, ch.logo, ch.enabled FROM channels ch
-               WHERE ch.name LIKE ? ESCAPE '\\' AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id) LIMIT ?""", (like, MOST))]
+            f"""SELECT ch.id cid, ch.name cname, ch.group_title grp, ch.logo, ch.enabled, {SNAME} sname FROM channels ch
+                WHERE ch.id IN (SELECT x.channel_id FROM streams s JOIN channel_streams x ON x.stream_id=s.id WHERE s.name LIKE ? ESCAPE '\\')
+                   OR ch.name LIKE ? ESCAPE '\\' AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id) LIMIT 3000""", (like, like))]
     return progs, chans
 
 
@@ -284,8 +333,8 @@ def addon_channel(cid):
         return None
     from tnlive import db as tdb
     with tdb.conn() as c:
-        r = c.execute("SELECT ch.id, ch.name, ch.group_title, ch.logo FROM channels ch WHERE ch.id=? AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)", (int(cid),)).fetchone()
-    return {"id": r["id"], "ord": 0, "num": "", "name": r["name"], "grp": r["group_title"], "logo": r["logo"] if str(r["logo"]).startswith(("http://", "https://")) else ""} if r else None
+        r = c.execute(f"SELECT ch.id, ch.name, ch.name cname, ch.group_title, ch.logo, {SNAME} sname FROM channels ch WHERE ch.id=? AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)", (int(cid),)).fetchone()
+    return {"id": r["id"], "ord": 0, "num": "", "name": (_now(dict(r), time.time()) or {"cname": r["name"]})["cname"], "grp": r["group_title"], "logo": r["logo"] if str(r["logo"]).startswith(("http://", "https://")) else ""} if r else None
 
 
 def addon_programme(cid, start):

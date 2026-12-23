@@ -118,7 +118,7 @@ function topRight() {
   const b = $("#me"); b.replaceChildren(avatar()); b.title = myName(); b.setAttribute("aria-label", `${myName()}: your account`);
   const many = LIB.profile && (LIB.profile.others || !LIB.profile.main);
   $("#memenu").replaceChildren(...[h("b", {}, myName()), h("a", {href: "#/me", onclick: () => meMenu(false)}, "My profile"), many ? h("button", {onclick: () => whoPage()}, "Switch profile") : null, h("a", {href: "#/account", onclick: () => meMenu(false)}, "Account"),
-    h("a", {href: "#/watchlist", onclick: () => meMenu(false)}, "Watchlist"), h("button", {onclick: signOut}, "Sign out")].filter(Boolean));      // replaceChildren would show a gap as "null"
+    h("a", {href: "#/watchlist", onclick: () => meMenu(false)}, "Watchlist"), LIB.trip ? h("a", {href: "#/trip", onclick: () => meMenu(false)}, "Pack for a trip") : null, h("button", {onclick: signOut}, "Sign out")].filter(Boolean));      // replaceChildren would show a gap as "null"
   b.onclick = () => { meMenu($("#memenu").hidden); if (!$("#memenu").hidden) $("#memenu a").focus(); };
 }
 // ---------- 0.49: download progress (from Radarr/Sonarr, via a job on the NAS) and the bell for "Ready to watch" ----------
@@ -178,6 +178,56 @@ function nightCard() {
   return h("section.nightcta", {}, h("div", {}, h("b", {}, "Movie night"), h("div.sub", {}, "Can't agree on a film? Everyone says yes or no on their own phone, and the films you all like come up.")),
     h("button.main", {onclick: () => location.hash = "#/night"}, "Start movie night"));
 }
+// ---------- 0.70: Pack for a trip ----------
+const tripButton = id => LIB.trip ? h("a.btn", {href: "#/trip/" + id, title: "Download it to watch without internet"}, "Pack for a trip") : null;
+const TRIP = {picked: new Set(), hours: 4, quality: "720"};
+const hoursOf = s => { const m = Math.round(s / 60), hh = Math.floor(m / 60); return [hh ? plural(hh, "hour") : "", m % 60 && hh < 10 ? `${m % 60} min` : ""].filter(Boolean).join(" ") || "0 min"; };
+async function tripPage(id) {
+  const at = location.hash, here = () => location.hash === at && LIB; let d;
+  try { d = await api("trip"); } catch (e) { if (here()) show(h("p.empty", {}, e.message)); return; }
+  if (!here()) return;
+  if (!d.qualities.includes(TRIP.quality)) TRIP.quality = d.qualities[0];
+  const by = new Map(LIB.titles.map(t => [t.id, t])), t0 = by.get(+id); if (t0) { TRIP.picked = new Set([t0.id]); if (t0.kind === "film") TRIP.hours = 2; }
+  const shown = [...new Set([...(t0 ? [t0.id] : []), ...TRIP.picked, ...LIB.continue.map(c => c.id), ...LIB.watchlist])].filter(i => by.has(i) && !(by.get(i).kind === "film" && by.get(i).watched && !TRIP.picked.has(i))).slice(0, 12);
+  const mine = h("div"), picks = h("div.trippicks", {role: "group", "aria-label": "What to take"}), result = h("div", {"aria-live": "polite"});
+  const pick = i => { if (!shown.includes(i)) shown.unshift(i); TRIP.picked.has(i) ? TRIP.picked.delete(i) : TRIP.picked.add(i); drawPicks(); result.replaceChildren(); };
+  const drawPicks = () => picks.replaceChildren(...(shown.length ? shown.map(i => { const t = by.get(i), on = TRIP.picked.has(i); return h("button.trippick" + (on ? ".on" : ""), {type: "button", "aria-pressed": String(on), onclick: () => pick(i)}, h("b.tpic", {}, h("img", {src: t.poster, alt: "", loading: "lazy", onerror: e => e.target.remove()})), h("span", {}, t.title), h("i", {"aria-hidden": "true"}, on ? "✓" : "")); }) : [h("p.mut", {}, "Type a film or show below to add it.")]));
+  const find = h("input", {type: "search", placeholder: "Add a film or show", "aria-label": "Add a film or show", autocomplete: "off"}), found = h("div.tripfound");
+  find.oninput = () => { const q = plain(find.value.trim()).split(" "); found.replaceChildren(...(find.value.trim() ? LIB.titles.filter(t => !t.sport && q.every(w => plain(t.title).includes(w))).slice(0, 6) : []).map(t => h("button", {type: "button", onclick: () => { find.value = ""; found.replaceChildren(); if (!TRIP.picked.has(t.id)) pick(t.id); }}, `${t.title}${t.year ? ` (${t.year})` : ""}`))); };
+  const seg = (list, key, label) => { const g = h("div.seg", {role: "group", "aria-label": label}, list.map(([v, n]) => h("button", {type: "button", "aria-pressed": String(TRIP[key] === v), onclick: e => { TRIP[key] = v; g.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); result.replaceChildren(); }}, n))); return g; };
+  const work = h("button.main", {type: "button", onclick: async () => {
+    if (!TRIP.picked.size) return toast("Pick at least one film or show first.");
+    work.disabled = true; result.replaceChildren(h("p.mut", {}, "Working out what fits…"));
+    try { const p = await api("trip/plan", {titles: [...TRIP.picked], hours: TRIP.hours, quality: TRIP.quality}); if (here()) drawPlan(p); } catch (e) { result.replaceChildren(h("p.warn", {}, e.message)); }
+    work.disabled = false; }}, "See what fits");
+  function drawPlan(p) {
+    const on = new Set(p.items.map(x => x.file)), sum = h("p.tripsum"), go = h("button.main", {type: "button", onclick: async () => { go.disabled = true;
+      try { const r = await api("trip", {files: [...on], quality: TRIP.quality}); toast(`Packing ${plural(r.added, "video")}. You can close this page.`); result.replaceChildren(); d = await api("trip"); if (here()) { drawMine(); mine.scrollIntoView({block: "start"}); } } catch (e) { toast(e.message); go.disabled = false; } }}, "Pack these");
+    const add = () => { const l = p.items.filter(x => on.has(x.file)), size = l.reduce((n, x) => n + x.size, 0), over = size > p.room; go.disabled = !l.length || over;
+      sum.replaceChildren(h("b", {}, `${plural(l.length, "video")}, ${hoursOf(l.reduce((n, x) => n + x.dur, 0))}, about ${gb(size)}`), h("span.sub" + (over ? ".warn" : ""), {}, over ? p.room < 1e8 ? "  There's no room for more at the moment. Remove something you've packed, or ask an admin." : `  Too much: there's room for ${gb(p.room)}. Untick some or choose 480p.` : "")); };
+    if (!p.items.length) return result.replaceChildren(h("p.mut", {}, p.skipped.length ? `${p.skipped[0].title}: ${p.skipped[0].why}` : "There's nothing left to watch in those, or it's packed already."));
+    result.replaceChildren(h("ul.lines.triplist", {}, p.items.map(x => { const b = h("input", {type: "checkbox", "aria-label": x.title}); b.checked = true; b.onchange = () => { b.checked ? on.add(x.file) : on.delete(x.file); add(); };
+      return h("li", {}, h("label.tick", {}, b, h("span", {}, h("b", {}, x.title), h("span.sub", {}, `${x.name ? "  " + x.name : ""}`))), h("span.sub", {}, `${hoursOf(x.dur)}, about ${gb(x.size)}`)); })),
+      p.skipped.length ? h("p.sub", {}, "Left out: " + p.skipped.map(x => `${x.title} (${x.why.replace(/\.$/, "")})`).join(", ")) : "", sum, h("div.acts", {}, go)); add();
+  }
+  const date = s => new Date(s * 1000).toLocaleDateString("en-GB", {day: "numeric", month: "long"});
+  function drawMine() {
+    const act = async (x, what, said) => { try { await api(`trip/${x.id}/${what}`, {}); if (what === "watched") load().catch(() => {}); toast(said); d = await api("trip"); if (here()) drawMine(); } catch (e) { toast(e.message); } };
+    const left = d.items.filter(x => x.state === "queued" || x.state === "working").length, full = x => h("div", {}, h("b", {}, x.title), h("div.sub", {}, x.state === "ready" ? `Ready, ${gb(x.size)}, ${x.quality}p. Kept until ${date(x.until)}` : x.state === "failed" ? h("span.warn", {}, x.note) : x.state === "queued" ? `Waiting, about ${gb(x.size)}` : x.resting ? "Resting while someone's video needs the server" : `Being made, ${Math.floor(x.part * 100)}%`),
+      x.state === "working" ? h("div.prog.line", {}, h("i", {"width%": 100 * x.part})) : null);
+    mine.replaceChildren(...(d.items.length ? [h("h2", {}, "Packed"), h("p.mut", {}, left ? `${plural(left, "video")} still to make, one at a time. You can close this page and come back.` : "Everything's ready to download."),
+      h("ul.lines.triplist", {}, d.items.map(x => h("li", {}, full(x), h("div.acts", {}, x.state === "ready" ? [h("a.btn.main", {href: `/api/trip/${x.id}/file`, download: ""}, "Download"), h("button", {onclick: () => act(x, "watched", "Marked as watched, and the packed copy is gone.")}, "✓ Watched it")] : null,
+        sure(x.state === "ready" ? "Remove" : x.state === "failed" ? "Clear" : "Cancel", "Press again", () => act(x, "remove", "Removed."))))))] : []));
+  }
+  drawMine(); drawPicks();
+  show(h("div.bar", {}, h("h1", {}, "Pack for a trip")), h("div.trip", {}, h("p.mut", {}, "Download films and episodes to watch without internet, on a plane or in the car."), mine,
+    d.why ? h("p.warn", {}, d.why) : [h("h2", {}, d.items.length ? "Pack something else" : "What do you want to take?"), h("p.mut", {}, "Shows start from the next episode you haven't seen."), picks, h("div.tripadd", {}, find, found),
+      h("h2", {}, "How much?"), seg([[2, "2 hours"], [4, "4 hours"], [8, "8 hours"], [12, "12 hours"]], "hours", "How much"),
+      h("h2", {}, "What will you watch on?"), seg([["480", "Phone, 480p"], ["720", "Tablet or laptop, 720p"]].filter(([k]) => d.qualities.includes(k)), "quality", "Size"), h("p.sub", {}, "About 0.7 GB an hour at 480p, and 1.8 GB at 720p."),
+      h("div.acts", {}, work), result, h("details.person", {}, h("summary", {}, h("b", {}, "How do I play them?")), h("p", {}, "They're ordinary MP4 videos, with subtitles inside when there are any. On a phone or tablet, download them at home, then open them from your Files or Downloads app. The free VLC app plays them everywhere."), h("p", {}, "Press Watched it when you're back, so Tellynest knows where you've got to."))]));
+  while (true) { await new Promise(r => setTimeout(r, 3000)); if (!here()) return; if (document.hidden || mine.contains(document.activeElement) || mine.querySelector("[data-sure]") || !d.items.some(x => x.state === "queued" || x.state === "working")) continue; try { d = await api("trip"); if (here()) drawMine(); } catch { /* next time */ } }
+}
+
 async function nightPage(id) {
   if (id) return nightVote(id);
   const at = location.hash; let d;
@@ -288,15 +338,37 @@ function posterButtons(t, again) {
   const pick = h("input", {type: "file", accept: "image/jpeg,image/png,image/webp", hidden: true, onchange: async () => { const f = pick.files[0]; pick.value = ""; if (f) try { await save(await posterFrom(f)); } catch (e) { toast(e.message); } }});
   return [h("button.quiet", {type: "button", onclick: () => pick.click()}, "Change poster"), t.own_poster ? h("button.quiet", {type: "button", onclick: () => save("")}, "Use the original") : null, pick];
 }
-async function shrink(file) {
-  const i = await createImageBitmap(file).catch(() => { throw new Error("That picture can't be read. Try a JPG or PNG."); }), n = Math.min(i.width, i.height), c = h("canvas", {width: 192, height: 192});
-  const x = c.getContext("2d"); x.fillStyle = "#1c2430"; x.fillRect(0, 0, 192, 192); x.drawImage(i, (i.width - n) / 2, (i.height - n) / 2, n, n, 0, 0, 192, 192);
-  return c.toDataURL("image/jpeg", .85).split(",")[1];
+// 0.67: put your picture where you want it in the circle. Gives the square to save, or null when it's cancelled
+async function placePicture(file) {
+  const i = await createImageBitmap(file).catch(() => { throw new Error("That picture can't be read. Try a JPG or PNG."); });
+  const side = Math.min(i.width, i.height), c = h("canvas", {width: 480, height: 480, tabindex: 0, role: "img", "aria-label": "Your picture. Drag it, or use the arrow keys to move it and plus or minus to zoom."});
+  let x = i.width / 2, y = i.height / 2, zoom = 1;                                  // the point of the picture that's in the middle of the circle
+  const draw = to => { const n = to.width, k = side / zoom, g = to.getContext("2d"); g.fillStyle = "#1c2430"; g.fillRect(0, 0, n, n); g.imageSmoothingQuality = "high"; g.drawImage(i, x - k / 2, y - k / 2, k, k, 0, 0, n, n); };
+  const slide = h("input", {type: "range", min: 1, max: 4, step: .01, value: 1, "aria-label": "Zoom", oninput: () => put(x, y, +slide.value)});
+  function put(nx, ny, nz) { zoom = Math.max(1, Math.min(4, nz)); const half = side / zoom / 2; x = Math.max(half, Math.min(i.width - half, nx)); y = Math.max(half, Math.min(i.height - half, ny)); slide.value = zoom; draw(c); }
+  const on = new Map(), per = () => side / zoom / c.clientWidth, apart = () => { const [a, b] = [...on.values()]; return Math.hypot(a.x - b.x, a.y - b.y) || 1; };
+  c.onpointerdown = e => { if (on.size < 2) { c.setPointerCapture(e.pointerId); on.set(e.pointerId, {x: e.clientX, y: e.clientY}); } };
+  c.onpointermove = e => {
+    const p = on.get(e.pointerId); if (!p) return;
+    const was = on.size === 2 ? apart() : 0, dx = e.clientX - p.x, dy = e.clientY - p.y, share = on.size; p.x = e.clientX; p.y = e.clientY;
+    put(x - dx * per() / share, y - dy * per() / share, was ? zoom * apart() / was : zoom);
+  };
+  c.onpointerup = c.onpointercancel = e => on.delete(e.pointerId);
+  c.addEventListener("wheel", e => { e.preventDefault(); put(x, y, zoom * (e.deltaY < 0 ? 1.08 : 1 / 1.08)); }, {passive: false});
+  c.onkeydown = e => { const s = side / zoom / 20, k = {ArrowLeft: [-s, 0], ArrowRight: [s, 0], ArrowUp: [0, -s], ArrowDown: [0, s]}[e.key];
+    if (k) put(x - k[0], y - k[1], zoom); else if (e.key === "+" || e.key === "=") put(x, y, zoom * 1.1); else if (e.key === "-") put(x, y, zoom / 1.1); else return; e.preventDefault(); };
+  return new Promise(done => {
+    let got = null;
+    const save = () => { const o = h("canvas", {width: 192, height: 192}); draw(o); got = o.toDataURL("image/jpeg", .85).split(",")[1]; box.close(); };
+    const box = h("dialog.ask.placepic", {"aria-label": "Move your picture"}, h("h2", {}, "Move your picture"), h("div.sub", {}, "Drag it where you want it."), c,
+      h("label", {}, h("span", {}, "Zoom"), slide), h("div.acts", {}, h("button.main", {onclick: save}, "Save"), h("button", {onclick: () => box.close()}, "Cancel")));
+    box.addEventListener("close", () => { box.remove(); i.close(); done(got); }); document.body.append(box); box.showModal(); put(x, y, 1); c.focus({preventScroll: true});
+  });
 }
 function picturePart() {
   const face = h("div.face.mine", {}, avatar()), said = h("p.err", {role: "alert"}), off = h("button.quiet", {hidden: !LIB.picture, onclick: () => save("")}, "Remove");
   const save = async data => { said.textContent = ""; try { LIB.picture = (await api("account/picture", {picture: data})).picture; topRight(); face.replaceChildren(avatar()); off.hidden = !LIB.picture; toast(LIB.picture ? "Picture saved." : "Picture removed."); } catch (e) { said.textContent = e.message; } };
-  const pick = h("input", {type: "file", accept: "image/jpeg,image/png,image/webp", hidden: true, onchange: async () => { const f = pick.files[0]; pick.value = ""; if (f) try { await save(await shrink(f)); } catch (e) { said.textContent = e.message; } }});
+  const pick = h("input", {type: "file", accept: "image/jpeg,image/png,image/webp", hidden: true, onchange: async () => { const f = pick.files[0]; pick.value = ""; if (f) try { { const d = await placePicture(f); if (d) await save(d); } } catch (e) { said.textContent = e.message; } }});
   const kind = !LIB.profile || LIB.profile.main ? (LIB.role === "admin" ? "Admin account" : "Viewer account") : kidsOnly() ? `Profile, up to age ${AGE[LIB.profile.limit]}` : "Profile";
   return [h("div.who", {}, face, h("div", {}, h("h1", {}, myName()), h("p.mut", {}, kind), h("button", {onclick: () => pick.click()}, "Change picture"), " ", off, pick)), said];
 }
@@ -385,7 +457,7 @@ function feature(picks) {
     dots.replaceChildren(...picks.map((x, i) => h("button", {"aria-label": x.title, "aria-current": i === n ? "true" : null, onclick: () => open(i).then(() => dots.children[i]?.focus())})));
     box.replaceChildren(img, h("div.feattext", {}, h("div.kick", {}, show_ ? "New on TV" : "New film"), titleMark(t),
       h("div.facts", {}, [t.year, !show_ && t.runtime ? t.runtime + " min" : null, t.cert, t.rating ? "★ " + t.rating : null, t.genres.slice(0, 3).join(", ")].filter(Boolean).join("  ·  ")), h("p", {}, t.overview),
-      h("div.acts", {}, h("button.main", {onclick: () => openPlayer(t, it, f, it.pos)}, (it.pos ? "Resume" : "Play") + (show_ ? " " + epName(it) : "")), h("a.btn", {href: "#/title/" + t.id}, "More info"))), dots);
+      h("div.acts", {}, h("button.main", {onclick: () => it.pos ? openPlayer(t, it, f, it.pos) : playFilm(t, it, f)}, (it.pos ? "Resume" : "Play") + (show_ ? " " + epName(it) : "")), h("a.btn", {href: "#/title/" + t.id}, "More info"))), dots);
   };
   if (picks.length) open(0);
   turns(box, picks.length, () => open((cur + 1) % picks.length));
@@ -643,7 +715,7 @@ async function calendarPage(want = CAL.want, month = CAL.month, day = CAL.day) {
 function sportCalHead(sp, after) {
   const add = LIB.leagues ? h("button" + (sp.following.length ? ".quiet" : ".main"), {type: "button", onclick: () => leaguePicker(sp.following, null, after)}, "+ Add league") : null;
   return h("div.lgtitle", {}, h("p.mut", {}, !sp.following.length ? "Pick the leagues or teams you like, and their games show here." : (names(sp.following.map(f => f.teams.length ? f.teams.length > 2 ? `${f.name} (${plural(f.teams.length, "team")})` : f.teams.join(" and ") : f.name)) + ".") +
-    (sp.looking.length ? ` Still getting games for ${names(sp.looking)}: look again in a few minutes.` : "") + (sp.nokey ? " Only games in the TV guide show" + (LIB.role === "admin" ? " until you add a TheSportsDB key in Settings > Sports data." : ".") : "")), add);
+    (sp.looking.length ? ` Still getting games for ${names(sp.looking)}: look again in a few minutes.` : "") + (sp.nokey ? " Only games in the TV guide show" + (LIB.role === "admin" ? " until you add a TheSportsDB key in Settings > Live TV & DVR, under Sport." : ".") : "")), add);
 }
 // Discover: the latest films and series, whether they're here or not. Made every morning on the NAS.
 const DISC = {at: 0, d: null};
@@ -780,14 +852,74 @@ function face(p) {
   img?.addEventListener("error", () => img.remove());
   return h("div.face", {}, p.name.split(/\s+/).map(w => w[0]).slice(0, 2).join(""), img);
 }
-async function personPage(name) {
+const tmdbPic = p => p ? "https://image.tmdb.org/t/p/w342" + p : "";
+const personLink = (p, tid) => `#/person/${enc(p.name)}/` + (p.pid ? "p" + p.pid : "t" + tid);
+const PSORT = {by: "new", side: false};
+// 0.70: everyone in a title can be opened, and their page has everything they've made. ref: p + TMDB's number, or t + the title they were picked from
+async function personPage(name, ref, more) {
   try { name = decodeURIComponent(name); } catch { }
-  const at = location.hash; let d;
-  try { d = await api("person?name=" + enc(name)); } catch (e) { if (LIB) show(h("p.empty", {}, e.message)); return; }
-  if (location.hash !== at) return;
-  const by = new Map(LIB.titles.map(t => [t.id, t])), l = d.titles.filter(x => by.has(x.id));
-  show(h("div.who", {}, face(d), h("div", {}, h("h1", {}, d.name), h("div.mut", {}, l.length === 1 ? "1 title in your library" : l.length + " titles in your library"))),
-    h("div.grid", {}, l.map(x => { const e = tile(by.get(x.id)); if (x.role) e.append(h("div.sub", {}, "as " + x.role)); return e; })));
+  if (more && ref) return missingPage(name, ref.slice(1), more);
+  const at = location.hash, here = () => location.hash === at && LIB; let d;
+  const ask = () => api(`person?name=${enc(name)}` + (/^p\d+$/.test(ref || "") ? "&pid=" + ref.slice(1) : /^t\d+$/.test(ref || "") ? "&title=" + ref.slice(1) : ""));
+  try { d = await ask(); } catch (e) { if (here()) show(h("p.empty", {}, e.message)); return; }
+  if (!here()) return;
+  drawPerson(d, name);
+  for (let i = 0; d.state === "wait" && i < 15; i++) {           // being fetched: a few seconds, the first time only
+    await new Promise(r => setTimeout(r, i < 4 ? 1000 : 2500)); if (!here()) return;
+    let n; try { n = await ask(); } catch { continue; }
+    if (!here()) return;
+    if (n.state !== "wait") { d = n; drawPerson(d, name); return; }
+  }
+  if (d.state === "wait") drawPerson({...d, state: "off"}, name);
+}
+function drawPerson(d, name) {
+  const by = new Map(LIB.titles.map(t => [t.id, t])), owned = d.titles.filter(x => by.has(x.id)), gone = d.missing || [], a = d.about, body = h("div");
+  const date = s => s ? new Date(s + "T12:00").toLocaleDateString("en-GB", {day: "numeric", month: "long", year: "numeric"}) : "";
+  const age = (from, to) => { const x = new Date(from), y = to ? new Date(to) : new Date(); return y.getFullYear() - x.getFullYear() - (y.getMonth() < x.getMonth() || y.getMonth() === x.getMonth() && y.getDate() < x.getDate() ? 1 : 0); };
+  const facts = a ? [a.born ? `Born ${date(a.born)}` + (a.died ? "" : ` (${age(a.born)})`) : "", a.died ? `Died ${date(a.died)}` + (a.born ? ` (aged ${age(a.born, a.died)})` : "") : "", a.place].filter(Boolean).join("  ·  ") : "";
+  const did = x => [x.role ? (/^(self|himself|herself|themselves)\b/i.test(x.role) ? "as themselves" : "as " + x.role) : "", (x.jobs || []).join(", ")].filter(Boolean).join("  ·  ");
+  const order = l => [...l].sort((x, y) => PSORT.by === "best" ? (y.rating || 0) - (x.rating || 0) : (y.date || String(y.year || "")).localeCompare(x.date || String(x.year || "")));
+  const line = d.total ? `You have ${owned.filter(x => !x.side).length} of ${d.total}` : plural(owned.length, "title") + " in your library";
+  const mineTile = x => { const e = tile(by.get(x.id)), w = did(x); if (w) e.append(h("div.sub", {}, w)); return e; };
+  const goneTile = x => h("a.tile", {href: `#/person/${enc(d.name || name)}/p${d.pid}/${x.t}${x.id}`}, picture({title: x.title, poster: tmdbPic(x.poster) || "data:,"}, [x.asked ? h("div.badges.l", {}, h("span.tag.acc", {}, "Requested")) : null, x.rating ? h("span.rate", {}, "★ " + x.rating) : null]),
+    h("div.name", {}, x.title), h("div.sub", {}, x.year || "No date yet"), did(x) ? h("div.sub", {}, did(x)) : null);
+  let all = false;
+  const draw = () => {
+    const fit = l => order(PSORT.side ? l : l.filter(x => !x.side)), mine = fit(owned), rest = fit(gone), side = [...owned, ...gone].filter(x => x.side).length;
+    const tick = h("input", {type: "checkbox", checked: PSORT.side, onchange: () => { PSORT.side = tick.checked; draw(); }}); tick.checked = PSORT.side;
+    body.replaceChildren(...[owned.length + gone.length > 1 && d.about ? h("div.psort", {}, h("div.seg", {role: "group", "aria-label": "Order"}, [["new", "Newest"], ["best", "Best rated"]].map(([k, n]) => h("button", {type: "button", "aria-pressed": String(PSORT.by === k), onclick: () => { PSORT.by = k; draw(); }}, n))),
+        side ? h("label.tick", {}, tick, `Talk shows and as themselves (${side})`) : null) : null,
+      mine.length ? [h("h2", {}, "In your library"), h("div.grid", {}, mine.map(mineTile))] : null,
+      rest.length ? [h("h2", {}, "Not in your library"), h("div.grid", {}, (all ? rest : rest.slice(0, 36)).map(goneTile)), rest.length > 36 && !all ? h("button.gap", {onclick: () => { all = true; draw(); }}, `Show all ${rest.length}`) : null] : null].flat(2).filter(Boolean));
+  };
+  draw();
+  const bio = a?.bio ? h("p.bio", {}, a.bio) : null, full = bio && a.bio.length > 330 ? h("button.quiet", {"aria-expanded": "false", onclick: () => { const on = bio.classList.toggle("open"); full.textContent = on ? "Less" : "Read more"; full.setAttribute("aria-expanded", String(on)); }}, "Read more") : null;
+  show(h("div.who", {}, face({name: d.name || name, photo: d.photo}), h("div", {}, h("h1", {}, d.name || name), h("div.mut", {}, line), facts ? h("div.mut", {}, facts) : null, d.state === "wait" ? h("div.mut", {role: "status"}, "Getting the rest of their films and shows…") : null)),
+    bio, full, body, slider("Often works with", (d.with || []).map(p => h("a.actor", {href: personLink(p)}, face(p), h("div.name", {}, p.name), h("div.sub", {}, `${p.n} together`)))));
+}
+// something they made that isn't in the library
+async function missingPage(name, pid, ref) {
+  const at = location.hash, here = () => location.hash === at && LIB, url = `person/${+pid}/title/${ref[0]}/${+ref.slice(1)}`; let d;
+  try { d = await api(url); } catch (e) { if (here()) show(h("p.empty", {}, e.message)); return; }
+  if (!here()) return;
+  const acts = h("div.acts"), said = h("p.mut", {role: "status"});
+  const draw = () => {
+    said.textContent = d.request ? d.request.said + (d.request.note ? ": " + d.request.note : "") : d.wait ? "Checking whether it can be requested…" : "";
+    const ask = d.may_request && !d.here && d.key && (!d.request || d.request.state === "failed") ? h("button.main", {onclick: async () => { ask.disabled = true;
+      try { const r = await api(url + "/request", {}); said.textContent = r.said + ". It reaches Seerr within a minute."; ask.remove(); DISC.at = 0; } catch (e) { toast(e.message); ask.disabled = false; } }}, "Request") : null;
+    acts.replaceChildren(...[d.here ? h("a.btn.main", {href: "#/title/" + d.here}, "Open in your library") : null, ask, h("a.btn", {href: `#/person/${enc(name)}/p${+pid}`}, "‹ " + name)].filter(Boolean));
+  };
+  draw();
+  const facts = [d.year || "No date yet", d.kind === "show" ? "Series" : "Film", d.rating ? "★ " + d.rating : null, d.genres.join(", ")].filter(Boolean).join("  ·  "), who = [d.role ? "as " + d.role : "", d.jobs.join(", ")].filter(Boolean).join("  ·  ");
+  show(h("section.hero", {}, picture({title: d.title, poster: tmdbPic(d.poster) || "data:,"}), h("div", {}, h("h1", {}, d.title), h("div.mut", {}, facts), who ? h("div.mut", {}, `${name}  ·  ${who}`) : null, h("p", {}, d.overview || "No description yet."), acts, said)));
+  for (let i = 0; d.wait && i < 12; i++) { await new Promise(r => setTimeout(r, 1500)); if (!here()) return; try { d = await api(url); } catch { continue; } if (!here()) return; if (!d.wait) draw(); }
+  if (d.wait) { d.wait = false; draw(); said.textContent = "It can't be requested at the moment. Try again later."; }
+}
+// "Directed by", "Written by" and so on, each name opening their page
+function crewLines(t) {
+  const c = t.crew || [], line = (job, words) => { const l = c.filter(p => p.job === job); return l.length ? h("span", {}, words + " ", l.flatMap((p, i) => [i ? ", " : "", h("a", {href: personLink(p)}, p.name)])) : null; };
+  const l = [c.some(p => p.job === "Creator") ? line("Creator", "Created by") : line("Director", "Directed by"), line("Writer", "Written by"), line("Cinematographer", "Filmed by"), line("Composer", "Music by")].filter(Boolean);
+  return l.length ? h("p.mut.crew", {}, l) : t.directors.length ? h("p.mut", {}, "Directed by " + t.directors.join(", ")) : null;
 }
 async function titlePage(id, season, ep) {
   let t;
@@ -801,7 +933,7 @@ async function titlePage(id, season, ep) {
     let f = it.files[0];
     const sel = it.files.length > 1 ? h("select", {"aria-label": "Version", onchange: e => f = it.files[e.target.value]}, it.files.map((x, i) => h("option", {value: i}, (x.uhd ? "4K · " : "") + x.label))) : null;
     const go = pos => openPlayer(t, it, f, pos);
-    return [it.pos ? h("button.main", {onclick: () => go(it.pos)}, "Resume " + clock(it.pos)) : h("button.main", {onclick: () => go(0)}, "Play"),
+    return [it.pos ? h("button.main", {onclick: () => go(it.pos)}, "Resume " + clock(it.pos)) : h("button.main", {onclick: () => film ? playFilm(t, it, f) : go(0)}, "Play"),
       it.pos && film ? h("button", {onclick: () => go(0)}, "Start again") : null, sel,
       h("button.watchbtn" + (it.done ? ".on" : ""), {type: "button", "aria-pressed": String(it.done), title: it.done ? "Watched. Press to mark it unwatched" : "Mark as watched",
         onclick: () => mark(it, !it.done)}, h("span.wtick", {"aria-hidden": "true"}, "✓"), it.done ? " Watched" : " Mark watched"),
@@ -811,13 +943,13 @@ async function titlePage(id, season, ep) {
   const extra = x => { const f = {id: x.id}, it = {season: 0, ep: 0, files: [f]}; openPlayer({title: t.title, year: x.name, kind: "film", items: [it]}, it, f, 0); };
   const trailer = t.extras.find(x => x.name === "Trailer"), tb = trailer ? h("button", {onclick: () => extra(trailer)}, "Trailer") : null;
   const again = () => titlePage(id, season, ep);
-  if (film) { const b = buttons(t.items[0]).filter(Boolean); b.splice(1, 0, tb, listButton(t.id), addToList(t.id)); b.push(...posterButtons(t, again)); body.push(h("div.acts", {}, b)); } else {
+  if (film) { const b = buttons(t.items[0]).filter(Boolean); b.splice(1, 0, tb, listButton(t.id), addToList(t.id), tripButton(t.id)); b.push(...posterButtons(t, again)); body.push(h("div.acts", {}, b)); } else {
     const all = async done => { try { await api("watched/" + t.id, {done, whole: true}); await load(); titlePage(id, season, ep); toast(`The whole show is marked as ${done ? "watched" : "unwatched"}.`); } catch (e) { toast(e.message); } };
-    body.push(h("div.acts", {}, tb, listButton(t.id), addToList(t.id), t.items.some(i => !i.done) ? h("button.quiet", {onclick: () => all(true)}, "Mark whole show watched") : null,
+    body.push(h("div.acts", {}, tb, listButton(t.id), addToList(t.id), tripButton(t.id), t.items.some(i => !i.done) ? h("button.quiet", {onclick: () => all(true)}, "Mark whole show watched") : null,
       t.items.some(i => i.done || i.pos) ? sure("Mark whole show unwatched", "Press again to mark it all unwatched", () => all(false)) : null, ...posterButtons(t, again))); }
   const by = new Map(LIB.titles.map(x => [x.id, x]));
   const more = [
-    slider(film ? "Actors" : "Cast", t.cast.map(p => h("a.actor", {href: "#/person/" + enc(p.name)}, face(p), h("div.name", {}, p.name), h("div.sub", {}, p.role)))),
+    slider(film ? "Actors" : "Cast", t.cast.map(p => h("a.actor", {href: personLink(p, t.id)}, face(p), h("div.name", {}, p.name), h("div.sub", {}, p.role)))),
     ownReviews(t),
     slider("Latest reviews", t.latest.map(r => h("article.review", {}, h("div", {}, h("b", {}, r.by), h("div.sub", {}, [r.date ? new Date(r.date + "T12:00").toLocaleDateString("en-GB", {day: "numeric", month: "short", year: "numeric"}) : null, r.score ? `★ ${r.score}/10` : null].filter(Boolean).join("  ·  "))), h("p.clamp", {}, r.text),
       /^https:\/\//.test(r.link) ? h("a.quietlink", {href: r.link, target: "_blank", rel: "noopener noreferrer", "aria-label": `Read the full review by ${r.by}`}, "Full review on TMDB ↗") : null)), {cls: "reviews"}),
@@ -833,7 +965,7 @@ async function titlePage(id, season, ep) {
   // a full-width backdrop, with the poster, the logo and everything else over it
   const back = h("img.back", {src: t.fanart, alt: ""}); back.addEventListener("error", () => back.remove()); back.addEventListener("load", () => back.classList.add("in"));
   const hero = h("section.tophero", {}, back, h("div.heroin", {}, picture(t), h("div.heroinfo", {}, titleMark(t), h("div.facts", {}, facts), scoreRow, nextLine, dlLine(t.id), rl,
-    h("p.over", {}, t.overview || "No description yet."), t.directors.length ? h("p.mut", {}, "Directed by " + t.directors.join(", ")) : null, body)));
+    h("p.over", {}, t.overview || "No description yet."), crewLines(t), body)));
   if (film) return show(hero, more);
   const seasons = [...new Set(t.items.map(i => i.season))].sort((a, b) => (a || 999) - (b || 999));
   const next = t.items.find(i => i.pos) || t.items.find(i => i.season && !i.done) || t.items[0];
@@ -931,14 +1063,34 @@ function napPick(film) {
   s.onchange = () => { nap.off(); if (s.value === "end") nap.end = true; else if (s.value) { nap.mins = +s.value; nap.at = Date.now() + nap.mins * 60000; } if (s.value) toast(nap.end ? "Stopping at the end of this one." : `Stopping at ${hm(nap.at / 1000)}.`); };
   return h("label", {}, h("span", {}, "Sleep"), s);
 }
-const STEPS = [["1080", 8000], ["720", 4000], ["480", 1500]], stepsBelow = size => STEPS.filter(([a]) => +a < size * .9);
-function openPlayer(title, item, file, pos) {
-  closePlayer();
+// what each size needs, at the picture quality chosen on the Transcoding page; no smaller sizes when nothing may be converted
+const sizes = () => [["1080", 8000], ["720", 4000], ["480", 1500]].map(([a, k]) => [a, k * (LIB?.rate || 1)]), stepsBelow = size => sizes().filter(([a]) => +a < size * .9);
+// 0.70: trailers before a film, for people who switched them on. Only when a film from the library is started from the beginning, and never on a Chromecast.
+async function playFilm(t, it, f) {
+  const film = () => openPlayer(t, it, f, 0, {keep: true}), n = LIB.menu?.trailers || 0, at = location.hash;
+  if (!n || t.kind !== "film" || CAST.connected()) return film();
+  let l; try { l = (await api(`title/${t.id}/before`)).trailers; } catch { l = []; }
+  if (location.hash !== at || P && !P.mini) return;               // they went somewhere else meanwhile
+  const next = i => { const x = l[i]; if (!x || CAST.connected()) return film();
+    const file = {id: x.id}, item = {season: 0, ep: 0, files: [file]}; openPlayer({title: x.title, year: l.length > 1 ? `Coming soon, trailer ${i + 1} of ${l.length}` : "Coming soon", kind: "trailer", items: [item]}, item, file, 0, {keep: true, after: () => next(i + 1), film}); };
+  next(0);
+}
+function openPlayer(title, item, file, pos, o = {}) {
+  closePlayer(o.keep);
   const v = h("video", {playsinline: true}), note = h("div.note", {role: "status"}, "Starting…");
   const seek = h("input", {type: "range", min: 0, max: 1, step: 1, value: 0, "aria-label": "Position"}), now = h("span", {}, "0:00"), total = h("span", {}, "");
   const playB = h("button", {onclick: () => toggle()}, "Pause"), subS = h("select", {"aria-label": "Subtitles"}), audS = h("select", {"aria-label": "Audio"});
-  const qS = h("select", {"aria-label": "Quality"}, [["auto", "Automatic"], ["best", "Best picture"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]].filter(([a]) => !+a || !LIB.most || +a <= LIB.most).map(([a, b]) => h("option", {value: a}, b)));
+  const qS = h("select", {"aria-label": "Quality"}, [["auto", "Automatic"], ["best", "Best picture"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]].filter(([a]) => !+a || !LIB.never && (!LIB.most || +a <= LIB.most)).map(([a, b]) => h("option", {value: a}, b)));
   const vol = h("input.vol", {type: "range", min: 0, max: 1, step: .05, value: localStorage.vol || 1, "aria-label": "Volume"});
+  // 0.66: how the sound is mixed, and subtitles that come too early or too late
+  const sndS = h("select", {"aria-label": "Sound"}, [["normal", "Normal sound"], ["clear", "Clearer speech"], ["night", "Night"]].map(([a, b]) => h("option", {value: a, selected: a === (LIB.menu?.sound || "normal")}, b)));
+  const timeSaid = h("b", {role: "status"}), timeReset = h("button", {onclick: () => nudge(0)}, "Reset");
+  const timeRow = h("div.subtime", {hidden: true, role: "group", "aria-label": "Subtitle timing"}, h("button", {onclick: () => nudge(-.5)}, "◀ Earlier"), timeSaid, h("button", {onclick: () => nudge(.5)}, "Later ▶"), timeReset, h("button", {onclick: () => { timeRow.hidden = true; timing(); wake(); }}, "Done"));
+  const timeB = h("button", {hidden: true, "aria-expanded": "false", onclick: () => { timeRow.hidden = !timeRow.hidden; helpRow.hidden = true; timing(); wake(); }}, "Subtitle timing");
+  // 0.69: no subtitles, or bad ones: Bazarr looks for others or matches their timing to the sound
+  const helpSaid = h("span", {role: "status"}), fixB = h("button", {onclick: () => askSubs("sync")}, "Fix the timing"), otherB = h("button", {onclick: () => askSubs("other")}, "Try different ones"), undoB = h("button", {onclick: () => askSubs("undo")}, "Put the old ones back");
+  const helpRow = h("div.subtime", {hidden: true, role: "group", "aria-label": "Subtitles wrong?"}, helpSaid, fixB, otherB, undoB, h("button", {onclick: () => { helpRow.hidden = true; helping(); wake(); }}, "Done"));
+  const helpB = h("button", {hidden: true, onclick: () => { if (finding()) return askSubs("find"); helpRow.hidden = !helpRow.hidden; timeRow.hidden = true; helpSaid.textContent = ""; timing(); wake(); }}, "Subtitles wrong?");
   const i = title.items.indexOf(item), nextItem = title.kind === "show" ? title.items.slice(i + 1).find(x => x.season >= item.season && item.season) : null;
   const goNext = () => openPlayer(title, nextItem, nextItem.files.find(f => f.uhd === file.uhd) || nextItem.files[0], 0);
   const info = h("span.sub"), soonB = h("button.main", {onclick: () => goNext()}), soon = h("div.nextup", {hidden: true}, h("div.sub", {}, "Next episode"), h("b", {}, nextItem ? epName(nextItem) + "  " + (nextItem.title || "") : ""),
@@ -954,11 +1106,14 @@ function openPlayer(title, item, file, pos) {
   const pipOK = document.pictureInPictureEnabled || HTMLVideoElement.prototype.webkitSupportsPresentationMode;
   const pip = () => { try { if (document.pictureInPictureElement) document.exitPictureInPicture(); else if (v.requestPictureInPicture) v.requestPictureInPicture().catch(e => toast("Picture in picture isn't available here.")); else v.webkitSetPresentationMode?.(v.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture"); } catch { toast("Picture in picture isn't available here."); } };
   const ui = h("div.ui", {}, h("div.head", {}, h("button", {onclick: () => leave()}, "‹ Back"), h("div", {}, h("b", {}, title.title), h("div.sub", {}, title.kind === "show" ? epName(item) + "  " + (item.title || "") : title.year || ""))),
-    h("div.foot", {}, h("div.seek", {}, now, h("div.track", {}, thumb, marks, seek), total), h("div.ctl", {}, playB, h("button", {onclick: () => jump(-10), "aria-label": "Back 10 seconds"}, "−10s"), h("button", {onclick: () => jump(30), "aria-label": "Forward 30 seconds"}, "+30s"), vol, info, h("span.gap"),
-      nextItem ? h("button", {onclick: goNext}, "Next episode") : null, castB, airB = h("span.airslot"), h("label", {}, h("span", {}, "Subtitles"), subS), h("label", {}, h("span", {}, "Audio"), audS), chapL, h("label", {}, h("span", {}, "Quality"), qS), napPick(true),
+    h("div.foot", {}, timeRow, helpRow, h("div.seek", {}, now, h("div.track", {}, thumb, marks, seek), total), h("div.ctl", {}, playB, h("button", {onclick: () => jump(-10), "aria-label": "Back 10 seconds"}, "−10s"), h("button", {onclick: () => jump(30), "aria-label": "Forward 30 seconds"}, "+30s"), vol, info, h("span.gap"),
+      nextItem ? h("button", {onclick: goNext}, "Next episode") : null, castB, airB = h("span.airslot"), h("label", {}, h("span", {}, "Subtitles"), subS), helpB, timeB, h("label", {}, h("span", {}, "Audio"), audS), h("label", {}, h("span", {}, "Sound"), sndS), chapL, h("label", {}, h("span", {}, "Quality"), qS), napPick(true),
       file.id > 0 && title.kind !== "trailer" ? h("button", {onclick: () => { if (!me.casting) v.pause(); reportBox(file, title.kind === "show" ? `${title.title} ${epName(item)}` : title.title); }}, "Something's wrong") : null,
       pipOK ? h("button", {onclick: pip, title: "Keep watching in a small window while you use other apps"}, "Picture in picture") : null, h("button", {onclick: full}, "Full screen"))));
-  box.replaceChildren(v, ui, note, soon, skipB, creditsB); box.hidden = false; document.body.style.overflow = "hidden";
+  // a trailer before a film: Skip goes on, and so does anything that goes wrong
+  const onward = o.after && (() => { if (P === me) { nap.end ? leave() : o.after(); } }), passB = o.after && h("button.main.skipin", {onclick: () => { if (P === me) o.film(); }}, "Skip to the film");
+  if (o.after) setTimeout(() => { if (P === me && !me.began) onward(); }, 15000);
+  box.replaceChildren(...[v, ui, note, soon, skipB, creditsB, passB].filter(Boolean)); box.hidden = false; document.body.style.overflow = "hidden";
   const me = P = {v, sid: null, offset: 0, dur: 0, hls: null, gen: 0, dragging: false, beat: 0, hide: 0, retries: 0, sub: "", forceConvert: false, started: false, file, item, level: null, pace: new Pace(), declined: false,
     casting: CAST.connected(), castT: 0, castConvert: false, subList: []};
   const at = () => me.seekTo ?? me.offset + (me.casting ? me.castT : v.currentTime);
@@ -975,8 +1130,8 @@ function openPlayer(title, item, file, pos) {
     const casting = me.casting;
     if (casting) { v.removeAttribute("src"); v.load(); }
     try { await stopping; d = await api("play/" + file.id, {start: t, quality: casting && me.castConvert ? "1080" : me.level || qS.value, audio: opts.audio ?? (audS.value ? +audS.value : null), replaces: old,
-      hevc: CAPS.hevc && !me.forceConvert, hevc10: CAPS.hevc10 && !me.forceConvert, cast: casting, airplay: AIRPLAY && !casting, burn: me.burn ?? null}); }
-    catch (e) { if (gen === me.gen && P === me) { if (timesUpErr(e)) return; say(e.message); wake(true); } return; }
+      hevc: CAPS.hevc && !me.forceConvert, hevc10: CAPS.hevc10 && !me.forceConvert, cast: casting, airplay: AIRPLAY && !casting, burn: me.burn ?? null, sound: sndS.value}); }
+    catch (e) { if (gen === me.gen && P === me) { if (timesUpErr(e)) return; if (o.after) return onward(); say(e.message); wake(true); } return; }
     if (gen !== me.gen || P !== me || casting !== me.casting) { fetch("/api/stop/" + d.sid, {method: "POST"}); if (gen === me.gen && P === me) start(t); return; }
     Object.assign(me, {sid: d.sid, offset: d.offset, dur: d.duration, seekTo: casting ? t : null});
     seek.max = Math.floor(d.duration); total.textContent = clock(d.duration);
@@ -988,9 +1143,10 @@ function openPlayer(title, item, file, pos) {
     marks.replaceChildren(...(len ? ch.slice(1).map(c => { const i = h("i"); i.style.left = (c.t / len * 100).toFixed(2) + "%"; return i; }) : []));      // the page's rules block style="…"
     if (!me.started) {
       audS.replaceChildren(...d.audios.map(a => h("option", {value: a.index, selected: a.index === d.audio}, a.name)));
-      subS.replaceChildren(h("option", {value: ""}, "Off"), ...d.subs.map(s => h("option", {value: s.id, selected: s.id === d.sub}, s.name))); me.sub = d.sub || "";
-      audS.parentNode.hidden = d.audios.length < 2; subS.parentNode.hidden = !d.subs.length; me.started = true; me.subList = d.subs;
+      fillSubs(d.subs, d.sub || "");
+      audS.parentNode.hidden = d.audios.length < 2; me.started = true; sndS.parentNode.hidden = !d.sound;
     }
+    me.help = d.subhelp || null; timing();
     if (casting) return castLoad(d, gen);
     if (window.Hls && Hls.isSupported()) {
       const hl = me.hls = new Hls({startPosition: 0, maxBufferLength: 40, backBufferLength: 30, maxBufferSize: 120e6});
@@ -1014,10 +1170,10 @@ function openPlayer(title, item, file, pos) {
     const req = new m.LoadRequest(mi); req.currentTime = 0; req.autoplay = true;
     const sub = me.sub && me.subList.find(x => x.id === me.sub);
     if (sub) {                          // only once it's ready: a Chromecast won't wait for subtitles to be read out of the video
-      const r = await fetch(`/api/subs/${file.id}/${sub.id}?offset=${d.offset}`).catch(() => null);
+      const r = await fetch(`/api/subs/${file.id}/${sub.id}?offset=${d.offset}&shift=${sub.shift || 0}`).catch(() => null);
       if (r?.status === 200) {
         const tr = new m.Track(1, m.TrackType.TEXT);
-        Object.assign(tr, {trackContentId: `${d.cast.subs}${sub.id}.vtt?offset=${d.offset}`, trackContentType: "text/vtt", subtype: m.TextTrackType.SUBTITLES, name: sub.name, language: sub.lang || "en"});
+        Object.assign(tr, {trackContentId: `${d.cast.subs}${sub.id}.vtt?offset=${d.offset}&shift=${sub.shift || 0}`, trackContentType: "text/vtt", subtype: m.TextTrackType.SUBTITLES, name: sub.name, language: sub.lang || "en"});
         mi.tracks = [tr]; req.activeTrackIds = [1];
       } else toast("Those subtitles are still being read. Turn them off and on again in a minute or two.");
     }
@@ -1058,6 +1214,7 @@ function openPlayer(title, item, file, pos) {
   }
   me.castHook = castHook; CAST.hooks.add(castHook);
   function broken(type) {
+    if (o.after && me.retries) return onward();
     if (++me.retries > 3) { say("Playback stopped. Go back and try again, or pick a lower quality."); wake(true); return; }
     if (type === "mediaError") me.forceConvert = true;      // this browser said it could show the original, but can't
     start(at());
@@ -1065,18 +1222,70 @@ function openPlayer(title, item, file, pos) {
   v.addEventListener("error", () => { if (!me.hls && me.sid && P === me && !me.airplay) broken("mediaError"); });
   async function subtitles(gen) {
     [...v.querySelectorAll("track")].forEach(t => t.remove());
-    const id = me.sub; if (!id) return;
-    for (let n = 0; n < 200 && P === me && gen === me.gen && id === me.sub; n++) {
-      const r = await fetch(`/api/subs/${file.id}/${id}?offset=${me.offset}`).catch(() => null);
+    const id = me.sub, turn = me.subTurn = (me.subTurn || 0) + 1; if (!id) return;
+    const src = `/api/subs/${file.id}/${id}?offset=${me.offset}&shift=${me.subList.find(x => x.id === id)?.shift || 0}&v=${me.subList.find(x => x.id === id)?.v || 0}`;
+    for (let n = 0; n < 200 && P === me && gen === me.gen && turn === me.subTurn; n++) {
+      const r = await fetch(src).catch(() => null);
       if (r && r.status === 200) {
-        if (P !== me || gen !== me.gen || id !== me.sub) return;
-        const tr = h("track", {kind: "subtitles", src: `/api/subs/${file.id}/${id}?offset=${me.offset}`, default: true, label: "Subtitles"});
-        v.append(tr); tr.track.mode = "showing"; return;
+        if (P !== me || gen !== me.gen || turn !== me.subTurn) return;
+        const tr = h("track", {kind: "subtitles", src, default: true, label: "Subtitles"});
+        tr.onload = cuePlace; v.append(tr); tr.track.mode = "showing"; return;
       }
       if (!r || (r.status !== 202 && r.status !== 503)) return toast("Those subtitles couldn't be loaded.");
       if (n === 1) toast("Reading subtitles from the video. The first time can take a minute or two.");
       await new Promise(x => setTimeout(x, 3000));
     }
+  }
+  function fillSubs(list, pick) {
+    me.subList = list; me.sub = pick; subS.parentNode.hidden = !list.length;
+    subS.replaceChildren(h("option", {value: ""}, "Off"), ...list.map(s => h("option", {value: s.id, selected: s.id === pick}, s.name)));
+  }
+  const finding = () => !!me.help?.find && !me.sub;
+  function helping() {
+    const s = me.sub && me.subList.find(x => x.id === me.sub), can = me.help && (finding() || s);
+    helpB.hidden = !can; if (!can || finding()) helpRow.hidden = true;
+    helpB.textContent = me.asking ? me.asking === "find" ? "Looking…" : "Working…" : finding() ? "Find subtitles" : "Subtitles wrong?";
+    if (finding()) helpB.removeAttribute("aria-expanded"); else helpB.setAttribute("aria-expanded", String(!helpRow.hidden));
+    fixB.hidden = !s?.ours; undoB.hidden = !me.help?.undo; [fixB, otherB, undoB].forEach(b => b.disabled = !!me.asking); helpB.disabled = !!me.asking && finding();
+  }
+  async function askSubs(what) {
+    if (me.asking) return;
+    me.asking = what; helpSaid.textContent = {find: "", other: "Looking for different ones…", sync: "Listening to the sound…", undo: "Putting them back…"}[what]; helping(); wake();
+    if (what === "find") toast("Looking for subtitles. You can keep watching.");
+    let d, bad = 0;
+    try {
+      const {job} = await api(`subs/${file.id}/help`, {what, sub: me.sub || ""});
+      do {
+        await new Promise(x => setTimeout(x, 2000)); if (P !== me) return;
+        try { d = await api(`subs/${file.id}/help/${job}`); bad = 0; } catch (e) { if (++bad > 5) throw e; }
+      } while (!d || d.wait);
+    } catch (e) { d = {note: e.message}; }
+    if (P !== me) return;
+    me.asking = null; helpSaid.textContent = d.note; if (helpRow.hidden) toast(d.note);
+    if (d.subs) {
+      const was = me.subList.find(x => x.id === me.sub), list = d.subs.concat(me.subList.filter(x => x.pic)), stay = was?.file ? list.find(x => x.file === was.file)?.id : me.sub, burnt = me.burn != null && !!d.sub;
+      me.help = d.subhelp; if (burnt) me.burn = null;
+      fillSubs(list, d.sub || stay || "");
+      if (burnt || me.casting && d.changed) start(at()); else if (!me.casting && me.burn == null && (d.changed || me.sub !== was?.id)) subtitles(me.gen);
+    }
+    timing(); wake();
+  }
+  function timing() {                   // only for subtitles that are text: the others are part of the picture
+    const s = me.sub && me.subList.find(x => x.id === me.sub), n = s?.shift || 0;
+    timeB.hidden = !s; if (!s) timeRow.hidden = true; timeB.setAttribute("aria-expanded", String(!timeRow.hidden));
+    timeSaid.textContent = n ? `${Math.abs(n)} s ${n > 0 ? "later" : "earlier"}` : "Usual timing"; timeReset.hidden = !n; helping(); cuePlace();
+  }
+  // while the timing is being set, the subtitles go to the top: at the bottom the buttons would cover them
+  function cuePlace() { const up = !timeRow.hidden || !helpRow.hidden; v.querySelectorAll("track").forEach(t => [...(t.track.cues || [])].forEach(c => { c.snapToLines = !up; c.line = up ? 14 : "auto"; })); }
+  let nudgeT;
+  function nudge(by) {                  // several quick presses make one change
+    const s = me.subList.find(x => x.id === me.sub); if (!s) return;
+    s.shift = by ? Math.max(-120, Math.min(120, (s.shift || 0) + by)) : 0; timing(); wake(); clearTimeout(nudgeT);
+    nudgeT = setTimeout(() => {
+      api(`subs/${file.id}/${s.id}/shift`, {shift: s.shift}).catch(e => toast(e.message));
+      if (P !== me || me.sub !== s.id) return;
+      if (me.casting) start(at()); else subtitles(me.gen);          // a Chromecast only takes subtitles with the video
+    }, me.casting ? 1500 : 500);
   }
   function go(t) {
     t = Math.max(0, Math.min(t, me.dur - 5)); const local = t - me.offset;
@@ -1108,17 +1317,18 @@ function openPlayer(title, item, file, pos) {
     else if (box.requestFullscreen) box.requestFullscreen().catch(() => {});
     else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
   }
-  function wake(stay) { stay = stay || me.casting; ui.classList.remove("off"); clearTimeout(me.hide); if (!stay) me.hide = setTimeout(() => { if (!v.paused && !me.dragging && !ui.contains(document.activeElement?.closest("select"))) ui.classList.add("off"); }, 3500); }
+  function wake(stay) { stay = stay || me.casting || !timeRow.hidden || !helpRow.hidden; ui.classList.remove("off"); clearTimeout(me.hide); if (!stay) me.hide = setTimeout(() => { if (!v.paused && !me.dragging && !ui.contains(document.activeElement?.closest("select"))) ui.classList.add("off"); }, 3500); }
   function save() { if (me.dur && me.started && me.seekTo == null) return api("progress/" + file.id, {pos: at(), dur: me.dur, sid: me.sid}).catch(() => {}); }
   async function leave() { const s = save(); closePlayer(); await s; try { await load(); } catch { return; } if (!P) route(); }
   Object.assign(me, {save, leave, toggle, jump, full});
   subS.onchange = () => {            // a picture subtitle is drawn into the video, so the video starts again with it (or without it)
     const burn = subS.value.startsWith("p") ? +subS.value.slice(1) : null;
-    if (burn !== (me.burn ?? null)) { me.burn = burn; me.sub = burn === null ? subS.value : ""; if (burn !== null) toast("Putting the subtitles into the picture. It takes a few seconds."); return start(at()); }
-    me.sub = subS.value; subtitles(me.gen); };
+    if (burn !== (me.burn ?? null)) { me.burn = burn; me.sub = burn === null ? subS.value : ""; if (burn !== null) toast("Putting the subtitles into the picture. It takes a few seconds."); timing(); return start(at()); }
+    me.sub = subS.value; timing(); subtitles(me.gen); };
+  sndS.onchange = () => { (LIB.menu ||= {}).sound = sndS.value; api("account/sound", {sound: sndS.value}).catch(() => {}); start(at()); };
   audS.onchange = () => start(at()); qS.onchange = () => { me.level = null; me.pace = new Pace(); start(at()); };
   function quality() {                  // Automatic: is this the right size for the connection?
-    if (me.casting || me.airplay || qS.value !== "auto" || !me.sid || me.seekTo != null || v.paused || document.hidden) return;
+    if (LIB.never || me.casting || me.airplay || qS.value !== "auto" || !me.sid || me.seekTo != null || v.paused || document.hidden) return;
     const ups = stepsBelow(me.best), i = ups.findIndex(([a]) => a === me.level), up = me.level ? ups[i - 1] || [null, me.need] : null;
     const c = me.pace.tick(performance.now() / 1000, v.readyState < 3, (me.hls?.bandwidthEstimate || 0) / 1000, up && up[1]);
     if (c === "up") me.level = up[0]; else if (c === "down" && stepsBelow(me.size).length) me.level = stepsBelow(me.size)[0][0]; else return;
@@ -1131,10 +1341,10 @@ function openPlayer(title, item, file, pos) {
     const t = at(); skipB.hidden = !(me.intro && me.sid && t >= me.intro[0] && t < me.intro[1] - 2);
     creditsB.hidden = !(title.kind === "film" && me.credits && me.sid && !me.skippedCredits && t >= me.credits[0] && t < me.dur - 15);
     if (me.dragging || target != null || me.seekTo != null) return; now.textContent = clock(at()); seek.value = at(); };
-  v.onplaying = () => { if (me.casting) return v.pause(); say(""); playB.textContent = "Pause"; wake(); };
+  v.onplaying = () => { if (me.casting) return v.pause(); me.began = true; say(""); playB.textContent = "Pause"; wake(); };
   v.onwaiting = () => { if (me.sid && !me.casting) say("Loading…"); };
   v.onpause = () => { if (me.casting) return; playB.textContent = "Play"; wake(true); if (me.sid) save(); };
-  const ended = v.onended = async () => { if (me.sid && at() > me.dur - 15) { await api("progress/" + file.id, {pos: me.dur, dur: me.dur, sid: me.sid}).catch(() => {}); if (P !== me) return; const stop = nap.end; if (stop) nap.off(); nextItem && !me.declined && !stop ? goNext() : leave(); } };
+  const ended = v.onended = async () => { if (me.sid && at() > me.dur - 15) { await api("progress/" + file.id, {pos: me.dur, dur: me.dur, sid: me.sid}).catch(() => {}); if (P !== me) return; const stop = nap.end; if (stop) nap.off(); nextItem && !me.declined && !stop ? goNext() : o.after && !stop ? o.after() : leave(); } };
   v.onclick = () => { if (ui.classList.contains("off")) wake(); else toggle(); };
   box.onmousemove = () => wake();
   if (me.casting) { castB.textContent = "Stop casting"; castB.hidden = false; }
@@ -1167,7 +1377,8 @@ const liveShown = () => {
   return live.list.filter(c => (live.q || !sportOnly() || c.sport) && (live.q || !live.group || (live.group === "*" ? c.fav : c.group === live.group)) &&
     (!live.q || words.every(w => plain([c.num, c.name, c.now?.title, c.next?.title].join(" ")).includes(w))));
 };
-async function liveLoad() { const d = await api("live"); live.list = d.channels; live.error = d.error; }
+async function liveLoad(at) { const d = await api("live" + (at ? "?list=" + at : "")); live.list = d.channels; live.error = d.error; live.lists = d.lists || []; live.at = at && d.list === at ? at : 0; }
+const country = () => +localStorage.liveList || 0;        // 0.65: the list picked in Live TV, on this device. The home page and Sports use the main one
 // one page for Live TV and its guide. The channel you were watching carries on in the corner until you pick another.
 const onLive = () => location.hash === "#/live", small_ = () => !!P?.mini;
 function fitGuide() {                  // the guide fills what's left of the window
@@ -1231,9 +1442,9 @@ function openLive(ch, mini) {
     if (me.airplay || qS.value !== "auto" || !me.sid || v.paused || document.hidden) return;
     if (!me.level && v.videoHeight) me.top = v.videoHeight;
     const size = me.level ? +me.level : me.top || 1080, ups = stepsBelow(me.top || 1080), i = ups.findIndex(([a]) => a === me.level);
-    const up = me.level ? ups[i - 1] || [null, 8000] : null, speed = (me.hls?.bandwidthEstimate || 0) / 1000;
+    const up = me.level ? ups[i - 1] || [null, sizes()[0][1]] : null, speed = (me.hls?.bandwidthEstimate || 0) / 1000;
     const c = me.pace.tick(performance.now() / 1000, v.readyState < 3, speed, up && up[1]);
-    if (c === "up") me.level = up[0]; else if (c === "down" && stepsBelow(size).length && speed < 1.5 * (STEPS.find(([a]) => +a <= size)?.[1] || 0)) me.level = stepsBelow(size)[0][0]; else return;
+    if (c === "up") me.level = up[0]; else if (c === "down" && stepsBelow(size).length && speed < 1.5 * (sizes().find(([a]) => +a <= size)?.[1] || 0)) me.level = stepsBelow(size)[0][0]; else return;
     start();
   }
   function again() {                 // the stream broke: tune in again, but give up if it keeps breaking
@@ -1273,7 +1484,7 @@ function openLive(ch, mini) {
   me.watch = setInterval(() => { if (nap.due()) { nap.off(); closePlayer(); location.hash = "#/"; toast("Sleep timer: stopped."); return; } quality(); }, 500);
   me.beat = setInterval(async () => {
     if (me.sid) api("beat/" + me.sid, {}).catch(() => {});
-    if (ch.now && Date.now() / 1000 > ch.now.stop) { try { await liveLoad(); } catch { return; } ch = me.ch = live.list.find(c => c.id === ch.id) || ch; if (to == null) title(); }
+    if (ch.now && Date.now() / 1000 > ch.now.stop) { try { await liveLoad(live.at); } catch { return; } ch = me.ch = live.list.find(c => c.id === ch.id) || ch; if (to == null) title(); }
   }, 10000);
   wake(); start(keep.sid);
 }
@@ -1284,14 +1495,16 @@ const tvg = {start: 0, run: 0, all: false, d: null, timer: 0, scroll: 0};
 async function gridPage(quiet) {
   clearInterval(tvg.timer); const run = ++tvg.run;
   const here = () => onLive() && (!P || P.mini) && LIB && run === tvg.run;
-  try { const [, d] = await Promise.all([liveLoad(), api("live/guide?start=" + tvg.start)]); tvg.d = d; } catch (e) { if (here() && !quiet) return show(h("p.empty", {}, e.message)); }
+  try { const [, d] = await Promise.all([liveLoad(country()), api("live/guide?start=" + tvg.start + (country() ? "&list=" + country() : ""))]); tvg.d = d; } catch (e) { if (here() && !quiet) return show(h("p.empty", {}, e.message)); }
   if (!here() || !tvg.d) return;
   const d = tvg.d, now = Date.now() / 1000, span = d.stop - d.start, pc = t => 100 * (t - d.start) / span, put = (e, left, width) => { e.style.left = left + "%"; if (width != null) e.style.width = width + "%"; return e; };
   const go = t => { tvg.start = t; gridPage(); }, at = (days, hour) => { const x = new Date(); x.setDate(x.getDate() + days); if (hour != null) x.setHours(hour, 0, 0, 0); return Math.floor(x / 1000); };
   const listed = c => c.now || c.next || d.rows[c.id], groups = [...new Set(live.list.map(c => c.group))];
   if (live.group && live.group !== "*" && !groups.includes(live.group)) live.group = "";
-  const only = sportOnly(), inGroup = live.list.filter(c => !only || c.sport).filter(c => !live.group || (live.group === "*" ? c.fav : c.group === live.group)), normal = inGroup.filter(c => tvg.all || listed(c)), off = inGroup.filter(c => !listed(c)).length;
-  const pick = (g, name) => h("button.pill", {"aria-pressed": String(live.group === g), onclick: () => { live.q = ""; live.group = localStorage.liveGroup = g; tvg.scroll = 0; gridPage(); }}, name);
+  // 0.64: DAZN, PPV: a section of its own. All its channels show, the ones with an event first
+  const sections = [...new Set(live.list.filter(c => c.slot != null).map(c => c.group))], section = sections.includes(live.group);
+  const only = sportOnly(), inGroup = live.list.filter(c => !only || c.sport).filter(c => !live.group || (live.group === "*" ? c.fav : c.group === live.group)), normal = section ? [...inGroup].sort((a, b) => a.slot - b.slot || (a.coming?.start || 0) - (b.coming?.start || 0)) : inGroup.filter(c => tvg.all || listed(c)), off = section ? 0 : inGroup.filter(c => !listed(c)).length;
+  const pick = (g, name) => h("button.pill", {"aria-pressed": String(live.group === g), onclick: () => { live.q = ""; live.group = localStorage.liveGroup = g; if (sections.includes(g)) localStorage.liveSport = ""; tvg.scroll = 0; gridPage(); }}, name);
   const press = (c, p) => { const t = Date.now() / 1000; if (p.start <= t && t < p.stop) { openLive(c); return; } showDialog(c, p); };
   const showDialog = (c, p) => {
     const over = p.stop <= Date.now() / 1000, book = async series => { box.close(); try { await api("recordings", {channel: c.id, start: p.start, series}); toast(series ? `Every new ${p.title} on ${c.name} will be recorded.` : `${p.title} will be recorded.`); } catch (e) { toast(e.message); } gridPage(); };
@@ -1307,7 +1520,7 @@ async function gridPage(quiet) {
     const cells = (d.rows[c.id] || []).map(p => { const a = Math.max(p.start, d.start), b = Math.min(p.stop, d.stop), on = p.start <= now && now < p.stop;
       return put(h("button.cell" + (on ? ".on" : p.stop <= now ? ".past" : "") + (p.rec ? ".booked" : ""), {title: `${p.title}${p.sub ? " – " + p.sub : ""} (${hm(p.start)}–${hm(p.stop)})${p.descr ? "\n" + p.descr : ""}`, onclick: () => press(c, p)}, h("b", {}, (p.rec ? "● " : "") + p.title), h("small", {}, hm(p.start))), pc(a), 100 * (b - a) / span); });
     return h("div.gridrow", {}, h("div.gridch", {}, star, h("button.gridname", {title: "Watch " + c.name, onclick: () => openLive(c)}, h("span.num", {}, c.num), h("span.logo", {}, logo), h("span.nm", {}, c.name))),
-      h("div.gridline", {}, now >= d.start && now < d.stop ? put(h("i.nowline"), pc(now)) : null, cells.length ? cells : h("button.none", {onclick: () => openLive(c)}, "No listings · watch")));
+      h("div.gridline", {}, now >= d.start && now < d.stop ? put(h("i.nowline"), pc(now)) : null, cells.length ? cells : h("button.none", {onclick: () => openLive(c)}, c.coming ? `${c.coming.title} · ${day(c.coming.start)} ${hm(c.coming.start)}` : c.slot === 4 ? "No event · watch" : "No listings · watch")));
   };
   const marks = []; for (let t = d.start; t < d.stop; t += 1800) marks.push(put(h("span", {}, hm(t)), pc(t)));
   const head = h("div.gridrow.gridhead", {}, h("div.gridch"), h("div.gridline", {}, marks)), grid = h("div.tvg", {tabindex: "-1"}), none = h("p.empty");
@@ -1323,7 +1536,8 @@ async function gridPage(quiet) {
     h("div.sub", {}, cur.name + (pn ? `  ·  ${hm(pn.start)}–${hm(pn.stop)}  ·  ${Math.max(1, Math.round((pn.stop - now) / 60))} min left` : "")), pn?.descr ? h("p", {}, pn.descr) : null, h("button", {onclick: () => { closePlayer(); gridPage(); }, "aria-label": "Stop " + cur.name}, "Stop")) : null;
   const ago = Math.floor(now / 1800) * 1800;
   show(h("div.livetop" + (P ? ".playing" : ""), {}, h("div.livebits", {}, h("div.bar", {}, h("h1", {}, "Live TV"), find),
-    playing, h("div.pills", {role: "group", "aria-label": "Channel group"}, pick("", "All channels"), live.list.some(c => c.sport) ? h("button.pill.sportonly", {"aria-pressed": String(only), onclick: () => { live.q = ""; localStorage.liveSport = only ? "" : "1"; if (!only) live.group = localStorage.liveGroup = ""; tvg.scroll = 0; gridPage(); }}, "Sports only") : null, groups.map(g => pick(g, g)), pick("*", "★ Favourites"), off ? h("button.pill", {onclick: () => { tvg.all = !tvg.all; gridPage(); }}, tvg.all ? "Hide channels without a guide" : `Show ${off} without a guide`) : null),
+    playing, live.lists.length > 1 ? h("div.pills.countries", {role: "group", "aria-label": "Channel list"}, live.lists.map(l => h("button.pill", {"aria-pressed": String(live.at ? l.id === live.at : l.main), onclick: () => {
+      localStorage.liveList = l.main ? "" : l.id; live.q = ""; live.group = localStorage.liveGroup = ""; localStorage.liveSport = ""; tvg.scroll = 0; gridPage(); }}, l.name))) : null, h("div.pills", {role: "group", "aria-label": "Channel group"}, pick("", "All channels"), live.list.some(c => c.sport) ? h("button.pill.sportonly", {"aria-pressed": String(only), onclick: () => { live.q = ""; localStorage.liveSport = only ? "" : "1"; if (!only) live.group = localStorage.liveGroup = ""; tvg.scroll = 0; gridPage(); }}, "Sports only") : null, [...sections, ...groups.filter(g => !sections.includes(g))].map(g => pick(g, g)), pick("*", "★ Favourites"), off ? h("button.pill", {onclick: () => { tvg.all = !tvg.all; gridPage(); }}, tvg.all ? "Hide channels without a guide" : `Show ${off} without a guide`) : null),
     h("div.when", {}, h("button", {disabled: d.start <= ago - 7200, onclick: () => go(d.start - 7200)}, "◀ Earlier"), h("button", {onclick: () => { tvg.scroll = 0; go(0); }}, "Now"), h("button", {onclick: () => go(Math.max(at(0, 19), Math.floor(now)))}, "Tonight"), h("button", {onclick: () => go(at(1))}, "Tomorrow"), h("button", {onclick: () => go(d.start + 7200)}, "Later ▶"), h("b", {}, `${day(d.start)} ${hm(d.start)}`))), corner),
     live.error ? h("p.mut", {}, live.error) : null,
     grid, none,
@@ -1345,7 +1559,7 @@ async function guidePage(id) {
     out.push(h("div.slot", {}, h("span.num", {}, hm(p.start)), h("div", {}, h("b", {}, p.title), p.sub ? h("span.sub", {}, "  " + p.sub) : null, p.descr ? h("p", {}, p.descr) : null),
       LIB.record ? h("div.acts", {}, p.rec ? h("span.rec", {}, "● Booked") : h("button", {onclick: () => book(p, false)}, "Record"), h("button.quiet", {onclick: () => book(p, true)}, "Record series")) : null));
   }
-  show(h("div.bar", {}, h("h1", {}, `${d.channel.num}  ${d.channel.name}`), h("button.main", {onclick: async () => { await liveLoad().catch(() => {}); const c = live.list.find(x => x.id === +id); if (c) openLive(c); }}, "Watch live")), out.length ? out : h("p.empty", {}, "There's no guide for this channel."));
+  show(h("div.bar", {}, h("h1", {}, `${d.channel.num}  ${d.channel.name}`), h("button.main", {onclick: async () => { await liveLoad(country()).catch(() => {}); const c = live.list.find(x => x.id === +id); if (c) openLive(c); }}, "Watch live")), out.length ? out : h("p.empty", {}, "There's no guide for this channel."));
 }
 const gb = n => n >= 1e12 ? (n / 1e12).toFixed(1) + " TB" : n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.round(n / 1e6) + " MB";
 let recTimer;
@@ -1411,7 +1625,8 @@ async function invitePage(token) {
   f.className = "login"; show(f); u.focus();
 }
 // ---------- 0.53: first-run setup (a new install only) and Radarr/Sonarr connections ----------
-const steps = n => h("ol.steps", {"aria-label": "Setup steps"}, ["Your account", "Media folders", "Your apps", "Done"].map((t, i) => h("li", {class: i === n ? "on" : i < n ? "done" : "", "aria-current": i === n ? "step" : null}, t)));
+const SETUP = {quick: true};           // 0.71: Quick is the account and the folders; Full also connects the apps
+const steps = n => h("ol.steps", {"aria-label": "Setup steps"}, (SETUP.quick ? ["Your account", "Media folders", "Done"] : ["Your account", "Media folders", "Your apps", "Done"]).map((t, i) => h("li", {class: i === n ? "on" : i < n ? "done" : "", "aria-current": i === n ? "step" : null}, t)));
 function setupPage() {
   closePlayer(); $("#top").hidden = true;
   const code = h("input", {autocomplete: "off", autocapitalize: "characters", spellcheck: "false", maxlength: 12, placeholder: "ABCD-EFGH", required: true});
@@ -1421,9 +1636,16 @@ function setupPage() {
     field("Setup code", code), h("p.sub", {}, "It's in the server's log, on the line that says \"setup code\". With Docker: docker logs tellynest"),
     field("Username", u), field("Password (10 or more characters)", p), field("Password again", p2)], "Next", async () => {
     if (p.value !== p2.value) throw new Error("The two passwords don't match.");
-    await api("setup/admin", {code: code.value.trim(), username: u.value.trim(), password: p.value}); await load(); $("#top").hidden = true; setupFolders();
+    await api("setup/admin", {code: code.value.trim(), username: u.value.trim(), password: p.value}); await load(); $("#top").hidden = true; setupKind();
   });
   f.className = "login setup"; show(f); code.focus();
+}
+function setupKind() {
+  const pick = (quick, name, ...about) => h("button.setkind" + (quick ? ".main" : ""), {type: "button", onclick: () => { SETUP.quick = quick; setupFolders(); }}, h("b", {}, name), about.map(x => h("span", {}, x)));
+  show(h("div.login.setup", {}, h("h1", {}, "How would you like to set it up?"),
+    pick(true, "Quick setup", "Pick your film and TV folders, then start watching. Everything else is set up for you."),
+    pick(false, "Full setup", "Also connects Radarr, Sonarr and Sportarr. Choose this if you already use them."),
+    h("p.sub", {}, "Either way you can change everything later, in Settings.")));
 }
 async function setupFolders() {
   const d = await api("setup/folders"), sum = f => [f.films ? plural(f.films, "film") : "", f.shows ? plural(f.shows, "show") : ""].filter(Boolean).join(", ") || "nothing found";
@@ -1438,7 +1660,7 @@ async function setupFolders() {
   kids.push(h("p.mut", {}, `In ${d.media} there ${d.found.length === 1 ? "is one folder" : `are ${d.found.length} folders`}. Pick which one holds what. Each film needs its own folder, and each show its own folder with its episodes in it, the way Radarr and Sonarr lay them out.`),
     ...sel.map(([k, s]) => field(libs.find(l => l[0] === k)[1], s)));
   if (d.loose) kids.push(h("p.warn", {}, `There ${d.loose === 1 ? "is a video" : `are ${d.loose} videos`} straight in ${d.media}. Put each film in a folder inside a Films folder, or it won't be found.`));
-  const f = form(kids, "Next", async () => { await api("setup/folders", {pick: Object.fromEntries(sel.map(([k, s]) => [k, s.value]))}); setupArrs(); });
+  const f = form(kids, "Next", async () => { await api("setup/folders", {pick: Object.fromEntries(sel.map(([k, s]) => [k, s.value]))}); SETUP.quick ? setupDone() : setupArrs(); });
   f.className = "login setup"; f.append(again); show(f);
 }
 // 0.61: Sportarr: its address and key once, then the leagues come over by themselves and its IPTV provider can be added
@@ -1483,8 +1705,9 @@ async function setupArrs() {
   show(h("div.login.setup", {}, h("h1", {}, "Radarr and Sonarr"), steps(2), part, h("button", {onclick: done}, "Skip this")));
 }
 function setupDone() {
-  show(h("div.login.setup", {}, h("h1", {}, "All set"), steps(3), h("p", {}, "Tellynest is looking through your folders now. Films and shows appear as it finds them."),
-    h("ul.lines", {}, h("li", {}, "Invite the family: Settings > Users & sharing"), h("li", {}, "Live TV: Settings > Live TV & DVR"), h("li", {}, "Watching away from home: see the README")),
+  show(h("div.login.setup", {}, h("h1", {}, "All set"), steps(SETUP.quick ? 2 : 3), h("p", {}, "Tellynest is looking through your folders now. Films and shows appear as it finds them."),
+    h("details.person", {}, h("summary", {}, h("b", {}, "Coming from Tunerkit?")), importPart(() => setupDone())),
+    h("p.mut", {}, "Live TV, inviting the family and watching away from home can wait. They're on a short list in Settings > Dashboard."),
     h("button.main", {onclick: async () => { history.replaceState(null, "", "#/"); await load(); route(); }}, "Start watching")));
 }
 // Radarr/Sonarr: the address and key of each, kept on the server; the key is never shown again
@@ -1948,20 +2171,21 @@ const ICONS = {dash: '<rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="
   play: '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>', menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   devices: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>', lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>', link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>', health: '<path d="M3 12h4l2-5 4 10 2-5h6"/>', flag: '<path d="M5 21V4M5 4h12l-2.5 4.5L17 13H5"/>',
+  cc: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 14.5h4M14 14.5h3M7 10.5h2M12 10.5h5"/>',
   paint: '<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.5-.8 1.5-1.5 0-1.2-1-1.5-1-2.5s.8-1.5 1.8-1.5H17a4 4 0 0 0 4-4c0-4.7-4-8.5-9-8.5z"/><path d="M7.5 11.5h.01M10 7.5h.01M15 7.5h.01"/>'};
 // each menu square's colour
 const TINT = {profile: "#ff8a7a", profiles: "#a594ff", appearance: "#f0a63a", playback: "#3fd0b6", home: "#6cb4ff", menu: "#ff8fc8", devices: "#7bd88f", security: "#ffd27a", about: "#a3adbb",
-  dashboard: "#6cb4ff", libraries: "#f0a63a", video: "#ff8fc8", audio: "#3fd0b6", transcoding: "#a594ff", live: "#ff8a7a", users: "#a594ff", remote: "#6cb4ff", plex: "#ffd27a",
-  activity: "#3fd0b6", health: "#7bd88f", reports: "#ff8a7a", arrs: "#7bd88f", sportarr: "#f0a63a", backups: "#3fd0b6"};
+  dashboard: "#6cb4ff", libraries: "#f0a63a", video: "#ff8fc8", audio: "#3fd0b6", transcoding: "#a594ff", live: "#ff8a7a", users: "#a594ff", connected: "#3fd0b6", remote: "#6cb4ff", plex: "#ffd27a",
+  activity: "#3fd0b6", health: "#7bd88f", reports: "#ff8a7a", subtitles: "#6cb4ff", arrs: "#7bd88f", sportarr: "#f0a63a", backups: "#3fd0b6"};
 const icon = name => { const e = document.createElementNS("http://www.w3.org/2000/svg", "svg"); e.setAttribute("viewBox", "0 0 24 24"); e.setAttribute("aria-hidden", "true"); e.innerHTML = ICONS[name] || ""; return e; };
 const isMain = () => !LIB.profile || LIB.profile.main;
 const SETTINGS = {dashboard: {name: "Dashboard", icon: "dash", make: setDashboard}, libraries: {name: "Libraries", icon: "libs", make: setLibraries},
   video: {name: "Video", icon: "video", make: setVideo}, audio: {name: "Audio", icon: "audio", make: setAudio}, transcoding: {name: "Transcoding", icon: "conv", make: setConvert},
-  live: {name: "Live TV & DVR", icon: "live", make: setLive}, users: {name: "Users & sharing", icon: "users", make: setPeople}, remote: {name: "Remote access", icon: "globe", make: setNetwork},
-  plex: {name: "Import from Plex", icon: "plex", make: setPlex}, activity: {name: "Activity", icon: "play", make: setActivity}, health: {name: "Library health", icon: "health", make: setHealth}, reports: {name: "Reports", icon: "flag", make: setReports},
-  arrs: {name: "Radarr & Sonarr", icon: "link", make: ({again}) => arrsPart(again)}, sportarr: {name: "Sportarr", icon: "link", make: ({again}) => sportarrPart(again)}, sportsdb: {name: "Sports data", icon: "link", make: ({again}) => sportsdbPart(again)}, backups: {name: "Backups", icon: "backup", make: setBackups}};
+  live: {name: "Live TV & DVR", icon: "live", make: setLive}, users: {name: "Users & sharing", icon: "users", make: setPeople}, connected: {name: "Connected Devices", icon: "devices", make: setConnected}, remote: {name: "Anywhere Access", icon: "globe", make: setNetwork},
+  activity: {name: "Activity", icon: "play", make: setActivity}, reports: {name: "Reports", icon: "flag", make: setReports},
+  arrs: {name: "Radarr & Sonarr", icon: "link", adv: true, make: async ({again}) => [await arrsPart(again), await bazarrPart(again)]}, backups: {name: "Backups", icon: "backup", make: setBackups}};
 const ACCOUNT = {profile: {name: "Profile", icon: "me", make: accProfile}, profiles: {name: "Who's watching", icon: "users", make: () => profilesPart(), when: isMain},
-  appearance: {name: "Appearance", icon: "paint", make: accLook}, playback: {name: "Playback", icon: "play", make: accPlayback}, home: {name: "Home page", icon: "dash", make: () => homePart()}, menu: {name: "Side menu", icon: "menu", make: () => menuPart()},
+  appearance: {name: "Appearance", icon: "paint", make: accLook}, playback: {name: "Playback", icon: "play", make: accPlayback}, plex: {name: "Import from Plex", icon: "plex", make: accPlex, when: () => LIB.plex}, home: {name: "Home page", icon: "dash", make: () => homePart()}, menu: {name: "Side menu", icon: "menu", make: () => menuPart()},
   devices: {name: "Devices", icon: "devices", make: accDevices}, security: {name: "Password", icon: "lock", make: accPassword, when: isMain}, about: {name: "About", icon: "about", make: accAbout}};
 const PAGES = {settings: ["Settings", SETTINGS], account: ["Account", ACCOUNT]};
 let setTimer;
@@ -1973,15 +2197,21 @@ function cards(kids) {
   for (const k of kids) { if (k.classList?.contains("free")) { out.push(k); cur = null; continue; } if (k.tagName === "H2" || !cur) { cur = h("section.card"); out.push(cur); } cur.append(k); }
   return out;
 }
+// 0.71: the technical settings stay out of sight until this admin asks for them. changed: something hidden isn't as it came
+async function setAdvanced(on) { try { await api("account/advanced", {on}); LIB.menu.advanced = on; toast(on ? "Advanced settings are showing." : "Advanced settings are hidden."); route(); } catch (e) { toast(e.message); } }
+const advanced = (names, changed, kids) => LIB.menu.advanced ? kids : [h("div.free.advmore", {}, h("div", {}, h("b", {}, "Advanced settings are hidden here"), h("div.sub", {}, names + "."), changed ? h("div.warn", {}, "Some of these have been changed from normal.") : null), h("button", {type: "button", onclick: () => setAdvanced(true)}, "Show them"))];
 async function sectionPage(kind, tab, quiet, opened, code) {
   clearTimeout(setTimer);
   const [title, map] = PAGES[kind], list = Object.entries(map).filter(([, x]) => !x.when || x.when());
+  if (kind === "settings" && SPORT[tab]) { SPORT[tab].open = true; tab = "live"; LIB.menu.advanced = true; }           // these were pages of their own before 0.68.1
+  if (kind === "settings" && tab === "plex") tab = "users";                                    // and this one before 0.70.2
+  if (kind === "settings" && ["health", "subtitles"].includes(tab)) tab = "reports";            // and these before 0.70.1
   if (!list.some(([k]) => k === tab)) tab = list[0][0];
   const at = location.hash, here = () => location.hash === at && LIB && !P;
   const again = name => here() && sectionPage(kind, tab, true, name);
   const act = async (path, body, msg) => { try { await api(path, body); if (msg) toast(msg); } catch (e) { toast(e.message); } again(); };
   let body;
-  try { body = await map[tab].make({act, again, opened, code}); } catch (e) { if (!here()) return; body = [h("p.empty", {}, e.message)]; }
+  try { body = await map[tab].make({act, again, opened, code, quiet}); } catch (e) { if (!here()) return; body = [h("p.empty", {}, e.message)]; }
   if (!here()) return;
   const old = $(".setbody"), kids = cards([body].flat(5).filter(Boolean));
   if (quiet && old) old.replaceChildren(...kids);
@@ -1989,8 +2219,9 @@ async function sectionPage(kind, tab, quiet, opened, code) {
     const link = (kd, k, x) => { const t = h("span.tile", {}, icon(x.icon)); t.style.setProperty("--c", TINT[k] || "#a3adbb");
       return h("a", {href: `#/${kd}/${k}`, "aria-current": kd === kind && k === tab ? "page" : null}, t, h("span", {}, x.name)); };
     const groups = [["account", "You"], ...LIB.role === "admin" ? [["settings", "Server · admins only"]] : []].map(([kd, name]) =>
-      [h("span.grp", {"aria-hidden": "true"}, name), Object.entries(PAGES[kd][1]).filter(([, x]) => !x.when || x.when()).map(([k, x]) => link(kd, k, x))]);
-    show(h("div.settings", {}, h("div.setside", {}, h("h1", {}, "Settings"), h("nav.setnav", {"aria-label": "Settings"}, groups.flat(2))), h("div.setbody", {}, kids)));
+      [h("span.grp", {"aria-hidden": "true"}, name), Object.entries(PAGES[kd][1]).filter(([k, x]) => (!x.when || x.when()) && (!x.adv || LIB.menu.advanced || kd === kind && k === tab)).map(([k, x]) => link(kd, k, x)),
+        kd === "settings" ? h("button.advnav", {type: "button", "aria-pressed": String(!!LIB.menu.advanced), onclick: () => setAdvanced(!LIB.menu.advanced)}, h("span.tile", {}, icon("conv")), h("span", {}, LIB.menu.advanced ? "Hide advanced settings" : "Show advanced settings")) : null]);
+    show(h("div.settings", {}, h("div.setside", {}, h("h1", {}, "Settings"), h("nav.setnav", {"aria-label": "Settings"}, groups.flat(2).filter(Boolean))), h("div.setbody", {}, kids)));
   }
   if (!quiet) { const n = $(".setnav"), a = n.querySelector("[aria-current]"); if (a) n.scrollLeft = a.offsetLeft - n.offsetLeft - (n.clientWidth - a.offsetWidth) / 2; }
   if (kind === "settings" && tab === "dashboard") { const next = () => { if (!here()) return; if (document.hidden || document.querySelector(".setbody [data-sure]") || $(".setbody")?.contains(document.activeElement)) setTimer = setTimeout(next, 5000); else again(); }; setTimer = setTimeout(next, 5000); }
@@ -2028,14 +2259,33 @@ function accProfile() {
     h("h2", {}, "What you can watch"), h("p.mut", {}, can.join(", ") || "Nothing yet. Ask an admin."),
     kidsOnly() ? h("p.sub", {}, `This profile only shows films and shows rated up to ${AGE[LIB.profile.limit]}.`) : null];
 }
+// 0.70.2: each person decides about their own Plex history. Which Plex user they are is up to an admin, so nobody can take someone else's
+async function accPlex({again, act}) {
+  const p = await api("account/plex"), head = [h("h2", {}, "Import from Plex"), h("p.mut", {}, "Brings over what you've watched in Plex, so it's ticked off here too and you can carry on where you stopped. Plex isn't changed, and nothing you watched here is undone.")];
+  if (!p.ready) return [...head, h("p.empty", {}, "Plex isn't connected to this server.")];
+  const out = [...head];
+  if (p.pick) {
+    const s = h("select", {"aria-label": "Who you are in Plex"}, h("option", {value: ""}, "Not linked"), p.pick.map(x => h("option", {value: x.id, selected: x.id === p.plex}, x.name)));
+    s.onchange = async () => { s.disabled = true; try { const r = await api("settings/plex/link", {username: p.me, plex_user: s.value === "" ? null : +s.value}); toast(s.value === "" ? "No longer follows Plex." : r.added ? `Linked: ${plural(r.added, "change")} brought over.` : "Linked."); await load(); } catch (e) { toast(e.message); } again(); };
+    out.push(field("Who you are in Plex", s));
+  } else if (!p.linked) return [...out, p.owner ? h("p.mut", {}, "You can choose your Plex user when you're at home.") : p.asked
+    ? [h("p", {}, `You asked ${ago(p.asked)}. Your history comes over as soon as it's been set up, and the bell tells you.`), h("div.acts", {}, h("button.quiet", {type: "button", onclick: () => act("account/plex", {what: "ask", on: false}, "Cancelled.")}, "Cancel"))]
+    : [h("p.mut", {}, "Whoever looks after this server chooses which Plex user you are. You only need to ask once."), h("div.acts", {}, h("button.main", {type: "button", onclick: () => act("account/plex", {what: "ask"}, "Asked. You'll get a message in your bell.")}, "Ask for my Plex history"))]];
+  if (!p.linked) return out;
+  const on = h("input", {type: "checkbox"}); on.checked = p.nightly;
+  on.onchange = async () => { try { await api("account/plex", {what: "nightly", on: on.checked}); toast(on.checked ? "It'll catch up every night." : "It won't catch up by itself any more."); } catch (e) { on.checked = !on.checked; toast(e.message); } };
+  const bring = h("button", {type: "button", onclick: async () => { bring.disabled = true; bring.textContent = "Working…"; try { const r = await api("account/plex", {}); toast(r.added ? `${plural(r.added, "change")} brought over.` : "Already up to date."); await load(); } catch (e) { toast(e.message); } again(); }}, "Bring over now");
+  return [...out, p.pick ? null : h("p", {}, `You're ${p.linked} in Plex.`), h("label.tick", {}, on, "Catch up every night"), p.server ? null : h("p.sub", {}, "Nightly catching up is switched off for the whole server at the moment."),
+    h("div.acts", {}, bring, h("span.sub", {}, p.at ? `Last caught up ${ago(p.at)}` : ""))];
+}
 async function accPlayback({again}) {
-  const p = await api("account/plex").catch(() => ({linked: null}));
-  const bring = p.linked ? h("button", {onclick: async () => { bring.disabled = true; bring.textContent = "Working…"; try { const r = await api("account/plex", {}); toast(r.added ? `${plural(r.added, "change")} brought over.` : "Already up to date."); await load(); } catch (e) { toast(e.message); } again(); }}, "Bring over now") : null;
-  return [...languagesPart(), p.linked ? [h("h2", {}, "Watch history from Plex"), h("p.mut", {}, `Follows ${p.linked} in Plex: what you watch there is marked as watched here too, every night.` + (p.at ? ` Last caught up ${ago(p.at)}.` : "")), bring] : null];
+  const tr = optRow("Trailers before films", ["Like at the cinema: trailers for films that aren't out yet, of the same kind as the one you're about to watch. If there's nothing that matches, the film just starts.", "They only play when you start a film from the beginning, and Skip to the film is always there."],
+    () => LIB.menu.trailers || 0, async v => { try { await api("account/trailers", {trailers: v}); LIB.menu.trailers = v; toast("Saved."); } catch (e) { toast(e.message); } }, [[0, "None", "Films start straight away."], [1, "One", "One trailer first."], [2, "Two", "Two trailers first."]]);
+  return [...languagesPart(), h("h2", {}, "Trailers"), tr];
 }
 async function accDevices({act, code}) {
-  const mine = isMain() ? await api("account/devices").catch(() => []) : [];
-  return [...tvPart(code), isMain() ? [h("h2", {}, "Phones and browsers"), h("p.mut", {}, "Signed in to your account, on any of your profiles. Sign out anything you don't recognise."),
+  const list = isMain() && LIB.role !== "admin", mine = list ? await api("account/devices").catch(() => []) : [];      // an admin has all of them on Connected Devices
+  return [...tvPart(code), list ? [h("h2", {}, "Phones and browsers"), h("p.mut", {}, "Signed in to your account, on any of your profiles. Sign out anything you don't recognise."),
     h("ul.lines", {}, mine.filter(x => !x.tv).map(x => h("li", {}, h("div", {}, h("b", {}, x.name), h("div.sub", {}, `${x.profile}, last used ${ago(x.used)}`)), x.this ? h("span.mut", {}, "This one") : sure("Sign out", "Press again to sign it out", () => act(`account/devices/${x.id}/remove`, {}, x.name + " was signed out.")))))] : null,
     ...phoneHelp()];
 }
@@ -2069,8 +2319,13 @@ async function twoStepPart(again) {
   });
   return [...head, step1, box];
 }
-function accAbout() {
+async function accAbout() {
+  const news = await api("news").catch(() => []), list = l => h("ul.news", {}, l.map(x => h("li", {}, x)));
+  const one = n => [n.all.length ? list(n.all) : null, n.admin.length ? [h("h3", {}, "For admins"), list(n.admin)] : null].flat().filter(Boolean);
   return [h("h2", {}, "Tellynest"), h("p.mut", {}, `Version ${LIB.version}`),
+    ...news.length ? [h("h2", {}, "What's new"), h("p.mut", {}, `Version ${news[0].version}, ${news[0].when}`), one(news[0]),
+      news.length > 1 ? h("details.person", {}, h("summary", {}, h("b", {}, "Earlier versions"), h("span.sub", {}, plural(news.length - 1, "version"))),
+        news.slice(1).map(n => h("details.person", {}, h("summary", {}, h("b", {}, "Version " + n.version), h("span.sub", {}, n.when)), one(n)))) : null] : [],
     h("h2", {}, "Film and TV information"), h("a.credit", {href: "https://www.themoviedb.org/", target: "_blank", rel: "noopener noreferrer"}, h("img", {src: "/static/tmdb.svg", alt: "TMDB", height: 20})), h("p.mut", {}, "This product uses the TMDB API but is not endorsed or certified by TMDB.")];
 }
 const ago = t => { const m = Math.round((Date.now() / 1000 - t) / 60); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${day(t)} ${hm(t)}`; };
@@ -2079,10 +2334,42 @@ const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
 const small = n => n < 1e6 ? Math.max(1, Math.round(n / 1000)) + " KB" : gb(n);
 const HOW = {gpu: "by the graphics card", nvenc: "partly by the graphics card", cpu: "by the processor"};
 
+// 0.70.3: Watching now as cards: the picture, who, on what, how far in and how it's being sent
+const GLYPH = {tv: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8"/>', phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>', pc: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 20h20"/>',
+  home: '<path d="M4 11l8-7 8 7v9H4z"/>', away: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>'};
+const glyph = k => { const s = h("span.glyph", {"aria-hidden": "true"}); s.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${GLYPH[k]}</svg>`; return s; };
+function watchingCards(l, act) {
+  if (!l.length) return h("div.nowempty", {}, glyph("tv"), h("div", {}, h("b", {}, "Nobody is watching"), h("div.sub", {}, "What people play shows up here.")));
+  const t = Date.now() / 1000, away = l.filter(w => w.outside), sum = x => x.reduce((n, w) => n + (w.rate || 0), 0), mb = n => `${n < 10 ? n.toFixed(1) : Math.round(n)} Mbit/s`;
+  const card = w => {
+    const pics = w.live ? [] : w.title_id ? [...w.ep ? [`/api/art/${w.title_id}/e${w.ep[0]}x${w.ep[1]}`] : [], `/api/art/${w.title_id}/fanart`, `/api/art/${w.title_id}/poster`] : [];
+    const img = pics.length ? h("img.back", {src: pics.shift(), alt: ""}) : null; img?.addEventListener("error", () => { const n = pics.shift(); n ? img.src = n : img.remove(); });
+    const logo = w.logo ? h("img.chlogo", {src: w.logo, alt: "", referrerpolicy: "no-referrer"}) : null; logo?.addEventListener("error", () => logo.remove());
+    const [from, to, at] = w.prog ? [w.prog.start, w.prog.stop, t] : [0, w.dur, w.pos], part = to > from ? Math.max(0, Math.min(1, (at - from) / (to - from))) : null;
+    const time = w.prog ? [hm(w.prog.start), hm(w.prog.stop)] : w.dur ? [`${clock(w.pos)} of ${clock(w.dur)}`, `Ends about ${hm(t + w.dur - w.pos)}`] : null;
+    const kind = /iPhone|Android|iPad/.test(w.kind) ? "phone" : w.kind === "tv" ? "tv" : "pc", bar = part == null ? null : h("div.nowbar", {role: "progressbar", "aria-label": "How far in", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(part * 100)}, h("i"));
+    if (bar) bar.firstChild.style.width = (part * 100).toFixed(1) + "%";
+    return h("li.nowcard" + (w.live ? ".live" : ""), {}, h("div.nowpic", {}, img, logo, w.live ? h("span.livetag", {}, "Live") : null,
+        h("div.nowwho", {}, h("span.nowface", {}, w.face ? h("img", {src: "data:image/jpeg;base64," + w.face, alt: ""}) : w.who.split(" › ").at(-1)[0].toUpperCase()), h("span", {}, w.who))),
+      h("div.nowbody", {}, h("b", {}, w.what || "Starting…"), w.prog ? h("div.sub", {}, w.prog.title) : null, bar, time ? h("div.nowtime", {}, h("span", {}, time[0]), h("span", {}, time[1])) : h("div.nowtime", {}, "Since " + hm(w.began)),
+        h("div.chips", {}, h("span.chip", {}, glyph(kind), w.device), h("span.chip" + (w.outside ? ".far" : ""), {}, glyph(w.outside ? "away" : "home"), w.outside ? "Away" : "At home"),
+          h("span.chip" + (w.mode === "copy" ? ".orig" : ""), {}, `${w.size ? sizeName(w.size) : ""}${w.hdr ? " HDR" : ""} ${w.mode === "copy" ? "original" : "converted"}`.trim()), w.rate ? h("span.chip", {}, mb(w.rate)) : null),
+        w.mode === "copy" ? null : h("div.sub", {}, HOW[w.engine] ? `Converted ${HOW[w.engine]}.` : "Getting ready…"),
+        h("div.acts", {}, sure("Stop", "Press again to stop it", () => act(`watching/${w.sid}/stop`, {}, "Stopped.")))));
+  };
+  return [h("p.mut", {}, [(n => n === 1 ? "1 person watching" : `${n} people watching`)(new Set(l.map(w => w.who)).size), away.length ? `${away.length} away from home, using ${mb(sum(away))} of your upload` : null].filter(Boolean).join(" · ")), h("ul.nowcards", {}, l.map(card))];
+}
+const TODO = {folders: ["Your films and shows", "Nothing has been found yet. Check which folders are used.", "libraries"], live: ["Live TV", "Add an IPTV playlist or connect a tuner.", "live"], family: ["Invite the family", "Everyone gets their own account and history.", "users"],
+  away: ["Watch away from home", "See what's needed to use it outside your home.", "remote"], apps: ["Connect Radarr and Sonarr", "Shows what's downloading, and can fetch a new copy of a bad file.", "arrs"]};
+function todoPart(l, act) {
+  if (!l) return [];
+  return [h("h2", {}, "Finish setting up"), h("p.mut", {}, "All optional, in any order."), h("ul.lines", {}, l.map(({id, done}) => h("li" + (done ? ".tododone" : ""), {}, h("div", {}, h("b", {}, (done ? "✓ " : "") + TODO[id][0]), h("div.sub", {}, done ? "Done" : TODO[id][1])),
+      done ? null : h("div.acts", {}, h("a.quietlink", {href: "#/settings/" + TODO[id][2], "aria-label": "Set up: " + TODO[id][0]}, "Set up"), h("button.quiet", {type: "button", "aria-label": "Not now: " + TODO[id][0], onclick: () => act("setup/checklist", {skip: id})}, "Not now"))))),
+    h("div.acts", {}, sure("Hide this list", "Press again to hide it for good", () => act("setup/checklist", {skip: "all"})))];
+}
 async function setDashboard({act}) {
   const d = await api("dashboard"), g = d.gpu, on = d.libs.filter(l => l.on), sum = (k, f) => on.filter(l => l.kind === k).reduce((n, l) => n + l[f], 0);
-  return [h("h2", {}, "Watching now"), d.watching.length ? h("ul.lines", {}, d.watching.map(w => h("li", {}, h("div", {}, h("b", {}, w.what || "Starting…"),
-      h("div.sub", {}, [w.user, "since " + hm(w.began), w.mode === "copy" ? "original picture" : `${w.height}p, converted ${HOW[w.engine] || ""}`].join(", "))), sure("Stop", "Press again to stop it", () => act(`watching/${w.sid}/stop`, {}, "Stopped."))))) : h("p.mut", {}, "Nobody is watching."),
+  return [...todoPart(d.todo, act), h("h2", {}, "Watching now"), watchingCards(d.watching, act),
     d.errors.length ? h("ul.lines", {}, d.errors.map(e => h("li.warn", {}, e))) : null,
     h("div.stats", {},
       stat("Films", sum("film", "titles").toLocaleString(), gb(sum("film", "size"))), stat("TV shows", sum("show", "titles").toLocaleString(), `${plural(sum("show", "files"), "episode")}, ${gb(sum("show", "size"))}`),
@@ -2119,7 +2406,13 @@ function ldoctorPart(L) {
     : h("p.warn", {}, L.error),
     sure("Unpair", "Press again: the card goes from here", async () => { await api("settings/ldoctor/unlink", {}); toast("Unpaired. Remove Tellynest under Library Doctor's Settings → Phone app too."); route(); })];
 }
-async function setLibraries({act}) {
+async function setLibraries({act, again}) {
+  const pp = await api("settings/tmdb"), pk = h("input", {type: "password", autocomplete: "off", placeholder: pp.key ? "Kept (type a new one to change it)" : "API key", "aria-label": "TMDB API key"});
+  const progress = !pp.on ? pp.host ? "This server's own job for it isn't running at the moment." : "" : pp.done < pp.titles ? `${pp.done.toLocaleString()} of ${pp.titles.toLocaleString()} titles looked up so far.` : `All ${pp.titles.toLocaleString()} titles are looked up.`;
+  const people = [h("h2", {}, "People pages"), h("p.mut", {}, "Press an actor, director or writer to see everything they've made, with what's in your library first."), progress ? h("p.mut", {}, progress) : null, pp.note ? h("p.warn", {}, pp.note) : null,
+    pp.host ? null : [h("p.mut", {}, "It needs a free key from themoviedb.org: make an account there, then Settings > API."), form([field("TMDB key", pk)], "Save", async () => { if (!pk.value.trim()) throw new Error("Paste the key first."); const r = await api("settings/tmdb", {key: pk.value.trim()}); toast(r.said); again(); }),
+      pp.key ? sure("Take the key away", "Press again to take it away", async () => { await api("settings/tmdb", {key: ""}); toast("Taken away."); again(); }) : null],
+    h("p.sub", {}, "This product uses the TMDB API but is not endorsed or certified by TMDB.")].flat().filter(Boolean);
   const d = await api("settings"), rows = d.libs.map(l => {
     const on = h("input", {type: "checkbox", "aria-label": "Show " + l.name}), name = h("input", {value: l.name, maxlength: 40, required: true, "aria-label": "Name"}); on.checked = l.on;
     return {id: l.id, on, name, row: h("div.librow", {}, on, name, h("div.sub", {}, `${l.kind === "film" ? plural(l.titles, "film") : plural(l.titles, "show") + ", " + plural(l.files, "episode")}, ${gb(l.size)}`))}; });
@@ -2131,10 +2424,20 @@ async function setLibraries({act}) {
   return [h("h2", {}, "Libraries"), h("p.mut", {}, "Untick a library to hide it from everyone. Nothing is deleted, and your files are never changed."), f,
     h("h2", {}, "Scan"), h("p.mut", {}, d.scan.running ? "Scanning now…" : d.scan.last ? `Last scanned ${ago(d.scan.last)}.` : "Not scanned yet."), d.scan.error ? h("p.warn", {}, d.scan.error) : null, h("button", {disabled: d.scan.running, onclick: rescan}, "Scan now"),
     h("h2", {}, "Preview pictures and Skip Intro"), h("p.mut", {}, "Small pictures to see where you're skipping to, a button to skip a show's opening, and the next episode offered when the credits start. They're made between midnight and 6 am, when nobody is watching. What you're in the middle of and the newest titles are done first, at any time of day."),
-    h("label.tick", {}, pics, "Make them"), h("p.mut", {}, `${w.done.toLocaleString()} of ${w.all.toLocaleString()} videos done.` + (w.doing ? ` Working on ${w.doing}.` : ""))];
+    h("label.tick", {}, pics, "Make them"), h("p.mut", {}, `${w.done.toLocaleString()} of ${w.all.toLocaleString()} videos done.` + (w.doing ? ` Working on ${w.doing}.` : "")), ...people];
 }
 const choose = (list, v) => h("select", {}, list.map(([k, n]) => h("option", {value: k, selected: k === v}, n)));
-async function setLive({again}) {
+// what feeds live sport, folded: Sportarr and TheSportsDB. A problem with one (they can only be changed at home) leaves the rest of the page alone
+const SPORT = {sportarr: {name: "Sportarr", part: sportarrPart, said: d => d.host ? "Set up by this server" : d.key ? d.error ? "Needs a look" : `Connected, ${d.leagues.toLocaleString()} leagues` : "Not connected"},
+  sportsdb: {name: "Coming games (TheSportsDB)", part: sportsdbPart, said: d => d.key ? "Key saved" : "No key yet"}};
+function sportSettings(again) {
+  return [h("h2", {}, "Sport"), h("p.mut", {}, "Both are optional. They add leagues, badges and coming games to the Sports page and calendar."), Object.entries(SPORT).map(([k, x]) => {
+    const said = h("span.sub", {}), body = h("div.sportset"), box = h("details.person", {open: !!x.open, ontoggle: () => { x.open = box.open; if (box.open) fill(); }}, h("summary", {}, h("b", {}, x.name), said), body);
+    const fill = async () => { if (body.dataset.read) return; body.dataset.read = "1"; try { body.replaceChildren(...(await x.part(again)).flat().filter(Boolean).slice(1)); } catch (e) { delete body.dataset.read; body.replaceChildren(h("p.mut", {}, e.message)); } };
+    api("settings/" + k).then(d => { said.textContent = x.said(d); }).catch(() => {}); if (x.open) fill(); return box; })];
+}
+async function setLive({again}) { return [await liveSettings({again}), advanced("Sportarr, and coming games from TheSportsDB", false, sportSettings(again))]; }
+async function liveSettings({again}) {
   const d = await api("settings/live"), addr = h("input", {type: "password", autocomplete: "off", required: true, placeholder: "http://…/o/…/playlist.m3u"});
   const tuner = form([field(d.address ? "New Tunerkit address" : "Tunerkit address", addr)], d.address ? "Change address" : "Connect", async () => { await api("settings/tunerkit", {address: addr.value}); await load(); toast("Connected."); again(); });
   const intro = h("p.mut", {}, "In Tunerkit, copy your output's M3U link and paste it here. It's private, so it's never shown again.");
@@ -2178,15 +2481,19 @@ async function tunerPart(again, live) {
     t.builtin ? (live.address && !live.address.includes("127.0.0.1") ? flip(false) : null) : t.sources.length ? flip(true) : null,
     h("p.sub", {}, `${t.channels.on} channels switched on, ${t.channels.guided} matched to a guide.` + (t.busy ? " Updating now…" : "")));
   // sources
-  const conn = s => s.max ? `${s.in_use} of ${s.max} connections in use` : `${s.in_use} in use`;
+  const soon = s => s.expires && s.expires * 1000 - Date.now() < 30 * 864e5;            // the last month: worth noticing
+  const facts = s => h("dl.facts", {}, [["Streams", s.streams.toLocaleString()], s.enabled ? ["In use", s.max ? `${s.in_use} of ${s.max}` : String(s.in_use)] : null, ["Updated", when(s.last)],
+    s.expires ? [s.expires * 1000 < Date.now() ? "Ran out" : "Runs out", new Date(s.expires * 1000).toLocaleDateString([], {day: "numeric", month: "short", year: "numeric"}), soon(s)] : null]
+    .filter(Boolean).map(([k, v, warn]) => h(warn ? "div.soon" : "div", {}, h("dt", {}, k), h("dd", {}, v))));
   out.push(h("h2", {}, "Sources"), h("p.mut", {}, "Your IPTV playlists. Logins are kept on the server and never shown again."),
-    t.sources.length ? h("ul.lines", {}, t.sources.map(s => h("li", {}, h("div", {}, h("b", {}, s.name, s.enabled ? "" : " (off)"),
-      h("div.sub", {}, [s.kind === "xtream" ? "Xtream" : "M3U", s.server, plural(s.streams, "stream"), conn(s), `updated ${when(s.last)}`, s.expires ? `account runs out ${new Date(s.expires * 1000).toLocaleDateString()}` : null].filter(Boolean).join(" · ")),
+    t.sources.length ? h("ul.lines", {}, t.sources.map(s => h(s.enabled ? "li.source" : "li.source.isoff", {}, h("div", {}, h("div.srcname", {}, h("b", {}, s.name), h(s.enabled ? "span.state.on" : "span.state", {}, s.enabled ? "On" : "Off")),
+      h("div.sub", {}, (s.server || "").replace(/^https?:\/\/(www\.)?/, "")), facts(s),
       s.error ? h("div.warn", {}, s.error) : null),
       h("div.acts", {}, h("button.quiet", {onclick: async () => { await api(`tuner/sources/${s.id}/refresh`, {}); toast("Updating " + s.name + "…"); }}, "Update"),
         h("button.quiet", {onclick: e => e.currentTarget.closest("li").after(sourceForm(s, again))}, "Change"),
         sure("Delete", "Press again: its channels go too", async () => { await api(`tuner/sources/${s.id}/delete`, {}); toast(s.name + " deleted."); again(); }))))) : h("p.mut", {}, "No sources yet."),
-    h("details.person", {}, h("summary", {}, h("b", {}, "Add a source")), sourceForm(null, again)));
+    h("details.person", {}, h("summary", {}, h("b", {}, "Add a source")), sourceForm(null, again)),
+    h("details.person", {}, h("summary", {}, h("b", {}, "Import from Tunerkit")), importPart(async () => { await load(); again(); }, t.undo)));
   // guides
   out.push(h("h2", {}, "Guides"), h("p.mut", {}, "XMLTV guide files. Channels are matched to them by themselves; fix any that are wrong under Channels."),
     t.guides.length ? h("ul.lines", {}, t.guides.map(g => h("li", {}, h("div", {}, h("b", {}, g.name, g.enabled ? "" : " (off)"),
@@ -2194,8 +2501,41 @@ async function tunerPart(again, live) {
       h("div.acts", {}, h("button.quiet", {onclick: async () => { await api(`tuner/guides/${g.id}/refresh`, {}); toast("Updating " + g.name + "…"); }}, "Update"),
         sure("Delete", "Press again to delete", async () => { await api(`tuner/guides/${g.id}/delete`, {}); toast(g.name + " deleted."); again(); }))))) : h("p.mut", {}, "No guides yet."),
     h("details.person", {}, h("summary", {}, h("b", {}, "Add a guide")), guideForm(again)));
-  out.push(h("h2", {}, "Channels"), tunerChannels(t));
+  // 0.65: a list per country
+  if (t.lists.length > 1) {
+    const change = async (l, body, said) => { try { await api("tuner/lists/" + l.id, body); toast(said); } catch (e) { toast(e.message); } again(); };
+    out.push(h("h2", {}, "Countries"), h("p.mut", {}, "People pick between these at the top of Live TV. The main one is what the home page, Sports and the Apple TV use."),
+      h("ul.lines", {}, t.lists.map(l => { const name = h("input", {value: l.name, maxlength: 40, "aria-label": "Name of " + l.name, onchange: () => change(l, {name: name.value}, "Name saved.")});
+        const on = h("input", {type: "checkbox", checked: l.on, onchange: () => change(l, {on: on.checked}, on.checked ? l.name + " is shown." : l.name + " is hidden.")});
+        return h("li", {}, h("div", {}, name, h("div.sub", {}, plural(l.channels, "channel"))), h("div.acts", {}, l.main ? h("span.sub", {}, "✓ Main") : [h("label.tick", {}, on, "Show"), h("button.quiet", {onclick: () => change(l, {main: true}, l.name + " is the main list now.")}, "Make it the main one")])); })));
+  }
+  // closed to begin with, as it's long: read when it's opened, and it stays as this device left it
+  const none = t.channels.on - t.channels.guided, chans = h("details.person.chanbox", {open: localStorage.chansOpen === "1", ontoggle: () => { localStorage.chansOpen = chans.open ? "1" : ""; if (chans.open && !chans.dataset.read) { chans.dataset.read = "1"; chans.append(...tunerChannels(t)); } }},
+    h("summary", {}, h("b", {}, "Choose, number and match channels"), h("span.sub", {}, `${t.channels.on.toLocaleString()} on` + (none ? `, ${none.toLocaleString()} without a guide` : ""))));
+  out.push(h("h2", {}, "Channels"), chans);
   return out;
+}
+// 0.64: a Tunerkit backup file. It's looked at first; nothing changes until Import is pressed twice
+function importPart(done, undo) {
+  const box = h("div", {"aria-live": "polite"}), file = h("input", {type: "file", accept: ".db", "aria-label": "Choose a Tunerkit backup"});
+  file.onchange = async () => {
+    const x = file.files[0]; if (!x) return; file.disabled = true; box.replaceChildren(h("p.mut", {}, "Sending and checking the file. A big one takes a minute…"));
+    try {
+      const r = await fetch("/api/tuner/import/file", {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: x}), d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(typeof d.detail === "string" ? d.detail : "That didn't work.");
+      const line = choose(d.lineups.map(l => [l.id, `${l.name} (${plural(l.channels, "channel")})`]), d.lineups[0]?.id);
+      const go = sure("Import", d.replaces ? `Press again to replace your ${plural(d.replaces, "channel")}` : "Press again to import", async () => {
+        go.disabled = true; go.textContent = "Importing…";
+        try { const g = await api("tuner/import", {token: d.token, lineup: +line.value}); toast(`Done: ${plural(g.on, "channel")} brought over.`); done(); } catch (e) { box.replaceChildren(h("p.warn", {}, e.message)); } });
+      box.replaceChildren(h("p", {}, `Found ${plural(d.sources.length, "source")} (${d.sources.join(", ")}), ${plural(d.on, "channel")} switched on and ${plural(d.guides, "guide")}.`),
+        ...(d.files.length ? [h("p.warn", {}, `${d.files.join(", ")} ${d.files.length === 1 ? "reads" : "read"} a file on the Tunerkit machine. Tellynest can't see it, so change its address afterwards.`)] : []),
+        ...(d.lineups.length > 1 ? [field(d.lineups.length > 1 ? "Your main list (the others come too)" : "Line-up", line)] : []), ...(d.replaces ? [h("p.warn", {}, "This replaces the live TV set up here. You can undo it afterwards.")] : []), h("div.acts", {}, go));
+    } catch (e) { box.replaceChildren(h("p.warn", {}, e.message)); }
+    file.disabled = false; file.value = "";
+  };
+  return h("div.panel", {}, h("p.mut", {}, "In Tunerkit, go to Settings, then Backups, and download the newest one. Choose that file here. Your sources, channels, numbers, groups and guides come over. Accounts, films and recordings don't."),
+    h("p.sub", {}, "The file holds your IPTV login, so keep it private and delete it when you're done. Switch Tunerkit off afterwards, or both use up your connections."), field("Backup file", file), box,
+    undo ? h("div.acts", {}, h("span.sub", {}, `Imported ${ago(undo)}.`), sure("Undo the import", "Press again to put the old channels back", async () => { try { const g = await api("tuner/import/undo", {}); toast(`Put back: ${plural(g.on, "channel")}.`); done(); } catch (e) { toast(e.message); } })) : null);
 }
 function sourceForm(s, again) {
   const name = h("input", {required: true, maxlength: 60, value: s ? s.name : ""}), kind = choose([["xtream", "Xtream (server, username, password)"], ["m3u", "M3U playlist address"]], s ? s.kind : "xtream");
@@ -2260,10 +2600,18 @@ function finder(c, box, li) {
 const info = rows => h("ul.lines", {}, rows.map(([a, b]) => h("li", {}, h("div", {}, h("b", {}, a), h("div.sub", {}, b)))));
 async function setVideo({again}) {
   const d = await api("settings"), c = d.convert, quality = choose([[0, "Original, up to 4K"], [1080, "1080p"], [720, "720p"], [480, "480p"]], c.quality);
+  const below = [[1080, "1080p", "Full HD."], [720, "720p", "About half the data of 1080p."], [480, "480p", "The smallest, for very slow connections."]];
+  const save = async (x, then) => { try { await api("settings", x); then(); await load(); toast("Saved. It's used from the next thing they play."); } catch (e) { toast(e.message); } };
+  const reach = (name, about, k, list) => optRow(name, about, () => d.reach[k], v => save({reach: {...d.reach, [k]: v}}, () => d.reach[k] = v), list);
   return [h("h2", {}, "Picture quality"), h("p.mut", {}, "The best picture anyone gets. Anything bigger is converted down to this, which is more work for the server."),
     form([field("Highest quality", quality)], "Save", async () => { await api("settings", {convert: {...c, quality: +quality.value}}); await load(); toast("Saved. It's used from the next thing you play."); again(); }),
-    h("h2", {}, "What each device gets"), info([["Apple TV app and AirPlay", "The original picture, 4K and HDR included, when the TV can show it."], ["Browsers and phones", "The original when the browser can play it. Otherwise converted, up to 1080p."],
-      ["Away from home", "Up to 1080p, so 4K doesn't fill your home broadband."], ["Chromecast", "Up to 1080p, without HDR, which every Chromecast can show."]])];
+    h("h2", {}, "What each device gets"), h("p.mut", {}, "The best picture each one can have. Smaller means less data, but the server has to convert it."),
+    reach("Apple TV app", ["The app shows the original picture, HDR included, when the TV can show it."], "tv", [[2160, "4K", "The original, 4K and HDR included."], ...below]),
+    reach("Browsers, phones and AirPlay", ["A browser that can't play the original gets a converted one, which is never bigger than 1080p."], "web", [[2160, "4K", "The original when the browser can play it. Otherwise converted, up to 1080p."], ...below]),
+    reach("Chromecast", ["Every Chromecast can show 1080p without HDR, so that's the most it gets."], "cast", [[1080, "1080p", "Full HD, without HDR."], ...below.slice(1)]),
+    optRow("Away from home", ["For everything watched away from home, on any device. It goes out through your broadband's upload.", "This is the same setting as on the Anywhere Access page, which can work out what your upload can take."], () => d.encode.away, v => save({encode: {...d.encode, away: v}}, () => d.encode.away = v),
+      [[2160, "4K", "The same as at home. Allow about 30 Mbit/s of upload for each person."], ...below]),
+    c.quality ? h("p.sub", {}, `The highest quality above is ${sizeName(c.quality)}, so nobody gets more than that.`) : null, h("p.sub", {}, "Live TV isn't changed by these.")];
 }
 async function setAudio({again}) {
   const d = await api("settings"), a = d.audio, L = d.language_choices, sur = h("input", {type: "checkbox"}); sur.checked = a.surround;
@@ -2275,28 +2623,234 @@ async function setAudio({again}) {
     h("h2", {}, "Languages for new people"), h("p.mut", {}, "What someone starts with when they use an invite. They can change it on their Account page. Profiles start with their account's."),
     form([field("Sound", lang), field("Subtitles", subs), slF], "Save", async () => { await api("settings", {audio: {...a, lang: lang.value, subs: subs.value, sublang: sl.value}}); toast("Saved."); again(); })];
 }
-async function setConvert({again}) {
-  const d = await api("settings"), c = d.convert, most = choose([1, 2, 3, 4].map(n => [n, n]), c.most), engine = choose([["auto", d.gpu ? `Graphics card (${d.gpu.replace("NVIDIA GeForce ", "")})` : "Graphics card, if there is one"], ["cpu", "Processor only"]], c.engine);
-  return [h("h2", {}, "Converting"), h("p.mut", {}, "Films and shows play as they are when a device can show them. When it can't, Tellynest converts them as you watch. Live TV is always converted."),
-    form([field("Films and shows converted at once", most), field("Convert with", engine), h("p.sub", {}, "If the graphics card can't manage a file, the processor does it. Processor only is much slower, and 4K films may stutter.")], "Save", async () => {
-      await api("settings", {convert: {...c, most: +most.value, engine: engine.value}}); toast("Saved. It's used from the next thing you play."); again(); })];
+// an (i) that opens its explanation underneath: works with a finger, a mouse and the keyboard
+let tips = 0;
+function tip(name, ...text) {
+  const id = "tip" + ++tips, box = h("div.tipbox", {id, hidden: true}, text.map(t => h("p", {}, t)));
+  const b = h("button.tip", {type: "button", "aria-label": "About: " + name, "aria-expanded": "false", "aria-controls": id, onclick: () => { box.hidden = !box.hidden; b.setAttribute("aria-expanded", String(!box.hidden)); }}, "i");
+  return [b, box];
 }
+// one setting: its name, an (i), what the choice means in a line, and the choices. Saved as soon as it's picked
+function optRow(name, about, now, pick, list) {
+  const [b, box] = tip(name, ...about), says = h("small", {"aria-live": "polite"});
+  const bs = list.map(([v, label]) => h("button", {type: "button", onclick: async () => { if (now() !== v) { await pick(v); draw(); } }}, label));
+  const draw = () => { bs.forEach((x, i) => x.setAttribute("aria-pressed", String(list[i][0] === now()))); says.textContent = (list.find(([v]) => v === now()) || list[0])[2]; };
+  draw();
+  return h("div.opt", {}, h("div.opthead", {}, h("b", {}, name), b), says, h("div.seg", {role: "group", "aria-label": name}, bs), box);
+}
+// 0.70: Pack for a trip, on the Transcoding page
+function tripSettings(d, x) {
+  const p = d.pack, on = h("input", {type: "checkbox", "aria-label": "Let people pack for a trip"}); on.checked = !!p.on;
+  const save = async change => { const was = {...p}; Object.assign(p, change); try { await api("settings", {pack: p}); toast("Saved."); load().catch(() => {}); return true; } catch (e) { Object.assign(p, was); toast(e.message); return false; } };
+  on.onchange = async () => { if (!await save({on: +on.checked})) on.checked = !!p.on; };
+  const row = (name, about, k, list) => optRow(name, about, () => p[k], v => save({[k]: v}), list), size = l => l.map(([v, s]) => [v, v >= 1000 ? "1 TB" : v + " GB", s]);
+  return [h("h2", {}, "Pack for a trip"), h("p.mut", {}, "People can download films and episodes to watch without internet. They're made one at a time, and wait whenever someone's video needs converting."),
+    h("div.switchrow", {}, h("div", {}, h("b", {}, "Let people pack for a trip"), h("small", {}, x.why && p.on ? x.why : x.files || x.waiting ? `${plural(x.files, "file")} ready${x.waiting ? `, ${x.waiting} to make` : ""}, ${gb(x.used)} in all.` : "Nothing is packed at the moment.")), on),
+    row("Room for each person", ["How much one person can have packed at once.", "50 GB is about 28 hours at 720p, or 70 hours at 480p."], "each", size([[20, "About 11 hours at 720p."], [50, "About 28 hours at 720p."], [100, "About 55 hours at 720p."], [200, "About 110 hours at 720p."]])),
+    row("Room for everyone together", ["Packing also stops when the disk has less than 50 GB free."], "all", size([[100, "Everyone's packed files together."], [200, "Everyone's packed files together."], [500, "Everyone's packed files together."], [1000, "Everyone's packed files together."]])),
+    row("Keep them for", ["After this, packed files are deleted by themselves. Your own films and shows are never touched."], "keep", [7, 14, 30].map(n => [n, `${n} days`, `Deleted ${n} days after they're made.`]))];
+}
+async function setConvert({again}) {
+  const d = await api("settings"), c = d.convert, e = d.encode, usual = d.encode_usual, card = d.gpu ? d.gpu.replace("NVIDIA GeForce ", "") : null;
+  const save = async (key, change, msg) => {
+    const old = key === "encode" ? e : c, was = {...old}; Object.assign(old, change);
+    try { await api("settings", {[key]: old}); toast(msg || "Saved. It's used from the next thing you play."); load().catch(() => {}); return true; } catch (x) { Object.assign(old, was); toast(x.message); return false; } };
+  const row = (name, about, key, item, list) => optRow(name, about, () => (key === "encode" ? e : c)[item], v => save(key, {[item]: v}), list);
+
+  // now: redrawn by itself every few seconds, without touching the choices below
+  const nowBox = h("div"), room = h("div");
+  const draw = x => {
+    const conv = x.rows.filter(r => !r.copy), same = x.rows.length - conv.length;
+    const how = r => [r.user, `${r.height}p at about ${(r.kbps / 1000).toFixed(1)} Mbit/s`, HOW[r.engine] || "starting", r.ahead == null ? null : r.resting ? `${r.ahead} seconds ahead, resting` : `${r.ahead} seconds ahead`].filter(Boolean).join(", ");
+    nowBox.replaceChildren(...[
+      conv.length ? h("ul.lines", {}, conv.map(r => h("li", {}, h("div", {}, h("b", {}, r.what || "Starting…"), h("div.sub", {}, how(r)), r.why ? h("div.sub", {}, "Why: " + r.why) : null)))) : h("p.mut", {}, "Nothing is being converted."),
+      same ? h("p.sub", {}, `${plural(same, "video")} playing as the original, which is no work for the server.`) : null,
+      h("div.stats", {}, x.gpu ? stat("Graphics card", `${x.gpu.use ?? 0}%`, [card, x.gpu.temp != null ? x.gpu.temp + "°C" : null].filter(Boolean).join(", "), x.gpu.use ?? 0) : stat("Graphics card", "None", "The processor does the converting"),
+        stat("Server processor", `${x.load}%`, "Everything on the server", x.load), stat("Temporary space", gb(x.space.free) + " free", x.space.used ? small(x.space.used) + " in use now" : "Empty now", null))].filter(Boolean));
+    room.replaceChildren(info([["Temporary folder", `${x.space.folder} inside Tellynest's container. It's set when Tellynest is installed, and it empties itself when a video stops.`]]));
+  };
+  const first = await api("settings/converting"), pks = first.packs; draw(first);
+  const timer = setInterval(async () => {
+    if (!nowBox.isConnected) return clearInterval(timer);
+    if (!document.hidden) try { draw(await api("settings/converting")); } catch { /* next time */ } }, 5000);
+
+  // the looks, on a picture from one of their own films
+  const LOOK = [["natural", "Natural", "Softest, and a little dark"], ["bright", "Brighter", "Easier to see in a light room"], ["rich", "Richer", "Bright, with stronger contrast and colour"]];
+  const looks = h("div.hdrlooks", {role: "group", "aria-label": "HDR look"}, LOOK.map(([k, name, what]) => h("button", {type: "button", "data-k": k, onclick: async () => { if (e.look !== k) { await save("encode", {look: k}); mark(); } }}, h("span.shot"), h("b", {}, name), h("small", {}, what))));
+  const mark = () => looks.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.k === e.look))); mark();
+  const from = h("small", {"aria-live": "polite"}, "Making sample pictures…"), other = h("button.quiet", {type: "button", hidden: true, onclick: () => shots(true)}, "Try another film");
+  const shots = async another => {
+    other.disabled = true; from.textContent = "Making sample pictures…";
+    try {
+      const {looks: s} = await api("settings/looks", {another});
+      if (s) looks.querySelectorAll("button").forEach(b => b.querySelector(".shot").replaceChildren(h("img", {src: `/api/settings/looks/${s.id}/${b.dataset.k}.jpg`, alt: ""})));
+      else looks.classList.add("plain");
+      from.textContent = s ? `Sample: ${s.film}` : "Sample pictures appear here when you have an HDR film."; other.hidden = !s;
+    } catch (x) { from.textContent = x.message; other.hidden = false; }
+    other.disabled = false;
+  };
+  shots(false);
+  const [lookB, lookBox] = tip("HDR on ordinary screens", "HDR films hold brighter light and more colour than an ordinary screen can show, so they're squeezed to fit. This picks how.", "Screens that can show HDR, like an Apple TV on an HDR telly, get the original and never use this.");
+
+  // never convert
+  const never = h("input", {type: "checkbox", id: "never"}); never.checked = !!e.never;
+  never.onchange = async () => { if (!await save("encode", {never: +never.checked}, never.checked ? "Films and shows won't be converted now." : "Converting is back on.")) never.checked = !!e.never; };
+  const [neverB, neverBox] = tip("Never convert films and shows", "Everything plays as the original or not at all. It saves the most power, but some browsers, phones and Chromecasts will say they can't play a film.",
+    "Picking 720p or 480p and subtitles that are pictures both need converting, so they aren't offered while this is on. Live TV still works, as it's always converted.");
+
+  // the test
+  const out = h("div", {"aria-live": "polite"}), go = h("button.main", {type: "button", onclick: async () => {
+    go.disabled = true; out.replaceChildren(h("p.mut", {}, "Testing. It takes up to a minute…"));
+    try {
+      const r = await api("settings/converting/test", {});
+      const line = (name, v) => h("li", {}, h("div", {}, h("b", {}, name), h("div.sub", {}, v == null ? "There isn't one that Tellynest can use." : !v ? "It didn't work. The server's log says why." : v < 1.5 ? `Only ${v} times faster than watching, so videos may stop to load.` : `Converts ${v} times faster than you watch.`)),
+        h("span", {class: v == null ? "sub" : v >= 1.5 ? "good" : "warn"}, v == null ? "None" : v >= 1.5 ? "Working" : v ? "Slow" : "Not working"));
+      out.replaceChildren(h("ul.lines", {}, line("Graphics card" + (card ? ` (${card})` : ""), r.gpu), line("Processor", r.cpu)), h("p.sub", {}, "Measured on a 1080p video. 4K and HDR films are several times more work."));
+    } catch (x) { out.replaceChildren(h("p.warn", {}, x.message)); }
+    go.disabled = false; }}, "Test converting");
+
+  const reset = sure("Put it all back to normal", "Press again to put it back", async () => {
+    try { await api("settings", {encode: usual, convert: {...c, most: 2, engine: "auto"}}); await load(); toast("Everything on this page is back to normal."); again(); } catch (x) { toast(x.message); } });
+  return [
+    h("h2", {}, "Converting now"), h("p.mut", {}, "Films and shows play as they are when a device can show them. When it can't, Tellynest converts them as you watch."), nowBox,
+
+    h("h2", {}, "Picture"),
+    row("Quality when converting", ["More data gives a cleaner picture, mostly in fast or dark scenes. It also needs a faster connection.", "A film that plays as the original isn't changed by this. Live TV is always converted, so it is. HDR channels on an Apple TV stay as they are."], "encode", "rate",
+      [["low", "Save data", "About 5 Mbit/s for 1080p. Good for slow connections."], ["normal", "Normal", "About 8 Mbit/s for 1080p."], ["high", "High", "About 12 Mbit/s for 1080p. The best picture, for fast connections."]]),
+    row("Best quality away from home", ["Videos watched away from home go out through your broadband's upload, which is usually much slower than its download.", "At home nothing changes: that's on the Video page. This is the same setting as on the Anywhere Access page."], "encode", "away",
+      [[2160, "4K", "The original, up to 4K. For fast upload: about 30 Mbit/s for each person."], [1080, "1080p", "Full HD. Right for most people."], [720, "720p", "About half the data of 1080p."], [480, "480p", "Smallest, for very slow connections."]]),
+    h("div.opt", {}, h("div.opthead", {}, h("b", {}, "HDR on ordinary screens"), lookB), lookBox, looks, h("div.lookfoot", {}, from, other)),
+
+    ...tripSettings(d, pks),
+
+    ...advanced("Which chip does the converting, how many at once, how far it gets ahead, never converting, and a speed test", e.cpu_most !== usual.cpu_most || e.ahead !== usual.ahead || e.never !== usual.never || c.most !== 2 || c.engine !== "auto", [
+    h("h2", {}, "Speed and limits"),
+    row("Convert with", ["A graphics card does this many times faster than the processor. If it can't manage a film, the processor takes over by itself.", "Even with a graphics card, the colours of an HDR film are worked out by the processor."], "convert", "engine",
+      [["auto", card || "Graphics card", card ? "The graphics card, with the processor as a backup." : "No graphics card was found, so the processor does it."], ["cpu", "Processor only", "Slower. 4K films may stop to load."]]),
+    row("Films and shows at once", ["How many can be converted at the same time. The next person is asked to wait.", "Films playing as the original don't count, and live TV has its own limit on the Live TV & DVR page."], "convert", "most",
+      [1, 2, 3, 4].map(n => [n, String(n), n === 1 ? "One film or show converted at a time." : `Up to ${n} films or shows converted at the same time.`])),
+    row("Of those, by the processor", ["Used when there's no graphics card, or when the card can't manage a film. A lower number keeps the rest of the server quick."], "encode", "cpu_most",
+      [[0, "Same", "No lower limit for the processor."], ...[1, 2, 3].map(n => [n, String(n), `The processor converts ${n} at most.`])]),
+    row("Get ahead by", ["Tellynest converts faster than you watch, then rests. Getting further ahead copes better with a busy server, but it's wasted work if you stop early.", "It needs a little more temporary space. Films and shows only, as live TV can't be made early."], "encode", "ahead",
+      [[30, "30 seconds", "Least work. Fine when the server is quiet."], [60, "1 minute", "Right for most people."], [120, "2 minutes", "Safer when the server is often busy."], [300, "5 minutes", "The most cover, and the most temporary space."]]),
+    h("div.opt", {}, h("div.switchrow", {}, h("div", {}, h("div.opthead", {}, h("label", {for: "never"}, h("b", {}, "Never convert films and shows")), neverB), h("small", {}, "Play the original, or say it can't be played.")), never), neverBox),
+
+
+    h("h2", {}, "Check it works"), h("p.mut", {}, "Converts a short test video with the graphics card and the processor, and tells you how fast each one is."), h("div.acts", {}, go), out, room,
+
+    h("h2", {}, "What's never changed"), info([["Apple TV app", "Films and shows it can play go out as the original: 4K, HDR10, HLG, Dolby Vision and Dolby sound, untouched."], ["Your files", "Converting makes a temporary copy as you watch. The film itself is never altered."], ["Sound", "Surround sound has its own setting on the Audio page."]]),
+    h("div.acts", {}, reset)])];
+}
+// ---------- 0.63: Anywhere Access ----------
+const REACH = {good: ["Working", "People you've invited can watch away from home."], off: ["Switched off", "Tellynest only works at home."], bad: ["Needs a look", "Something below is stopping it, or soon will."],
+  wait: ["Nearly there", "The server is still changing over. Give it about 5 minutes."], unknown: ["Switched on", "Visitors are let in, but the server hasn't said whether the way in works."], none: ["Not set up", "Tellynest has no address outside your home yet."]};
+const CHECKS = {port: "Router port", address: "Web address", cert: "Security certificate", uk: "UK visitors only"}, MARK = {good: ["good", "Working"], bad: ["warn", "Problem"], wait: ["sub", "Changing"], unknown: ["sub", "Not known"]};
+const sizeName = n => n === 2160 ? "4K" : n + "p";
 async function setNetwork({again}) {
-  const d = await api("settings/network"), url = h("input", {value: d.url, placeholder: d.usual || location.origin, autocapitalize: "none", spellcheck: "false", inputmode: "url"}), out = h("ul.lines", {"aria-live": "polite"}), use = d.url || d.usual;
-  const row = (name, ok, why) => h("li", {}, h("div", {}, h("b", {}, name), why ? h("div.sub", {}, why) : null), h("span", {class: ok ? "good" : "warn"}, ok ? "Working" : "Not working"));
+  let d = await api("settings/anywhere"); const net = await api("settings/network"), bare = u => u.replace(/^https?:\/\//, "");
+  const save = async (change, msg) => { try { await api("settings/anywhere", change); d = await api("settings/anywhere"); draw(); toast(msg || "Saved."); return true; } catch (x) { toast(x.message); return false; } };
+
+  // the state, the picture of the way in and the checks: redrawn by themselves
+  const head = h("div", {"aria-live": "polite"}), way = h("div.way", {role: "img"}), list = h("ul.lines"), now = h("div"), sum = h("p.sub");
+  const draw = () => {
+    const [word, what] = REACH[d.state], one = k => d.checks.find(c => c.id === k).state, dot = {good: "ok", bad: "no", wait: "mid", unknown: "mid"};
+    head.replaceChildren(h("div.reach." + (d.state === "none" ? "idle" : d.state), {}, h("i"), h("div", {}, h("b", {}, word), h("div.sub", {}, what))));
+    const off = !d.on || d.state === "none", port = off ? "idle" : dot[one("port")], net2 = off ? "idle" : ["address", "cert"].map(one).includes("bad") ? "no" : ["address", "cert"].every(k => one(k) === "good") ? "ok" : "mid";
+    const node = (ic, name, sub) => h("div.node", {}, h("span", {}, icon(ic)), h("b", {}, name), h("small", {}, sub));
+    way.replaceChildren(node("dash", "Tellynest", "At home"), h("i." + port), node("live", "Your router", "Port 443"), h("i." + net2), node("globe", "Anywhere", d.url ? bare(d.url).replaceAll(".", ".\u200b") : "No address yet"));
+    way.setAttribute("aria-label", `The way in: ${word}`);
+    list.replaceChildren(...d.checks.map(c => h("li", {}, h("div", {}, h("b", {}, CHECKS[c.id]), h("div.sub", {}, c.text)), h("span", {class: MARK[c.state][0]}, MARK[c.state][1]))));
+    sum.textContent = d.checked ? `The server last checked ${ago(d.checked)}, and does it every 5 minutes.` : "";
+    const lines = [...d.playing.map(p => h("li", {}, h("div", {}, h("b", {}, p.user), h("div.sub", {}, `Watching ${p.what || "something"}, ${p.height}p${p.copy ? ", the original" : ""}`)), h("span.good", {}, "Watching"))),
+      ...d.recent.map(r => h("li", {}, h("div", {}, h("b", {}, r.user), h("div.sub", {}, `${r.home ? "From your home, using the outside address" : r.ip}, ${ago(r.at)}`))))];
+    now.replaceChildren(...[lines.length ? h("ul.lines", {}, lines) : h("p.mut", {}, "Nobody in the last 15 minutes."), d.last ? h("p.sub", {}, `The last visit from outside your home was ${ago(d.last)}.`) : null,
+      d.fails.length ? h("details.person", {}, h("summary", {}, h("b", {}, plural(d.fails.length, "wrong sign-in"))), h("ul.lines", {}, d.fails.map(f => h("li", {}, h("div", {}, h("b", {}, f.name || "A name that isn't an account"), h("div.sub", {}, `${f.ip}, ${ago(f.at)}`)))))) : null].filter(Boolean));
+    sw.checked = !!d.on; suggest();
+  };
+  const sw = h("input", {type: "checkbox", id: "anyw", disabled: d.state === "none"});
+  sw.onchange = async () => { sw.disabled = true; if (!await save({on: +sw.checked}, sw.checked ? "On. The router opens within about 5 minutes." : "Off. Visitors are refused from now.")) sw.checked = !!d.on; sw.disabled = false; };
+  const [swB, swBox] = tip("Let people watch away from home", "On lets people with an account sign in from outside your home. Everyone needs a password, nobody is an admin from outside, and these settings only open at home.",
+    "Off turns visitors away at once and stops what they're watching. The router's port closes within about 5 minutes.", "Chromecasts, and AirPlay from this website, use the outside address even at home, so they stop working while it's off. The Apple TV app at home isn't affected.");
+
+  // limits
+  const up = h("input", {type: "number", min: 1, max: 10000, step: 1, inputmode: "numeric", value: d.upload || "", placeholder: "For example, 20"}), advice = h("div.advice", {"aria-live": "polite"});
+  const suggest = () => {
+    if (!d.upload) return advice.replaceChildren(h("p.sub", {}, "Search the web for “speed test” on a computer at home, then type in the upload number."));
+    const room = need => Math.floor(d.upload * .8 / need), rows = d.needs.map(([q, need]) => [q, need, room(need)]), want = Math.max(1, d.most || 1), best = rows.find(r => r[2] >= want) || rows.at(-1);
+    advice.replaceChildren(h("ul.lines", {}, rows.map(([q, need, n]) => h("li", {}, h("div", {}, h("b", {}, sizeName(q)), h("div.sub", {}, `About ${need} Mbit/s each`)), h("span", {class: n ? "good" : "warn"}, n ? plural(n, "person").replace("persons", "people") + " at once" : "Too much")))),
+      h("p.sub", {}, best[2] ? `Suggested: ${sizeName(best[0])}. A fifth of your upload is left for everything else at home. Films that play as the original can need more.` : "That's a slow upload. Even 480p may stop to load."),
+      best[0] !== d.height && best[2] ? h("div.acts", {}, h("button", {type: "button", onclick: async () => { try { await api("settings", {encode: {...(await api("settings")).encode, away: best[0]}}); toast("Saved."); again(); } catch (x) { toast(x.message); } }}, `Use ${sizeName(best[0])} away from home`)) : "");
+  };
+  const speed = form([field("Your upload speed, in Mbit/s", up)], "Work it out", async () => { await api("settings/anywhere", {upload: Math.round(+up.value) || 0}); d = await api("settings/anywhere"); draw(); });
+  const height = optRow("Best quality away from home", ["What people get at most. Automatic goes lower by itself when their connection is slow.", "At home nothing changes. This is the same setting as on the Transcoding page."], () => d.away,
+    async v => { try { await api("settings", {encode: {...(await api("settings")).encode, away: v}}); d = await api("settings/anywhere"); draw(); toast("Saved. It's used from the next thing they play."); } catch (x) { toast(x.message); } },
+    [[2160, "4K", "The original, up to 4K. For fast upload: about 30 Mbit/s for each person."], [1080, "1080p", "Full HD. Right for most people."], [720, "720p", "About half the data of 1080p."], [480, "480p", "Smallest, for very slow connections."]]);
+  const most = optRow("Watching away at once", ["How many videos can go out of your home at the same time. The next person is asked to wait.", "Each account's own limit on screens still counts too."], () => d.most, v => save({most: v}),
+    [[0, "Any", "No limit besides each person's own."], ...[1, 2, 3, 4].map(n => [n, String(n), n === 1 ? "One video at a time." : `Up to ${n} videos at the same time.`])]);
+
+  // people
+  const who = d.people.map(p => { const i = h("input", {type: "checkbox", id: "aw-" + p.username}); i.checked = p.away;
+    i.onchange = async () => { try { await api(`people/${encodeURIComponent(p.username)}/away`, {on: i.checked}); toast(i.checked ? `${p.username} can watch away from home.` : `${p.username} can only watch at home now.`); } catch (x) { i.checked = !i.checked; toast(x.message); } };
+    return h("div.switchrow", {}, h("div", {}, h("label", {for: "aw-" + p.username}, h("b", {}, p.username)), h("small", {}, [p.admin ? "Admin, but only at home" : null, p.twostep ? "Two-step sign-in is on" : "Password only"].filter(Boolean).join(". "))), i); });
+  const [whoB, whoBox] = tip("Who can use it", "Switching someone off ends what they're watching away from home. They can still use Tellynest at home.", "Two-step sign-in also asks for a code from their phone when they sign in from outside. Each person turns it on for themselves, on their Password page.");
+
+  // the address in invites, and the connection test
+  const url = h("input", {value: net.url, placeholder: net.usual || location.origin, autocapitalize: "none", spellcheck: "false", inputmode: "url"}), out = h("ul.lines", {"aria-live": "polite"}), use = net.url || net.usual;
+  const line = (name, ok, why) => h("li", {}, h("div", {}, h("b", {}, name), why ? h("div.sub", {}, why) : null), h("span", {class: ok ? "good" : "warn"}, ok ? "Working" : "Not working"));
   // a picture may come from another address, so it shows whether this device can really open it
   const opens = u => new Promise(done => { const i = new Image(), t = setTimeout(() => done(false), 8000); i.onload = () => { clearTimeout(t); done(true); }; i.onerror = () => { clearTimeout(t); done(false); }; i.src = `${u}/static/icon-180.png?test=${Date.now()}`; });
-  const test = h("button", {onclick: async () => { test.disabled = true; test.textContent = "Testing…"; out.replaceChildren();
-    try { const [a, l] = await Promise.all([use ? opens(use) : null, api("settings/test", {})]); out.replaceChildren(...(use ? [row(use.replace(/^https?:\/\//, ""), a, a ? "This device can open it" : "This device can't open it")] : []), ...l.map(x => row(x.name, x.ok))); } catch (e) { toast(e.message); }
+  const test = h("button", {type: "button", onclick: async () => { test.disabled = true; test.textContent = "Testing…"; out.replaceChildren();
+    const mine = [...new Set([use, d.on && d.url].filter(Boolean))];
+    try { const [a, l] = await Promise.all([Promise.all(mine.map(opens)), api("settings/test", {})]); out.replaceChildren(...mine.map((u, i) => line(bare(u), a[i], (a[i] ? "This device can open it" : "This device can't open it") + (u === d.url ? ". For a true test, use a phone on mobile data." : ""))), ...l.map(x => line(x.name, x.ok))); } catch (e) { toast(e.message); }
     test.disabled = false; test.textContent = "Test connections"; }}, "Test connections");
-  return [h("h2", {}, "How people connect"), info([["At home", (d.url || d.usual || location.origin).replace(/^https?:\/\//, "")], ...(d.away ? [["Away from home", d.away.replace(/^https?:\/\//, "") + ", from UK addresses only. Settings and admin pages only work at home. Chromecast and AirPlay use this address too."]] : []),
-      ["This device", `${d.you}, using ${location.origin}`]]), h("p.sub", {}, "Opening or closing the way in from outside is done on the server, so it can't be changed here."),
-    h("h2", {}, "Address"), h("p.mut", {}, "Used in invite links and in the steps for phones. Changing it here doesn't set the address up, so test it afterwards."),
-    form([field("Address", url), d.usual ? h("p.sub", {}, `Leave it empty to use ${d.usual}`) : null].filter(Boolean), "Save", async () => { await api("settings", {network: {url: url.value}}); await load(); toast("Saved."); again(); }),
-    h("h2", {}, "Connection test"), test, out];
+
+  draw();
+  const timer = setInterval(async () => { if (!head.isConnected) return clearInterval(timer); if (!document.hidden && !sw.disabled) try { d = await api("settings/anywhere"); if (!sw.disabled) draw(); } catch { /* next time */ } }, 10000);
+  const set = d.state !== "none";
+  return [h("h2", {}, "Anywhere Access"), head, way,
+    set ? h("div.opt", {}, h("div.switchrow", {}, h("div", {}, h("div.opthead", {}, h("label", {for: "anyw"}, h("b", {}, "Let people watch away from home")), swB), h("small", {}, "Signed-in people only. Settings stay at home.")), sw), swBox) :
+      h("p.mut", {}, "It needs a web address, a security certificate and an entrance for visitors. Whoever installed Tellynest sets those up on the server, then gives Tellynest the address as TELLYNEST_CAST_URL."),
+    ...set ? [h("h2", {}, "Checks"), list, sum,
+      h("h2", {}, "Away from home now"), now,
+      h("h2", {}, "Limits"), height, most, h("h3", {}, "What your broadband can carry"), speed, advice,
+      h("h2", {}, "Who can use it"), h("div.opthead", {}, h("p.mut", {}, "Everyone starts switched on."), whoB), whoBox, h("div", {}, who)] : [],
+    ...advanced("The address in invites, and a connection test", !!net.url, [
+    h("h2", {}, "Address in invites"), h("p.mut", {}, "Used in invite links and in the steps for phones. Changing it here doesn't set the address up, so test it afterwards."),
+    form([field("Address", url), net.usual ? h("p.sub", {}, `Leave it empty to use ${net.usual}`) : null].filter(Boolean), "Save", async () => { await api("settings", {network: {url: url.value}}); await load(); toast("Saved."); again(); }),
+    h("h2", {}, "Connection test"), h("p.mut", {}, `This device is ${net.you}, using ${location.origin}.`), h("div.acts", {}, test), out])];
+}
+// 0.70.1: everything that's signed in, whoever it belongs to
+const devFind = {text: "", who: ""};
+// Drawings from Simple Icons 9.21 (CC0). The logos belong to their owners and only say what kind of device it is
+const LOGO = {"apple": "M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701", "appletv": "M20.57 17.735h-1.815l-3.34-9.203h1.633l2.02 5.987c.075.231.273.9.586 2.012l.297-.997.33-1.006 2.094-6.004H24zm-5.344-.066a5.76 5.76 0 0 1-1.55.207c-1.23 0-1.84-.693-1.84-2.087V9.646h-1.063V8.532h1.121V7.081l1.476-.602v2.062h1.707v1.113H13.38v5.805c0 .446.074.75.214.932.14.182.396.264.75.264.207 0 .495-.041.883-.115zm-7.29-5.343c.017 1.764 1.55 2.358 1.567 2.366-.017.042-.248.842-.808 1.658-.487.71-.99 1.418-1.79 1.435-.783.016-1.03-.462-1.93-.462-.89 0-1.17.445-1.913.478-.758.025-1.344-.775-1.838-1.484-.998-1.451-1.765-4.098-.734-5.88.51-.89 1.426-1.451 2.416-1.46.75-.016 1.468.512 1.93.512.461 0 1.327-.627 2.234-.536.38.016 1.452.157 2.136 1.154-.058.033-1.278.743-1.27 2.219M6.468 7.988c.404-.495.685-1.18.61-1.864-.585.025-1.294.388-1.723.883-.38.437-.71 1.138-.619 1.806.652.05 1.328-.338 1.732-.825Z", "android": "M17.523 15.3414c-.5511 0-.9993-.4486-.9993-.9997s.4483-.9993.9993-.9993c.5511 0 .9993.4483.9993.9993.0001.5511-.4482.9997-.9993.9997m-11.046 0c-.5511 0-.9993-.4486-.9993-.9997s.4482-.9993.9993-.9993c.5511 0 .9993.4483.9993.9993 0 .5511-.4483.9997-.9993.9997m11.4045-6.02l1.9973-3.4592a.416.416 0 00-.1521-.5676.416.416 0 00-.5676.1521l-2.0223 3.503C15.5902 8.2439 13.8533 7.8508 12 7.8508s-3.5902.3931-5.1367 1.0989L4.841 5.4467a.4161.4161 0 00-.5677-.1521.4157.4157 0 00-.1521.5676l1.9973 3.4592C2.6889 11.1867.3432 14.6589 0 18.761h24c-.3435-4.1021-2.6892-7.5743-6.1185-9.4396", "windows": "M0,0H11.377V11.372H0ZM12.623,0H24V11.372H12.623ZM0,12.623H11.377V24H0Zm12.623,0H24V24H12.623", "linux": "M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139zm.529 3.405h.013c.213 0 .396.062.584.198.19.135.33.332.438.533.105.259.158.459.166.724 0-.02.006-.04.006-.06v.105a.086.086 0 01-.004-.021l-.004-.024a1.807 1.807 0 01-.15.706.953.953 0 01-.213.335.71.71 0 00-.088-.042c-.104-.045-.198-.064-.284-.133a1.312 1.312 0 00-.22-.066c.05-.06.146-.133.183-.198.053-.128.082-.264.088-.402v-.02a1.21 1.21 0 00-.061-.4c-.045-.134-.101-.2-.183-.333-.084-.066-.167-.132-.267-.132h-.016c-.093 0-.176.03-.262.132a.8.8 0 00-.205.334 1.18 1.18 0 00-.09.4v.019c.002.089.008.179.02.267-.193-.067-.438-.135-.607-.202a1.635 1.635 0 01-.018-.2v-.02a1.772 1.772 0 01.15-.768c.082-.22.232-.406.43-.533a.985.985 0 01.594-.2zm-2.962.059h.036c.142 0 .27.048.399.135.146.129.264.288.344.465.09.199.14.4.153.667v.004c.007.134.006.2-.002.266v.08c-.03.007-.056.018-.083.024-.152.055-.274.135-.393.2.012-.09.013-.18.003-.267v-.015c-.012-.133-.04-.2-.082-.333a.613.613 0 00-.166-.267.248.248 0 00-.183-.064h-.021c-.071.006-.13.04-.186.132a.552.552 0 00-.12.27.944.944 0 00-.023.33v.015c.012.135.037.2.08.334.046.134.098.2.166.268.01.009.02.018.034.024-.07.057-.117.07-.176.136a.304.304 0 01-.131.068 2.62 2.62 0 01-.275-.402 1.772 1.772 0 01-.155-.667 1.759 1.759 0 01.08-.668 1.43 1.43 0 01.283-.535c.128-.133.26-.2.418-.2zm1.37 1.706c.332 0 .733.065 1.216.399.293.2.523.269 1.052.468h.003c.255.136.405.266.478.399v-.131a.571.571 0 01.016.47c-.123.31-.516.643-1.063.842v.002c-.268.135-.501.333-.775.465-.276.135-.588.292-1.012.267a1.139 1.139 0 01-.448-.067 3.566 3.566 0 01-.322-.198c-.195-.135-.363-.332-.612-.465v-.005h-.005c-.4-.246-.616-.512-.686-.71-.07-.268-.005-.47.193-.6.224-.135.38-.271.483-.336.104-.074.143-.102.176-.131h.002v-.003c.169-.202.436-.47.839-.601.139-.036.294-.065.466-.065zm2.8 2.142c.358 1.417 1.196 3.475 1.735 4.473.286.534.855 1.659 1.102 3.024.156-.005.33.018.513.064.646-1.671-.546-3.467-1.089-3.966-.22-.2-.232-.335-.123-.335.59.534 1.365 1.572 1.646 2.757.13.535.16 1.104.021 1.67.067.028.135.06.205.067 1.032.534 1.413.938 1.23 1.537v-.043c-.06-.003-.12 0-.18 0h-.016c.151-.467-.182-.825-1.065-1.224-.915-.4-1.646-.336-1.77.465-.008.043-.013.066-.018.135-.068.023-.139.053-.209.064-.43.268-.662.669-.793 1.187-.13.533-.17 1.156-.205 1.869v.003c-.02.334-.17.838-.319 1.35-1.5 1.072-3.58 1.538-5.348.334a2.645 2.645 0 00-.402-.533 1.45 1.45 0 00-.275-.333c.182 0 .338-.03.465-.067a.615.615 0 00.314-.334c.108-.267 0-.697-.345-1.163-.345-.467-.931-.995-1.788-1.521-.63-.4-.986-.87-1.15-1.396-.165-.534-.143-1.085-.015-1.645.245-1.07.873-2.11 1.274-2.763.107-.065.037.135-.408.974-.396.751-1.14 2.497-.122 3.854a8.123 8.123 0 01.647-2.876c.564-1.278 1.743-3.504 1.836-5.268.048.036.217.135.289.202.218.133.38.333.59.465.21.201.477.335.876.335.039.003.075.006.11.006.412 0 .73-.134.997-.268.29-.134.52-.334.74-.4h.005c.467-.135.835-.402 1.044-.7zm2.185 8.958c.037.6.343 1.245.882 1.377.588.134 1.434-.333 1.791-.765l.211-.01c.315-.007.577.01.847.268l.003.003c.208.199.305.53.391.876.085.4.154.78.409 1.066.486.527.645.906.636 1.14l.003-.007v.018l-.003-.012c-.015.262-.185.396-.498.595-.63.401-1.746.712-2.457 1.57-.618.737-1.37 1.14-2.036 1.191-.664.053-1.237-.2-1.574-.898l-.005-.003c-.21-.4-.12-1.025.056-1.69.176-.668.428-1.344.463-1.897.037-.714.076-1.335.195-1.814.12-.465.308-.797.641-.984l.045-.022zm-10.814.049h.01c.053 0 .105.005.157.014.376.055.706.333 1.023.752l.91 1.664.003.003c.243.533.754 1.064 1.189 1.637.434.598.77 1.131.729 1.57v.006c-.057.744-.48 1.148-1.125 1.294-.645.135-1.52.002-2.395-.464-.968-.536-2.118-.469-2.857-.602-.369-.066-.61-.2-.723-.4-.11-.2-.113-.602.123-1.23v-.004l.002-.003c.117-.334.03-.752-.027-1.118-.055-.401-.083-.71.043-.94.16-.334.396-.4.69-.533.294-.135.64-.202.915-.47h.002v-.002c.256-.268.445-.601.668-.838.19-.201.38-.336.663-.336zm7.159-9.074c-.435.201-.945.535-1.488.535-.542 0-.97-.267-1.28-.466-.154-.134-.28-.268-.373-.335-.164-.134-.144-.333-.074-.333.109.016.129.134.199.2.096.066.215.2.36.333.292.2.68.467 1.167.467.485 0 1.053-.267 1.398-.466.195-.135.445-.334.648-.467.156-.136.149-.267.279-.267.128.016.034.134-.147.332a8.097 8.097 0 01-.69.468zm-1.082-1.583V5.64c-.006-.02.013-.042.029-.05.074-.043.18-.027.26.004.063 0 .16.067.15.135-.006.049-.085.066-.135.066-.055 0-.092-.043-.141-.068-.052-.018-.146-.008-.163-.065zm-.551 0c-.02.058-.113.049-.166.066-.047.025-.086.068-.14.068-.05 0-.13-.02-.136-.068-.01-.066.088-.133.15-.133.08-.031.184-.047.259-.005.019.009.036.03.03.05v.02h.003z", "chrome": "M12 0C8.21 0 4.831 1.757 2.632 4.501l3.953 6.848A5.454 5.454 0 0 1 12 6.545h10.691A12 12 0 0 0 12 0zM1.931 5.47A11.943 11.943 0 0 0 0 12c0 6.012 4.42 10.991 10.189 11.864l3.953-6.847a5.45 5.45 0 0 1-6.865-2.29zm13.342 2.166a5.446 5.446 0 0 1 1.45 7.09l.002.001h-.002l-5.344 9.257c.206.01.413.016.621.016 6.627 0 12-5.373 12-12 0-1.54-.29-3.011-.818-4.364zM12 16.364a4.364 4.364 0 1 1 0-8.728 4.364 4.364 0 0 1 0 8.728Z", "safari": "M12 24C5.373 24 0 18.627 0 12S5.373 0 12 0s12 5.373 12 12-5.373 12-12 12zm0-.75c6.213 0 11.25-5.037 11.25-11.25S18.213.75 12 .75.75 5.787.75 12 5.787 23.25 12 23.25zM12 2a.25.25 0 0 1 .25.25v1a.25.25 0 1 1-.5 0v-1A.25.25 0 0 1 12 2zm0 18.5a.25.25 0 0 1 .25.25v1a.25.25 0 1 1-.5 0v-1a.25.25 0 0 1 .25-.25zm7.071-15.571a.25.25 0 0 1 0 .353l-.707.708a.25.25 0 0 1-.354-.354l.708-.707a.25.25 0 0 1 .353 0zM5.99 18.01a.25.25 0 0 1 0 .354l-.708.707a.25.25 0 1 1-.353-.353l.707-.708a.25.25 0 0 1 .354 0zM4.929 4.93a.25.25 0 0 1 .353 0l.708.707a.25.25 0 0 1-.354.354l-.707-.708a.25.25 0 0 1 0-.353zM18.01 18.01a.25.25 0 0 1 .354 0l.707.708a.25.25 0 1 1-.353.353l-.708-.707a.25.25 0 0 1 0-.354zM2 12a.25.25 0 0 1 .25-.25h1a.25.25 0 1 1 0 .5h-1A.25.25 0 0 1 2 12zm18.5 0a.25.25 0 0 1 .25-.25h1a.25.25 0 1 1 0 .5h-1a.25.25 0 0 1-.25-.25zm-4.593-9.205a.25.25 0 0 1 .133.328l-.391.92a.25.25 0 1 1-.46-.195l.39-.92a.25.25 0 0 1 .328-.133zM8.68 19.825a.25.25 0 0 1 .132.327l-.39.92a.25.25 0 0 1-.46-.195l.39-.92a.25.25 0 0 1 .328-.133zM21.272 8.253a.25.25 0 0 1-.138.325l-.927.375a.25.25 0 1 1-.188-.464l.927-.374a.25.25 0 0 1 .326.138zm-17.153 6.93a.25.25 0 0 1-.138.326l-.927.374a.25.25 0 1 1-.188-.463l.927-.375a.25.25 0 0 1 .326.138zM8.254 2.728a.25.25 0 0 1 .325.138l.375.927a.25.25 0 0 1-.464.188l-.374-.927a.25.25 0 0 1 .138-.326zm6.93 17.153a.25.25 0 0 1 .326.138l.374.927a.25.25 0 1 1-.463.188l-.375-.927a.25.25 0 0 1 .138-.326zM2.795 8.093a.25.25 0 0 1 .328-.133l.92.391a.25.25 0 0 1-.195.46l-.92-.39a.25.25 0 0 1-.133-.328zm17.03 7.228a.25.25 0 0 1 .327-.132l.92.39a.25.25 0 1 1-.195.46l-.92-.39a.25.25 0 0 1-.133-.328zM12.879 12.879L11.12 11.12l-4.141 5.9 5.899-4.142zm6.192-7.95l-5.834 8.308-8.308 5.834 5.834-8.308 8.308-5.834z", "firefox": "M8.824 7.287c.008 0 .004 0 0 0zm-2.8-1.4c.006 0 .003 0 0 0zm16.754 2.161c-.505-1.215-1.53-2.528-2.333-2.943.654 1.283 1.033 2.57 1.177 3.53l.002.02c-1.314-3.278-3.544-4.6-5.366-7.477-.091-.147-.184-.292-.273-.446a3.545 3.545 0 01-.13-.24 2.118 2.118 0 01-.172-.46.03.03 0 00-.027-.03.038.038 0 00-.021 0l-.006.001a.037.037 0 00-.01.005L15.624 0c-2.585 1.515-3.657 4.168-3.932 5.856a6.197 6.197 0 00-2.305.587.297.297 0 00-.147.37c.057.162.24.24.396.17a5.622 5.622 0 012.008-.523l.067-.005a5.847 5.847 0 011.957.222l.095.03a5.816 5.816 0 01.616.228c.08.036.16.073.238.112l.107.055a5.835 5.835 0 01.368.211 5.953 5.953 0 012.034 2.104c-.62-.437-1.733-.868-2.803-.681 4.183 2.09 3.06 9.292-2.737 9.02a5.164 5.164 0 01-1.513-.292 4.42 4.42 0 01-.538-.232c-1.42-.735-2.593-2.121-2.74-3.806 0 0 .537-2 3.845-2 .357 0 1.38-.998 1.398-1.287-.005-.095-2.029-.9-2.817-1.677-.422-.416-.622-.616-.8-.767a3.47 3.47 0 00-.301-.227 5.388 5.388 0 01-.032-2.842c-1.195.544-2.124 1.403-2.8 2.163h-.006c-.46-.584-.428-2.51-.402-2.913-.006-.025-.343.176-.389.206-.406.29-.787.616-1.136.974-.397.403-.76.839-1.085 1.303a9.816 9.816 0 00-1.562 3.52c-.003.013-.11.487-.19 1.073-.013.09-.026.181-.037.272a7.8 7.8 0 00-.069.667l-.002.034-.023.387-.001.06C.386 18.795 5.593 24 12.016 24c5.752 0 10.527-4.176 11.463-9.661.02-.149.035-.298.052-.448.232-1.994-.025-4.09-.753-5.844z", "edge": "M21.86 17.86q.14 0 .25.12.1.13.1.25t-.11.33l-.32.46-.43.53-.44.5q-.21.25-.38.42l-.22.23q-.58.53-1.34 1.04-.76.51-1.6.91-.86.4-1.74.64t-1.67.24q-.9 0-1.69-.28-.8-.28-1.48-.78-.68-.5-1.22-1.17-.53-.66-.92-1.44-.38-.77-.58-1.6-.2-.83-.2-1.67 0-1 .32-1.96.33-.97.87-1.8.14.95.55 1.77.41.82 1.02 1.5.6.68 1.38 1.21.78.54 1.64.9.86.36 1.77.56.92.2 1.8.2 1.12 0 2.18-.24 1.06-.23 2.06-.72l.2-.1.2-.05zm-15.5-1.27q0 1.1.27 2.15.27 1.06.78 2.03.51.96 1.24 1.77.74.82 1.66 1.4-1.47-.2-2.8-.74-1.33-.55-2.48-1.37-1.15-.83-2.08-1.9-.92-1.07-1.58-2.33T.36 14.94Q0 13.54 0 12.06q0-.81.32-1.49.31-.68.83-1.23.53-.55 1.2-.96.66-.4 1.35-.66.74-.27 1.5-.39.78-.12 1.55-.12.7 0 1.42.1.72.12 1.4.35.68.23 1.32.57.63.35 1.16.83-.35 0-.7.07-.33.07-.65.23v-.02q-.63.28-1.2.74-.57.46-1.05 1.04-.48.58-.87 1.26-.38.67-.65 1.39-.27.71-.42 1.44-.15.72-.15 1.38zM11.96.06q1.7 0 3.33.39 1.63.38 3.07 1.15 1.43.77 2.62 1.93 1.18 1.16 1.98 2.7.49.94.76 1.96.28 1 .28 2.08 0 .89-.23 1.7-.24.8-.69 1.48-.45.68-1.1 1.22-.64.53-1.45.88-.54.24-1.11.36-.58.13-1.16.13-.42 0-.97-.03-.54-.03-1.1-.12-.55-.1-1.05-.28-.5-.19-.84-.5-.12-.09-.23-.24-.1-.16-.1-.33 0-.15.16-.35.16-.2.35-.5.2-.28.36-.68.16-.4.16-.95 0-1.06-.4-1.96-.4-.91-1.06-1.64-.66-.74-1.52-1.28-.86-.55-1.79-.89-.84-.3-1.72-.44-.87-.14-1.76-.14-1.55 0-3.06.45T.94 7.55q.71-1.74 1.81-3.13 1.1-1.38 2.52-2.35Q6.68 1.1 8.37.58q1.7-.52 3.58-.52Z", "opera": "M8.051 5.238c-1.328 1.566-2.186 3.883-2.246 6.48v.564c.061 2.598.918 4.912 2.246 6.479 1.721 2.236 4.279 3.654 7.139 3.654 1.756 0 3.4-.537 4.807-1.471C17.879 22.846 15.074 24 12 24c-.192 0-.383-.004-.57-.014C5.064 23.689 0 18.436 0 12 0 5.371 5.373 0 12 0h.045c3.055.012 5.84 1.166 7.953 3.055-1.408-.93-3.051-1.471-4.81-1.471-2.858 0-5.417 1.42-7.14 3.654h.003zM24 12c0 3.556-1.545 6.748-4.002 8.945-3.078 1.5-5.946.451-6.896-.205 3.023-.664 5.307-4.32 5.307-8.74 0-4.422-2.283-8.075-5.307-8.74.949-.654 3.818-1.703 6.896-.205C22.455 5.25 24 8.445 24 12z"}, LOGOC = {apple: "#f2f4f7", appletv: "#f2f4f7", android: "#3ddc84", windows: "#3aa0f3", linux: "#fcd34d", chrome: "#5b9bff", safari: "#3fb4ff", firefox: "#ff8a3d", edge: "#35c1b1", opera: "#ff4b4b"};
+function devLogo(x) {
+  const find = l => l.find(([re]) => re.test(x.kind))?.[1], mark = (k, cls) => { const s = h("span." + cls, {}); s.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="${LOGO[k]}"/></svg>`; s.style.color = LOGOC[k]; return s; };
+  const on = x.tv ? "appletv" : find([[/iPhone|iPad|on Mac/, "apple"], [/Android/, "android"], [/Windows/, "windows"], [/Linux|Chromebook/, "linux"]]);
+  const by = x.tv ? null : find([[/^Safari/, "safari"], [/^Chrome/, "chrome"], [/^Firefox/, "firefox"], [/^Edge/, "edge"], [/^Opera/, "opera"]]);
+  return h("div.devlogo", {"aria-hidden": "true"}, on || by ? mark(on || by, "devmain") : glyph("away"), on && by ? mark(by, "devby") : null);
+}
+async function setConnected({act, again}) {
+  const l = (await api("devices")).sort((a, b) => !!b.playing - !!a.playing || b.used - a.used), people = [...new Set(l.map(x => x.who))].sort();
+  if (!people.includes(devFind.who)) devFind.who = "";
+  const rename = x => { const t = h("input", {value: x.own, maxlength: 40, placeholder: x.kind, "aria-label": "Name"}), said = h("p.sub", {"aria-live": "polite"}, "For example, Living room TV. Leave it empty for the usual name.");
+    const box = h("dialog.ask", {"aria-label": "Rename"}, h("form", {onsubmit: async e => { e.preventDefault(); try { await api(`devices/${x.id}/name`, {name: t.value}); box.close(); toast("Saved."); again(); } catch (er) { said.textContent = er.message; } }},
+      h("h2", {}, "Rename " + x.name), t, said, h("div.acts", {}, h("button.main", {type: "submit"}, "Save"), h("button.quiet", {type: "button", onclick: () => box.close()}, "Cancel"))));
+    box.addEventListener("close", () => box.remove()); document.body.append(box); box.showModal(); t.select(); };
+  const row = x => h("li.dev", {}, devLogo(x), h("div.devtext", {}, h("b", {}, x.name), x.this ? h("span.sub", {}, "  · This one") : null,
+      h("div.sub", {}, [x.who, x.own ? x.kind : null, x.outside ? "Away from home" : "At home"].filter(Boolean).join(" · ")),
+      x.playing ? h("div.good", {}, "Watching now: " + x.playing) : h("div.sub", {}, `Last used ${ago(x.used)}` + (x.watched ? `, watched ${x.watched}` : "")),
+      x.created ? h("div.sub", {}, "Signed in " + new Date(x.created * 1000).toLocaleDateString([], {day: "numeric", month: "long", year: "numeric"})) : null),
+    h("div.acts", {}, h("button.quiet", {type: "button", "aria-label": "Rename " + x.name, onclick: () => rename(x)}, "Rename"), x.this ? null : sure("Sign out", "Press again to sign it out", () => act(`devices/${x.id}/remove`, {}, x.name + " was signed out."))));
+  const list = h("ul.lines"), draw = () => { const t = devFind.text.trim().toLowerCase(), now = l.filter(x => (!devFind.who || x.who === devFind.who) && (!t || [x.name, x.kind, x.who, x.watched, x.playing].join(" ").toLowerCase().includes(t)));
+    list.replaceChildren(...(now.length ? now.map(row) : [h("li", {}, h("span.mut", {}, "No device matches that."))])); };
+  const find = h("input", {type: "search", placeholder: "Search devices", "aria-label": "Search devices", value: devFind.text, oninput: () => { devFind.text = find.value; draw(); }});
+  const who = h("select", {"aria-label": "Whose devices", onchange: () => { devFind.who = who.value; draw(); }}, h("option", {value: ""}, "Everyone"), people.map(p => h("option", {value: p, selected: p === devFind.who}, p)));
+  draw();
+  return [h("h2", {}, "Connected Devices"), h("p.mut", {}, `${plural(l.length, "device")} signed in to this server. Give them names you'll know, and sign out anything you don't recognise.`),
+    l.length > 5 || people.length > 1 ? h("div.devfind", {}, find, people.length > 1 ? who : null) : null, list];
 }
 async function setPeople({act, again, opened}) {
-  const [d, dev, px] = await Promise.all([api("people"), api("devices"), api("settings/plex").catch(() => null)]);
+  const [d, px] = await Promise.all([api("people"), api("settings/plex").catch(() => null)]);
   const links = px?.links || [], who = px?.people;
   const plexPick = (username, label) => { if (!who) return null; const cur = links.find(l => l.username === username)?.plex ?? null;
     const s = h("select", {"aria-label": "Plex user for " + label}, h("option", {value: ""}, "Not linked"), who.map(p => h("option", {value: p.id, selected: p.id === cur}, p.name)));
@@ -2313,7 +2867,7 @@ async function setPeople({act, again, opened}) {
     lim.onchange = async () => { try { await api(where + "/sport-folder", {gb: +lim.value}); toast("Saved."); again(p.username); } catch (e) { toast(e.message); } };
     const sf = h("div.panel", {}, h("b", {}, "Sports folder"), h("p.sub", {}, folderText(p.sport) + (p.sport.booked ? `, ${gb(p.sport.booked)} booked` : "")), folderBar(p.sport), field("Size", lim), p.role === "admin" || p.record ? null : h("p.sub", {}, "They can't record yet: tick Record Live TV."));
     const profs = links.filter(l => l.username.toLowerCase().startsWith(p.username.toLowerCase() + "~"));
-    return h("details.person", {open: p.username === opened}, h("summary", {}, h("b", {}, p.username), h("span.sub", {}, [p.role === "admin" ? "Admin" : "Viewer", self ? "you" : null, p.role === "admin" ? "everything" : access(p), p.profiles.length ? plural(p.profiles.length, "profile") : null, p.twostep ? "two-step sign-in" : null].filter(Boolean).join(" · "))),
+    return h("details.person", {open: p.username === opened}, h("summary", {}, h("b", {}, p.username), h("span.sub", {}, [links.some(l => l.asked && (l.username.toLowerCase() === p.username.toLowerCase() || l.username.toLowerCase().startsWith(p.username.toLowerCase() + "~"))) ? "Wants their Plex history" : null, p.role === "admin" ? "Admin" : "Viewer", self ? "you" : null, p.role === "admin" ? "everything" : access(p), p.profiles.length ? plural(p.profiles.length, "profile") : null, p.twostep ? "two-step sign-in" : null].filter(Boolean).join(" · "))),
       h("div.cols", {}, h("div", {}, kinds),
         h("div", {}, sf, who ? h("div.panel", {}, h("b", {}, "Watch history from Plex"), h("p.sub", {}, "Linked people catch up with Plex every night. Linking brings it over straight away."), plexPick(p.username, p.username), profs.map(l => plexPick(l.username, "Profile: " + l.label.split(" › ")[1]))) :
             p.profiles.length ? h("p.sub", {}, "Profiles: " + p.profiles.join(", ")) : null,
@@ -2325,7 +2879,7 @@ async function setPeople({act, again, opened}) {
   pending(d.invites);
   return [h("h2", {}, "Accounts"), h("p.mut", {}, "Open someone to choose what they can watch, which Plex user's history they follow, or to set a new password."), d.people.map(person),
     h("h2", {}, "Invite someone"), h("p.mut", {}, "Makes a link that works once. They choose their own username and password."), inviteBox({}, async () => pending((await api("people")).invites)), waiting,
-    h("h2", {}, "Signed-in devices"), h("p.mut", {}, "Everyone's phones, browsers and TVs."), h("ul.lines", {}, dev.map(x => h("li", {}, h("div", {}, h("b", {}, x.name), h("div.sub", {}, `${x.who || x.user}, last used ${ago(x.used)}`)), x.this ? h("span.mut", {}, "This one") : sure("Sign out", "Press again to sign it out", () => act(`devices/${x.id}/remove`, {}, x.name + " was signed out.")))))];
+    plexSettings(px, again)];
 }
 function inviteBox({name, plex}, done) {       // a form that makes an invite link, and shows it once
   const note = h("input", {maxlength: 60, placeholder: "For example, Mum", value: name || ""}), [els, read] = accessFields({libs: ["movies", "tv"], live: false, record: false, streams: 1}), result = h("div", {"aria-live": "polite"});
@@ -2336,19 +2890,19 @@ function inviteBox({name, plex}, done) {       // a form that makes an invite li
     note.value = name || ""; await done?.();
   }), result];
 }
-async function setPlex({again}) {
-  const d = await api("settings/plex"), intro = "Plex isn't changed. For each film or episode the newer of the two wins, so nothing watched here is undone.";
-  if (!d.people) return [h("h2", {}, "Import from Plex"), h("p.mut", {}, intro), h("p.empty", {}, "Plex's data isn't connected to Tellynest.")];
+function plexSettings(d, again) {
+  if (!d?.people) return [];
+  const intro = "Plex isn't changed. For each film or episode the newer of the two wins, so nothing watched here is undone.";
   const on = h("input", {type: "checkbox"}); on.checked = d.sync;
   on.onchange = async () => { try { await api("settings", {plex_sync: on.checked}); toast(on.checked ? "It'll catch up every night at 4 am." : "Nightly catching up is off."); } catch (e) { on.checked = !on.checked; toast(e.message); } };
   const now = h("button", {onclick: async () => { now.disabled = true; now.textContent = "Working…"; try { const r = await api("settings/plex/sync", {}); toast(r.people ? `${plural(r.people, "account")} caught up, ${plural(r.changed, "change")}.` : "Nobody is linked to Plex yet."); } catch (e) { toast(e.message); } again(); }}, "Catch up now");
   const linked = id => d.links.filter(l => l.plex === id);
-  return [h("h2", {}, "Every night"), h("p.mut", {}, "Each account or profile can follow one Plex user. What they watch in Plex is marked as watched here too. " + intro),
-    h("label.tick", {}, on, "Catch up every night at 4 am"), h("div.acts", {}, now, h("a.quietlink", {href: "#/settings/users"}, "Choose who follows whom in Users & sharing")),
-    h("h2", {}, "People in Plex"), d.people.length ? null : h("p.empty", {}, "Nobody in Plex has watched anything that's in your library."), d.people.map(p => {
+  return [h("h2", {}, "Watch history from Plex"), h("p.mut", {}, "Open an account above to choose which Plex user it follows. Everyone can switch the nightly part off for themselves, in their own account. " + intro),
+    h("label.tick", {}, on, "Catch up every night at 4 am"), h("div.acts", {}, now),
+    h("h3", {}, "People in Plex"), d.people.length ? null : h("p.empty", {}, "Nobody in Plex has watched anything that's in your library."), d.people.map(p => {
       const l = linked(p.id);
-      return h("details.person", {}, h("summary", {}, h("b", {}, p.name), h("span.sub", {}, [`${p.watched.toLocaleString()} watched, ${p.part.toLocaleString()} part way`, l.length ? "followed by " + l.map(x => x.label).join(", ") : "not followed", d.invited.includes(p.id) ? "invite waiting" : null].filter(Boolean).join(" · "))),
-        h("h3", {}, "They have an account here"), h("p.mut", {}, "Link them in ", h("a.link", {href: "#/settings/users"}, "Users & sharing"), ". Their history comes over straight away, then every night."),
+      return h("details.person", {}, h("summary", {}, h("b", {}, p.name), h("span.sub", {}, [`${p.watched.toLocaleString()} watched, ${p.part.toLocaleString()} part way`, l.length ? "followed by " + l.map(x => x.label + (x.off ? " (not nightly)" : "")).join(", ") : "not followed", d.invited.includes(p.id) ? "invite waiting" : null].filter(Boolean).join(" · "))),
+        h("h3", {}, "They have an account here"), h("p.mut", {}, "Open their account at the top of this page and choose this Plex user. Their history comes over straight away, then every night."),
         h("h3", {}, "They're new"), h("p.mut", {}, "Their history comes over when they use the link, then every night."), inviteBox({name: p.name, plex: p.id}));
     }), h("p.sub", {}, `From Plex, ${day(d.made)} ${hm(d.made)}.`)];
 }
@@ -2358,6 +2912,8 @@ async function setActivity() {
   for (const r of d.plays) { const k = day(r.last); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
   const how = r => r.live ? "Live TV" : r.mode === "copy" ? "Direct play" : r.mode ? `Converted${r.height ? ", " + r.height + "p" : ""}` : "";
   const mins = s => s < 3600 ? Math.max(1, Math.round(s / 60)) + " min" : (s / 3600).toFixed(1).replace(/\.0$/, "") + " h";
+  const days = [...groups], played = l => h("ul.lines", {}, l.map(r => h("li", {}, h("div", {}, h("b", {}, r.title_id ? h("a", {href: `#/title/${r.title_id}`}, r.what) : r.what),
+      h("div.sub", {}, [r.who, r.device, how(r), `${hm(r.at)}${r.last - r.at > 120 ? "–" + hm(r.last) : ""}`].filter(Boolean).join(" · "))))));
   return [h("h2", {}, "Watching now"),
     d.now.length ? h("ul.lines", {}, d.now.map(x => h("li", {}, h("div", {}, h("b", {}, x.what), h("div.sub", {}, `${x.user} · ${x.live ? "Live TV" : x.mode === "copy" ? "Direct play" : "Converted " + x.height + "p"} · since ${hm(x.began)}`))))) : h("p.mut", {}, "Nobody is watching right now."),
     h("h2", {}, "The last 30 days"),
@@ -2365,26 +2921,33 @@ async function setActivity() {
     ...(d.deleted?.length ? [h("h2", {}, "Deleted recordings"), h("p.mut", {}, "Recordings the clean-up removed (Settings > Live TV & DVR), kept on this list for 90 days."),
       h("ul.lines", {}, d.deleted.map(r => h("li", {}, h("div", {}, h("b", {}, r.title), h("div.sub", {}, [r.chname, "recorded " + day(r.recorded), gb(r.size), "booked by " + r.who, "deleted " + day(r.at) + " " + hm(r.at), r.why].join(" · "))))))] : []),
     h("h2", {}, "History"), h("p.mut", {}, "Each time something was played, kept for 90 days."),
-    ...[...groups].map(([k, l]) => [h("h3.dayhead", {}, k), h("ul.lines", {}, l.map(r => h("li", {}, h("div", {}, h("b", {}, r.title_id ? h("a", {href: `#/title/${r.title_id}`}, r.what) : r.what),
-      h("div.sub", {}, [r.who, r.device, how(r), `${hm(r.at)}${r.last - r.at > 120 ? "–" + hm(r.last) : ""}`].filter(Boolean).join(" · "))))))])];
+    groups.size ? [h("h3.dayhead", {}, days[0][0]), played(days[0][1])] : null,          // the latest day, and the rest folded away (0.70.3)
+    days.slice(1).map(([k, l]) => h("details.person", {}, h("summary", {}, h("b", {}, k), h("span.sub", {}, `${l.length} played`)), played(l)))];
 }
 
 // what's missing or doubled up, found from the files themselves
-async function setHealth() {
-  const d = await api("settings/health"), shows = new Map();
-  for (const g of d.gaps) { if (!shows.has(g.id)) shows.set(g.id, {title: g.title, seasons: []}); shows.get(g.id).seasons.push(g); }
+// Library health: on the Reports page since 0.70.1. Read once per visit, so the page refreshing itself doesn't read it again
+let HEALTH = null;
+function healthParts() {
   const eps = l => l.length > 12 ? l.slice(0, 12).join(", ") + "…" : l.join(", ");
-  return [h("h2", {}, "Missing episodes"), h("p.mut", {}, "Episodes missing between ones you have. New episodes still to come aren't counted."),
-    shows.size ? h("ul.lines", {}, [...shows].map(([id, x]) => h("li", {}, h("div", {}, h("b", {}, h("a", {href: `#/title/${id}`}, x.title)),
-      h("div.sub", {}, x.seasons.map(g => `Season ${g.season}: episode${g.count > 1 ? "s" : ""} ${eps(g.missing)}`).join(" · ")))))) : h("p.mut", {}, "No gaps found."),
-    h("h2", {}, "More than one copy"), h("p.mut", {}, "The same film or episode twice in one library. A 4K copy in its own library isn't counted."),
-    d.dupes.length ? h("ul.lines", {}, d.dupes.map(x => h("li", {}, h("div", {}, h("b", {}, h("a", {href: `#/title/${x.id}`}, x.title + (x.ep ? ` S${x.season} E${x.ep}` : ""))),
-      ...x.files.map(f => h("div.sub", {}, `${f.path} · ${gb(f.size)}`)))))) : h("p.mut", {}, "No copies found."),
-    h("h2", {}, "No poster"), d.nopic.length ? h("ul.lines", {}, d.nopic.map(t => h("li", {}, h("a", {href: `#/title/${t.id}`}, t.title + (t.year ? ` (${t.year})` : ""))))) : h("p.mut", {}, "Every title has a poster.")];
+  const parts = {
+    gaps: ["Missing episodes", "Episodes missing between ones you have. New episodes still to come aren't counted.", d => { const shows = new Map();
+      for (const g of d.gaps) { if (!shows.has(g.id)) shows.set(g.id, {title: g.title, seasons: []}); shows.get(g.id).seasons.push(g); }
+      return [shows.size ? plural(shows.size, "show") : "None", [...shows].map(([id, x]) => h("li", {}, h("div", {}, h("b", {}, h("a", {href: `#/title/${id}`}, x.title)),
+        h("div.sub", {}, x.seasons.map(g => `Season ${g.season}: episode${g.count > 1 ? "s" : ""} ${eps(g.missing)}`).join(" · ")))))]; }],
+    dupes: ["More than one copy", "The same film or episode twice in one library. A 4K copy in its own library isn't counted.", d => [d.dupes.length ? d.dupes.length.toLocaleString() + " found" : "None",
+      d.dupes.map(x => h("li", {}, h("div", {}, h("b", {}, h("a", {href: `#/title/${x.id}`}, x.title + (x.ep ? ` S${x.season} E${x.ep}` : ""))), ...x.files.map(f => h("div.sub", {}, `${f.path} · ${gb(f.size)}`)))))]],
+    nopic: ["No poster", "Titles that show a plain tile instead of a picture.", d => [d.nopic.length ? plural(d.nopic.length, "title") : "None", d.nopic.map(t => h("li", {}, h("a", {href: `#/title/${t.id}`}, t.title + (t.year ? ` (${t.year})` : ""))))]]};
+  const H = HEALTH, boxes = Object.entries(parts).map(([k, [name, about, make]]) => {
+    const said = h("span.sub", {}, "Looking…"), body = h("div.sportset", {}, h("p.mut", {}, about)), box = h("details.person", {open: !!H.open[k], ontoggle: () => { H.open[k] = box.open; }}, h("summary", {}, h("b", {}, name), said), body);
+    H.read.then(d => { const [n, rows] = make(d); said.textContent = n; if (rows.length) body.append(h("ul.lines", {}, rows)); }, e => { said.textContent = "Couldn't look"; body.append(h("p.mut", {}, e.message)); });
+    return box; });
+  return [h("h2", {}, "Library health"), h("p.mut", {}, "Things Tellynest noticed by itself. Press one to see the list."), boxes];
 }
 
-async function setReports({act, again}) {
-  const d = await api("settings/reports");
+async function setReports({act, again, quiet}) {
+  if (!quiet || !HEALTH) HEALTH = {open: HEALTH?.open || {}, read: api("settings/health")};
+  const [d, subs] = await Promise.all([api("settings/reports"), api("settings/bazarr").catch(() => null)]);
   const reply = g => { const t = h("textarea", {rows: 3, maxlength: 300, "aria-label": "Reply"}, "We had a look and couldn't find a problem.");
     const box = h("dialog.ask", {"aria-label": "Dismiss"}, h("h2", {}, "Dismiss"), h("div.sub", {}, `${g.title}. This goes to ${g.people.map(p => p.who).join(", ")}.`), t,
       h("div.acts", {}, h("button.main", {onclick: () => { box.close(); act(`reports/${g.id}/act`, {what: "dismiss", reply: t.value}, "Dismissed."); }}, "Dismiss and send"), h("button.quiet", {onclick: () => box.close()}, "Cancel")));
@@ -2405,18 +2968,47 @@ async function setReports({act, again}) {
     h("p.mut", {}, "Find a new copy removes the file through Radarr or Sonarr (it stays in their recycle bin for 7 days), blocks the release it came from and searches for another. Search again keeps the file and only searches. Whoever reported it is told in their bell."),
     d.open.length ? h("ul.lines.gap", {}, d.open.map(item)) : h("p.mut", {}, "Nothing reported."),
     h("h2", {}, "Finished"), d.done.length ? h("ul.lines", {}, d.done.map(r => h("li", {}, h("div", {}, h("b", {}, r.title),
-      h("div.sub", {}, `${r.who || r.username}: ${r.reason} · ${r.state === "fixed" ? "Fixed" : "Dismissed" + (r.reply ? ` ("${r.reply}")` : "")} · ${ago(r.updated)}`))))) : h("p.mut", {}, "None in the last 90 days.")];
+      h("div.sub", {}, `${r.who || r.username}: ${r.reason} · ${r.state === "fixed" ? "Fixed" : "Dismissed" + (r.reply ? ` ("${r.reply}")` : "")} · ${ago(r.updated)}`))))) : h("p.mut", {}, "None in the last 90 days."),
+    subs ? subtitleParts(subs) : null, healthParts()];
 }
 
+// 0.69: Bazarr: what it's still looking for and what people asked for. On the Reports page since 0.70.1
+function subtitleParts(d) {
+  const m = d.missing, out = [];
+  if (d.on) {
+    const row = (n, k) => h("li", {}, h("div", {}, n), k ? h("span.sub", {}, plural(k, "episode")) : null), more = m && h("details.person", {}, h("summary", {}, h("b", {}, "All of them"), h("span.sub", {}, plural(m.shows.length, "show") + (m.films.length ? `, ${plural(m.films.length, "film")}` : ""))), h("ul.lines", {}, m.shows.map(([n, k]) => row(n, k)), m.films.map(n => row(n))));
+    out.push(h("h2", {}, "Missing subtitles"), !m ? h("p.mut", {}, "Bazarr is being asked. Look again in a few minutes.") : !m.episodes && !m.films.length ? h("p.mut", {}, "Nothing. Everything Bazarr looks after has subtitles.")
+      : [h("p", {}, [m.episodes ? plural(m.episodes, "episode") : null, m.films.length ? plural(m.films.length, "film") : null].filter(Boolean).join(" and ") + " have none yet."), h("p.mut", {}, `Bazarr keeps looking by itself. Checked ${ago(m.made)}.`), m.shows.length + m.films.length > 5 ? [h("ul.lines", {}, m.shows.slice(0, 5).map(([n, k]) => row(n, k))), more] : h("ul.lines", {}, m.shows.map(([n, k]) => row(n, k)), m.films.map(n => row(n)))]);
+    out.push(h("h2", {}, "Subtitles people asked for"), h("p.mut", {}, "In the player: Find subtitles when there are none, and Subtitles wrong? when there are. Kids' profiles don't have these."),
+      d.jobs.length ? h("ul.lines", {}, d.jobs.map(j => h("li", {}, h("div", {}, h("b", {}, j.title), h("div.sub", {}, `${j.who}: ${j.what}  ·  ${ago(j.at)}`), h("div.sub", {}, j.state === "queued" || j.state === "claimed" ? "Being done now" : j.note))))) : h("p.mut", {}, "Nothing yet."));
+  }
+  else if (d.host) out.push(h("h2", {}, "Missing subtitles"), h("p.mut", {}, "This server's own job looks after Bazarr here, and it isn't running at the moment."));
+  return out;
+}
+
+// its address and key, on servers without a job of their own: on the Radarr & Sonarr page
+async function bazarrPart(again) {
+  const d = await api("settings/bazarr"); if (d.host) return [];
+  const rows = Object.entries(d.links).map(([k, a]) => {
+    const url = h("input", {value: a.url, placeholder: "http://192.168.1.20:6767", autocomplete: "off", spellcheck: "false", "aria-label": a.name + " address"}), key = h("input", {type: "password", autocomplete: "off", placeholder: a.key ? "Kept (leave empty to keep it)" : "API key", "aria-label": a.name + " API key"}), said = h("span.sub", {"aria-live": "polite"});
+    const test = h("button", {type: "button", onclick: async () => { said.textContent = "Trying…"; test.disabled = true;
+      try { const r = await api("settings/bazarr/test", {kind: k, url: url.value.trim(), key: key.value.trim()}); said.textContent = (r.ok ? "✓ " : "✗ ") + r.said; } catch (e) { said.textContent = "✗ " + e.message; } test.disabled = false; }}, "Test");
+    return {k, url, key, box: h("div.arrrow", {}, h("b", {}, a.name), field("Address", url), field("API key", key), h("div.acts", {}, test, said))}; });
+  return [h("h2", {}, "Bazarr"), h("p.mut", {}, "Optional. With Bazarr connected, people can find subtitles and fix bad ones from the player. Its API key is in Bazarr under Settings > General. Leave the 4K one empty if you don't have a second Bazarr."),
+    form(rows.map(r => r.box), "Save", async () => { await api("settings/bazarr", {change: Object.fromEntries(rows.map(r => [r.k, {url: r.url.value.trim(), key: r.key.value.trim()}]))}); toast("Saved."); again(); })];
+}
+let olderBackups = false;            // stays open after deleting one of them
 async function setBackups({act, again}) {
   const d = await api("settings"), b = d.backup, pick = (l, v) => h("select", {}, l.map(([k, n]) => h("option", {value: k, selected: k === v}, n))), KIND = {auto: "Nightly", manual: "Made by you", "before-restore": "Made before a restore"};
   const on = h("input", {type: "checkbox"}), hour = pick([...Array(24).keys()].map(i => [i, String(i).padStart(2, "0") + ":00"]), b.hour), keep = pick([[7, "7 days"], [14, "14 days"], [30, "30 days"]], b.keep); on.checked = b.on;
   const done = async () => { toast("Backup restored."); await load(); route(); }, chosen = h("div"), file = h("input", {type: "file", accept: ".gz", "aria-label": "Choose a backup file", onchange: () => { const x = file.files[0]; chosen.replaceChildren(...(x ? [sure("Restore this file", "Press again to replace what's here", async () => {
     try { const r = await fetch("/api/backups/upload", {method: "POST", headers: {"Content-Type": "application/gzip"}, body: x}), j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : "That didn't work."); await done(); } catch (e) { toast(e.message); } })] : [])); }});
+  const row = x => h("li", {}, h("div", {}, h("b", {}, `${day(x.made)} ${hm(x.made)}`), h("div.sub", {}, `${KIND[x.kind]}, ${small(x.size)}`)), h("div.acts", {}, h("a.quietlink", {href: "/api/backups/" + x.name, download: ""}, "Download"),
+      sure("Restore", "Press again to replace what's here", async () => { try { await api(`backups/${x.name}/restore`, {}); await done(); } catch (e) { toast(e.message); } }), sure("Delete", "Press again to delete", () => act(`backups/${x.name}/delete`, {}, "Deleted."))));
+  const older = d.backups.length > 1 ? h("details.person", {open: olderBackups, ontoggle: () => { olderBackups = older.open; }}, h("summary", {}, h("b", {}, "Earlier backups"), h("span.sub", {}, plural(d.backups.length - 1, "backup"))), h("ul.lines", {}, d.backups.slice(1).map(row))) : null;
   return [h("h2", {}, "Backups"), h("p.mut", {}, "Saves accounts, saved places, favourites, series to record and these settings. Films, shows and recordings aren't included."),
     h("button.main", {onclick: () => act("backups", {}, "Backed up.")}, "Back up now"),
-    d.backups.length ? h("ul.lines.gap", {}, d.backups.map(x => h("li", {}, h("div", {}, h("b", {}, `${day(x.made)} ${hm(x.made)}`), h("div.sub", {}, `${KIND[x.kind]}, ${small(x.size)}`)), h("div.acts", {}, h("a.quietlink", {href: "/api/backups/" + x.name, download: ""}, "Download"),
-      sure("Restore", "Press again to replace what's here", async () => { try { await api(`backups/${x.name}/restore`, {}); await done(); } catch (e) { toast(e.message); } }), sure("Delete", "Press again to delete", () => act(`backups/${x.name}/delete`, {}, "Deleted.")))))) : h("p.mut", {}, "No backups yet."),
+    d.backups.length ? [h("ul.lines.gap", {}, row(d.backups[0])), older] : h("p.mut", {}, "No backups yet."),
     h("h2", {}, "Every night"), form([h("label.tick", {}, on, "Back up every night"), field("At", hour), field("Keep them for", keep)], "Save", async () => { await api("settings", {backup: {on: on.checked, hour: +hour.value, keep: +keep.value}}); toast("Saved."); again(); }),
     h("h2", {}, "Restore from a file"), h("p.mut", {}, "Use a backup you downloaded earlier. Your own account stays as it is now, and a backup is made first."), h("div.copy", {}, file), chosen];
 }
@@ -2437,8 +3029,8 @@ function route() {
   else if (a === "discover") b ? discoverPage(decodeURIComponent(b)) : discoverHome();
   else if (a === "calendar") calendarPage();
   else if (a === "sports") sportsPage();
-  else if (a === "night") nightPage(b);
-  else if (a === "soon") soonPage(b); else if (a === "person" && b) personPage(b);
+  else if (a === "night") nightPage(b); else if (a === "trip") tripPage(b);
+  else if (a === "soon") soonPage(b); else if (a === "person" && b) personPage(b, c, d);
   else if (a === "search" && b) search(decodeURIComponent(b)); else home();
 }
 addEventListener("hashchange", () => { if (location.hash.startsWith("#/invite/")) return invitePage(location.hash.slice(9)); route(); scrollTo(0, 0); });

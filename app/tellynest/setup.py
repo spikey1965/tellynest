@@ -60,6 +60,7 @@ def make_admin(code, username, password):
         c.execute("INSERT INTO users(username, salt, hash, iterations, role, created, audio, subs, sublang) VALUES(?,?,?,?,'admin',?,?,?,?)",
                   (username, salt, h, n, now, a["lang"], a["subs"], a["sublang"]))
         c.execute("DELETE FROM login_fail WHERE ip='setup'")
+    settings.save({"checklist": {"on": 1, "skip": []}})
     _forget()
     return auth.new_session(username, "Setup")
 

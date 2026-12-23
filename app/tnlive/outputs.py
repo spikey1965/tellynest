@@ -5,7 +5,7 @@ import zlib
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape, quoteattr
 
-from . import config, db
+from . import config, db, events
 
 
 def fmt_number(n):
@@ -131,10 +131,16 @@ def xmltv(profile_id, now=None, base=""):
                 block = 7200
                 t = since - since % block
                 parts = []
-                title = live_title(c, ch) or ch["name"]
+                ev = events.read(live_title(c, ch, True), ch["name"], now)
+                title = ev["title"] if ev else ch["name"]
+                sub = f"<sub-title>{escape(ev['sub'])}</sub-title>" if ev and ev["sub"] else ""
+                if ev and ev["start"]:                   # 0.64: the name gives its time, so it goes in the guide at that time
+                    parts.append(f'<programme start="{_t(ev["start"])}" stop="{_t(ev["stop"])}" channel="{guide_id(ch)}">'
+                                 f'<title>{escape(title)}</title>{sub}</programme>\n')
+                    t = until
                 while t < until:
                     parts.append(f'<programme start="{_t(t)}" stop="{_t(t + block)}" channel="{guide_id(ch)}">'
-                                 f'<title>{escape(title)}</title></programme>\n')
+                                 f'<title>{escape(title)}</title>{sub}</programme>\n')
                     t += block
                 yield "".join(parts)
         yield "</tv>\n"
@@ -148,7 +154,7 @@ def _plain(name):
     return re.sub(r"[^a-z0-9]", "", s)
 
 
-def live_title(c, ch):
+def live_title(c, ch, times=False):
     """For event channels with no guide: the event in the top stream's name, which the provider renames as
     events change ("DAZN UK 05: Bayern vs. Nurnberg (12.11 12:30PM ET)" -> "Bayern vs. Nurnberg (12.11 12:30PM ET)").
     None when the stream name says nothing beyond the channel's own name."""
@@ -168,7 +174,8 @@ def live_title(c, ch):
         head, rest = name.split(":", 1)
         if own and head.strip().lower().startswith(own.lower()):
             name = rest
-    name = re.sub(r"\s*start:\s*\S+ \S+ \S+ \S+\s*stop:\s*\S+ \S+ \S+ \S+\s*$", "", name)  # "start:2026 12 07 02:55:00 stop:..."
+    if not times:
+        name = re.sub(r"\s*start:\s*\S+ \S+ \S+ \S+\s*stop:\s*\S+ \S+ \S+ \S+\s*$", "", name)  # "start:2026 12 07 02:55:00 stop:..."
     name = name.strip(" :|-\u2013")
     name = re.sub(r"\s*\(2098 12 31 [\d:]+\)$", "", name).strip(" :|-\u2013")   # "(2098 12 31 ...)" = an empty slot
     if re.fullmatch(r"(?i)(\d+\.\s*)?(no (scheduled )?event|offline)", name):

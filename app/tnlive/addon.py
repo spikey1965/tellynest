@@ -11,6 +11,7 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -51,6 +52,30 @@ def profile_id(c):
                                          VALUES('Tellynest','generic',?,?,1,1)""", (secrets.token_urlsafe(16), secrets.token_hex(4))).lastrowid
     c.execute("INSERT INTO settings(key,value) VALUES('tellynest_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(pid),))
     return pid
+
+
+def lineups(c, every=False):
+    """0.65: the lists people can switch between, Tellynest's own first: [{id, name, main, on, channels}]. One that is empty, switched off
+    or the same as an earlier one isn't offered; every=True (the settings page) leaves out only the empty ones."""
+    main = profile_id(c)
+    r = c.execute("SELECT value FROM settings WHERE key='lineups_off'").fetchone()
+    off = {int(x) for x in re.findall(r"\d+", r["value"])} - {main} if r else set()
+    out, seen = [], []
+    for p in c.execute("SELECT * FROM profiles ORDER BY id=? DESC, id", (main,)).fetchall():
+        ids = {x["id"] for x in outputs.channels_for(c, p)}
+        if p["id"] != main and (not ids or not every and (p["id"] in off or ids in seen)):
+            continue
+        seen.append(ids)
+        out.append({"id": p["id"], "name": p["name"], "main": p["id"] == main, "on": p["id"] not in off, "channels": len(ids)})
+    return out
+
+
+def other_lists():
+    """[(id, name, channel list text, guide bytes)] for every list but the main one, for live.refresh()"""
+    with db.conn() as c:
+        got = [(x, dict(c.execute("SELECT * FROM profiles WHERE id=?", (x["id"],)).fetchone())) for x in lineups(c)]
+        text = {x["id"]: outputs.m3u(p, outputs.channels_for(c, p), "http://127.0.0.1") for x, p in got if not x["main"]}
+    return [(x["id"], x["name"], text.get(x["id"]), None if x["main"] else "".join(outputs.xmltv(x["id"])).encode()) for x, _ in got]
 
 
 def has_sources():
@@ -136,6 +161,8 @@ async def start():
         log.warning("live TV tuner didn't start: %s", str(e)[:200])
         return False
     state["why"] = ""
+    from . import importer
+    await asyncio.to_thread(importer.tidy, True)                # an upload left behind by a restart
     await asyncio.to_thread(db.load_config)
     with db.conn() as c:
         profile_id(c)
@@ -193,12 +220,32 @@ def _visible(pid, cid):
             if c.execute("SELECT 1 FROM channels ch WHERE ch.id=? AND EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)", (cid,)).fetchone():
                 return True
     with db.conn() as c:
-        p = c.execute("SELECT * FROM profiles WHERE id=?", (pid,)).fetchone()
-        q = """SELECT 1 FROM channels ch WHERE ch.id=:c AND ch.enabled=1
-               AND ch.id NOT IN (SELECT channel_id FROM profile_hidden WHERE profile_id=:p)"""
-        if not p["all_groups"]:
-            q += " AND ch.group_title IN (SELECT group_title FROM profile_groups WHERE profile_id=:p)"
-        return c.execute(q, {"c": cid, "p": pid}).fetchone() is not None
+        if _in(c, pid, cid):
+            return True
+        return any(_in(c, x["id"], cid) for x in lineups(c) if not x["main"])
+
+
+def _in(c, pid, cid):
+    p = c.execute("SELECT * FROM profiles WHERE id=?", (pid,)).fetchone()
+    q = """SELECT 1 FROM channels ch WHERE ch.id=:c AND ch.enabled=1
+           AND ch.id NOT IN (SELECT channel_id FROM profile_hidden WHERE profile_id=:p)"""
+    if not p["all_groups"]:
+        q += " AND ch.group_title IN (SELECT group_title FROM profile_groups WHERE profile_id=:p)"
+    return c.execute(q, {"c": cid, "p": pid}).fetchone() is not None
+
+
+class _Channel(StreamingResponse):
+    """A viewer who goes while a piece is being sent leaves feed() paused, and its own clean-up then waits for the garbage collector.
+    Leaving here gives the provider's connection back straight away (leaving twice does no harm)."""
+    def __init__(self, s, q):
+        super().__init__(manager.feed(s, q), media_type="video/mp2t", headers={"Cache-Control": "no-store"})
+        self.viewer = (s, q)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            manager.leave(*self.viewer)
 
 
 @router.get("/s/{key}/{cid:int}.ts")
@@ -213,4 +260,4 @@ async def out_stream(request: Request, key: str, cid: int):
         s, q = await manager.join(cid, "Tellynest", v, p["audio_lang"] if v else "")
     except NoStream as e:
         return PlainTextResponse(f"Channel unavailable: {scrub(str(e))}", status_code=503)
-    return StreamingResponse(manager.feed(s, q), media_type="video/mp2t", headers={"Cache-Control": "no-store"})
+    return _Channel(s, q)

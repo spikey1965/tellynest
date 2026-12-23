@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS requests(key TEXT PRIMARY KEY, kind TEXT NOT NULL, tm
   username TEXT NOT NULL COLLATE NOCASE, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
 -- taken out of Continue watching by hand, until it's played again
 CREATE TABLE IF NOT EXISTS cont_off(username TEXT NOT NULL COLLATE NOCASE, key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(username, key));
+-- 0.66: subtitles moved earlier or later by hand (seconds; more is later), for one file. stamp: which copy of the subtitles it was for
+CREATE TABLE IF NOT EXISTS sub_shift(path TEXT NOT NULL, sub TEXT NOT NULL, stamp INTEGER NOT NULL, shift REAL NOT NULL, PRIMARY KEY(path, sub));
 CREATE TABLE IF NOT EXISTS progress(
   username TEXT NOT NULL COLLATE NOCASE, key TEXT NOT NULL, season INTEGER NOT NULL DEFAULT 0, ep INTEGER NOT NULL DEFAULT 0,
   pos REAL NOT NULL, dur REAL NOT NULL, done INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL,
@@ -60,6 +62,10 @@ CREATE TABLE IF NOT EXISTS invites(
   streams INTEGER NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS live_channels(
   id INTEGER PRIMARY KEY, ord INTEGER NOT NULL, num TEXT NOT NULL, name TEXT NOT NULL, grp TEXT NOT NULL, logo TEXT NOT NULL);
+-- 0.65: a list per country. live_channels holds every list's channels; live_extra names the ones that aren't in the main list
+CREATE TABLE IF NOT EXISTS live_lists(id INTEGER PRIMARY KEY, ord INTEGER NOT NULL, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS live_list_channels(list INTEGER NOT NULL, channel INTEGER NOT NULL, ord INTEGER NOT NULL, num TEXT NOT NULL, PRIMARY KEY(list, channel));
+CREATE TABLE IF NOT EXISTS live_extra(channel INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS live_prog(
   channel INTEGER NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL, title TEXT NOT NULL, sub TEXT NOT NULL, descr TEXT NOT NULL,
   PRIMARY KEY(channel, start));
@@ -99,6 +105,25 @@ CREATE TABLE IF NOT EXISTS night_votes(night TEXT NOT NULL, username TEXT NOT NU
   PRIMARY KEY(night, username, title_id));
 CREATE TABLE IF NOT EXISTS fixjobs(id INTEGER PRIMARY KEY, path TEXT NOT NULL, root TEXT NOT NULL, key TEXT NOT NULL, season INTEGER, ep INTEGER,
   what TEXT NOT NULL, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+-- 0.69: subtitles people asked for (before: what was there, while it's being done), what a file had first, and the ones turned down for it
+CREATE TABLE IF NOT EXISTS subjobs(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, who TEXT NOT NULL, title TEXT NOT NULL, path TEXT NOT NULL, root TEXT NOT NULL,
+  season INTEGER, what TEXT NOT NULL, sub TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+  changed INTEGER NOT NULL DEFAULT 0, before TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subold(path TEXT PRIMARY KEY, files TEXT NOT NULL, shift TEXT NOT NULL, now TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subtried(path TEXT NOT NULL, mark TEXT NOT NULL, PRIMARY KEY(path, mark));
+-- 0.70: people pages: who made each title here (by TMDB's number for the person), a person's whole list, TheTVDB's numbers for series, and what's waiting to be asked
+CREATE TABLE IF NOT EXISTS credits(key TEXT NOT NULL, pid INTEGER NOT NULL, ord INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE, job TEXT NOT NULL, role TEXT NOT NULL, photo TEXT NOT NULL,
+  PRIMARY KEY(key, pid, job));
+CREATE INDEX IF NOT EXISTS credits_pid ON credits(pid);
+CREATE INDEX IF NOT EXISTS credits_name ON credits(name);
+CREATE TABLE IF NOT EXISTS credited(key TEXT PRIMARY KEY, tmdb INTEGER NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS people(pid INTEGER PRIMARY KEY, data TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tvids(tmdb INTEGER PRIMARY KEY, tvdb INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS pjobs(job TEXT PRIMARY KEY, at INTEGER NOT NULL, tries INTEGER NOT NULL);
+-- 0.70: Pack for a trip: files made to take along (est: bytes it should take, until: when it's deleted)
+CREATE TABLE IF NOT EXISTS packed(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL COLLATE NOCASE, key TEXT NOT NULL, title TEXT NOT NULL, season INTEGER, ep INTEGER, ep_end INTEGER,
+  path TEXT NOT NULL, quality TEXT NOT NULL, langs TEXT NOT NULL, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', est INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0,
+  dur REAL NOT NULL DEFAULT 0, at INTEGER NOT NULL, until INTEGER NOT NULL DEFAULT 0);
 -- a person's own lists of titles, by key so they last through a rescan
 CREATE TABLE IF NOT EXISTS lists(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL, keys TEXT NOT NULL DEFAULT '[]', created INTEGER NOT NULL);
 -- what was played, by whom, on what: for Settings > Activity. One row per sitting, kept 90 days
@@ -114,12 +139,14 @@ USER_COLUMNS = (("libs", "TEXT NOT NULL DEFAULT 'movies,movie4k,tv,tv4k'"), ("li
                 ("streams", "INTEGER NOT NULL DEFAULT 2"), ("record", "INTEGER NOT NULL DEFAULT 0"))
 TWOSTEP = (("totp", "TEXT NOT NULL DEFAULT ''"), ("totp_codes", "TEXT NOT NULL DEFAULT '[]'"), ("totp_step", "INTEGER NOT NULL DEFAULT 0"))   # two-step sign-in from away
 PICTURE = (("picture", "TEXT NOT NULL DEFAULT ''"),)
+AWAY = (("away", "INTEGER NOT NULL DEFAULT 1"),)              # 0.63: may this account be used away from home
 SPORT = (("sport_gb", "INTEGER NOT NULL DEFAULT 100"),)         # 0.58: the size of each account's sports folder in GB, 0 = no limit
 SCREEN = (("st_weekday", "INTEGER"), ("st_weekend", "INTEGER"), ("bed_from", "TEXT NOT NULL DEFAULT ''"), ("bed_to", "TEXT NOT NULL DEFAULT ''"))   # 0.52: minutes a day, bedtime HH:MM          # a small JPEG, as base64 so it fits in a backup
 LANGUAGE_COLUMNS = (("audio", "TEXT NOT NULL DEFAULT 'eng'"), ("subs", "TEXT NOT NULL DEFAULT 'off'"), ("sublang", "TEXT NOT NULL DEFAULT 'eng'"))
 # profiles inside an account: parent is the account it belongs to (none for a real account), maxage the age limit (none = no limit),
 # unrated = also shows titles with no age rating, pin = a salted hash of the 4-digit PIN (on any profile, the account's own too)
-PROFILE_COLUMNS = (("plex", "INTEGER"), ("plex_at", "INTEGER NOT NULL DEFAULT 0"),      # the Plex user whose history it follows, and when it last did
+PROFILE_COLUMNS = (("plex", "INTEGER"), ("plex_at", "INTEGER NOT NULL DEFAULT 0"), ("plex_off", "INTEGER NOT NULL DEFAULT 0"), ("plex_ask", "INTEGER NOT NULL DEFAULT 0"),      # 0.70.2: they don't want the nightly one; when they asked to be linked
+                  # the Plex user whose history it follows, and when it last did
                    ("parent", "TEXT"), ("display", "TEXT NOT NULL DEFAULT ''"), ("maxage", "INTEGER"), ("unrated", "INTEGER NOT NULL DEFAULT 0"), ("pin", "TEXT NOT NULL DEFAULT ''"))
 
 
@@ -147,11 +174,13 @@ def init():
             c.execute("DROP TABLE rec_rules")
             c.execute("ALTER TABLE rec_rules_new RENAME TO rec_rules")
             c.commit()
-        for table, columns in (("users", USER_COLUMNS + LANGUAGE_COLUMNS + PICTURE + PROFILE_COLUMNS + TWOSTEP + SCREEN + SPORT), ("invites", USER_COLUMNS[-1:] + (("plex", "INTEGER"),)),       # whose Plex history comes with it
+        for table, columns in (("users", USER_COLUMNS + LANGUAGE_COLUMNS + PICTURE + PROFILE_COLUMNS + TWOSTEP + SCREEN + SPORT + AWAY), ("invites", USER_COLUMNS[-1:] + (("plex", "INTEGER"),)),       # whose Plex history comes with it
                                ("made", (("tail", "BLOB"), ("tail_at", "REAL NOT NULL DEFAULT 0"), ("credits", "TEXT"), ("tail_seen", "INTEGER NOT NULL DEFAULT 0"))), ("titles", TITLE_COLUMNS),
                                ("sessions", (("name", "TEXT NOT NULL DEFAULT ''"), ("created", "INTEGER NOT NULL DEFAULT 0"),     # a name = a TV
                                              ("device", "TEXT NOT NULL DEFAULT ''"), ("seen", "INTEGER NOT NULL DEFAULT 0"),
-                                             ("home", "TEXT NOT NULL DEFAULT ''"))),           # the account signed in; username is the profile in use
+                                             ("home", "TEXT NOT NULL DEFAULT ''"),             # the account signed in; username is the profile in use
+                                             ("label", "TEXT NOT NULL DEFAULT ''"), ("outside", "INTEGER NOT NULL DEFAULT 0"),       # 0.70.1, Connected Devices: the owner's own name for it, last used away from home
+                                             ("watched", "TEXT NOT NULL DEFAULT ''"), ("watched_at", "INTEGER NOT NULL DEFAULT 0"))),
                                ("recordings", (("sport", "INTEGER NOT NULL DEFAULT 0"), ("kept", "INTEGER NOT NULL DEFAULT 0"), ("warned", "INTEGER NOT NULL DEFAULT 0"),
                                                ("kept_by", "TEXT NOT NULL DEFAULT '[]'"))),   # 0.55, 0.59: who pressed Keep
                                ("live_pics", (("wide", "INTEGER NOT NULL DEFAULT 0"),)),            # 0.60: a big copy, for the top of the Sports page

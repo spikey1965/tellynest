@@ -162,6 +162,7 @@ class Session:
         self.done = False
         self.task = None
         self.linger = None
+        self.waited = False              # closed because nobody came back in time
 
 
 class Manager:
@@ -360,6 +361,7 @@ class Manager:
     def _close_if_idle(self, s):
         s.linger = None
         if not s.clients and s.task and not s.task.done():
+            s.waited = True
             s.task.cancel()
 
     def _send(self, s, chunk):
@@ -591,6 +593,9 @@ class Manager:
                 del self.sessions[s.key]
             base.variant_qs.pop(s.pq, None)
             self.leave(base, s.pq)                   # the channel lingers, then closes, if no one else watches
+            if s.waited and base.linger:             # this one has already waited for someone to come back: not twice
+                base.linger.cancel()
+                self._close_if_idle(base)
             for t in tasks:
                 t.cancel()
             self._reap(s.proc)

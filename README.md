@@ -4,14 +4,24 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 
 > **Not released yet.** This is the code as it runs at home. It works, but there are no ready-made images yet, so the first start builds one, which takes a few minutes. Expect rough edges.
 
-![The TV guide](docs/guide.png)
+![A film's page, with Play, Pack for a trip and Something's wrong](docs/film.jpg)
+
+| | |
+|---|---|
+| ![The TV guide](docs/guide.jpg) **Live TV and guide** | ![Channel numbers, switches and guides](docs/channels.jpg) **Your channels, your way** |
+| ![Record or Record series](docs/record.jpg) **Record one or the series** | ![Choosing teams to follow](docs/teams.jpg) **Follow your local team** |
+| ![Daily limits and a bedtime](docs/screen-time.jpg) **Screen time for children** | ![Yes or No on a film](docs/movie-night.jpg) **Movie night** |
 
 <details><summary>More pictures</summary>
 
-![First-run setup: choosing folders](docs/setup.png)
-![Where to watch: channels tested for a game](docs/where-to-watch.png)
+![Home page](docs/home.jpg)
+![Quick setup or Full setup](docs/setup.jpg)
+![Pack for a trip](docs/pack.jpg)
+![Problems people reported](docs/reports.jpg)
 
 </details>
+
+The films are Blender's free ones, and the channels and family in the pictures are made up.
 
 ## What it does
 
@@ -19,7 +29,12 @@ Your own films, TV shows and live TV in one place, on a browser, a phone or an A
 - **Plays anything.** It sends the file as it is when the device can play it, and converts it on the fly when it can't. An NVIDIA card makes this quick; without one it uses the processor.
 - **4K HDR and surround** on the Apple TV. Phones and browsers get 1080p and stereo, which is what they can play.
 - **Automatic quality** that drops down when the connection is slow, with a choice of 1080p, 720p and 480p.
-- **Live TV and a TV guide** from your own IPTV subscription (Xtream login or M3U playlist, with an XMLTV guide), including a picture-in-the-corner guide. You can record a programme or a whole series. No IPTV? Then live TV simply doesn't show.
+- **Live TV and a TV guide** from an M3U playlist or an Xtream login you have the right to use, with an XMLTV guide you add, including a picture-in-the-corner guide. You can record a programme or a whole series. HDHomeRun is supported (`http://HDHOMERUN-IP/lineup.m3u`), but hasn't been tested with a real box yet. No live TV? Then it simply doesn't show.
+- **Channels your way**: switch them on or off, renumber them, and change the guide on any channel.
+- **Pack for a trip**: say how many hours you need, and it makes smaller copies of the next episodes to download.
+- **People pages**: press an actor or director to see what else they've made. Needs your own free TMDB key.
+- **Subtitles from Bazarr**, if you run it, and a list of what's missing them.
+- **Connected Devices**: see what's signed in, rename it, or sign it out.
 - **Accounts for the family**, each with their own libraries, watch history, watchlist and number of screens. You invite people with a link.
 - **Continue watching**, with Mark watched and Remove, and a Mark watched button next to Play.
 - **Seasons and episodes with pictures**: a poster card for each season and a picture for each episode.
@@ -56,12 +71,13 @@ The folder names don't matter: the setup asks which is which. `{tmdb-123}` or `{
 3. Edit `compose.yaml`: change `/path/to/media` to the folder that holds your films and TV folders. If you want it to run as someone other than `1000:1000`, change `user:` and use the same numbers in step 2.
 4. Start it: `docker compose up -d`. The first time, it builds the image.
 5. Get the setup code: `docker logs tellynest` shows a line with "setup code". Only someone who can see the server's log can set it up, so nobody else on your network can claim it.
-6. Open `http://<server>:8799`. The setup takes about a minute:
-   - **Your account**: the setup code, then your username and password. You're the admin.
-   - **Media folders**: it looks in `/media` and suggests which folder is films, TV, and 4K. Change anything it got wrong.
-   - **Radarr and Sonarr** (optional): their address and API key. With these you get posters and descriptions, "Downloading 45%" badges, and "Something's wrong" can fetch a new copy. You can add them later in **Settings > Radarr & Sonarr**.
-   - **Sportarr** (optional): see below.
-   - **Done.** Films and shows appear as it finds them.
+6. Open `http://<server>:8799`, type the setup code, and make your account. You're the admin. Then choose:
+   - **Quick setup**: check which folder is films and which is TV, and start watching.
+   - **Full setup**: also connects Radarr, Sonarr and Sportarr, if you use them.
+
+   Settings > Dashboard then lists what's left, such as live TV and inviting the family. You can do any of it later.
+
+Posters and descriptions come from Radarr and Sonarr for now. Without them, films and shows play but have no pictures.
 
 The setup only appears while there are no accounts. Once you've made yours, it's gone.
 
@@ -73,7 +89,7 @@ In **Settings > Live TV & DVR**, open **Add a source** and type your provider's 
 
 Channels arrive switched off, because providers often have thousands. Under **Channels > Groups**, turn on the ones you want. Everyone watching the same channel shares one connection.
 
-Live sport is found by channel name, and for now that means UK channels: Sky Sports, TNT Sports, Premier Sports, Eurosport and a few more. ESPN, beIN and DAZN play like any other channel, but their games aren't listed under Live sport on TV yet.
+Live sport is found by channel name, and for now that means UK channels: Sky Sports, TNT Sports, Premier Sports, Eurosport and a few more. BBC, ITV and other free channels count too, and so do DAZN and pay-per-view channels when the game is in the channel's name.
 
 Tellynest comes with no channels and no provider. You need your own subscription.
 
@@ -114,18 +130,18 @@ A few optional scripts in `tools/` run on the server itself, not in the containe
 Keep port 8799 on your home network. For watching away, put a reverse proxy in front that adds the header `X-Tellynest-Outside: 1` to every request from outside, and list the proxy in `FORWARDED_ALLOW_IPS`. Visitors with that header:
 
 - can never use admin pages, whatever their account says
-- get 1080p at most
+- get 1080p at most, unless you choose 4K in Settings
 - are locked out after a few wrong passwords
 
 ## Apple TV
 
-Open `appletv/MediaBuildPlayer.xcodeproj` in Xcode. Adding leagues, invites and settings are done on the website. The newest sports pages haven't been tried on an Apple TV yet.
+Open `appletv/MediaBuildPlayer.xcodeproj` in Xcode. Adding leagues, invites and settings are done on the website.
 
 Change `playerAddress` at the top of `App.swift` to your server, pick your own team and bundle ID, and run it on the Apple TV. With a free Apple account the app needs re-signing every 7 days.
 
 ## Tests
 
-`tools/test.sh` runs 199 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
+`tools/test.sh` runs 277 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
 
 ## Licence
 

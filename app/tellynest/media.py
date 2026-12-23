@@ -2,6 +2,7 @@
 
 A session belongs to one viewer and starts at one point in the file; seeking outside the buffer starts a new one.
 ffmpeg is paused when it gets far enough ahead, and stopped when the viewer goes quiet."""
+import contextvars
 import json
 import logging
 import os
@@ -15,6 +16,8 @@ import time
 
 from . import auth, db, settings
 
+visitor = contextvars.ContextVar("visitor", default=False)          # is the one asking away from home? Set by the routes that start a video
+
 log = logging.getLogger("tellynest.media")
 WORK = os.environ.get("TELLYNEST_TRANSCODE", "/transcode")
 CARD = ("/dev/nvidiactl", "/dev/dxg")           # Linux, and Docker on Windows
@@ -26,8 +29,19 @@ QUALITY = {"1080": (1080, 8000), "720": (720, 4000), "480": (480, 1500)}
 TEXT_SUBS = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
 PICTURE_SUBS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}      # pictures, not text: they can only be burned into the video
 CUDA = {"hevc", "h264", "mpeg2video", "vc1", "vp9"}
-TONEMAP = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
-           "zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+LOOKS = {"natural": (100, "hable"), "bright": (60, "hable"), "rich": (100, "mobius")}       # how HDR is shown on an ordinary screen
+RATES = {"low": 0.6, "normal": 1, "high": 1.5}                  # of the usual data rate
+CODECS = {"hevc": "HEVC", "h264": "10-bit H.264", "mpeg2video": "MPEG-2", "vc1": "VC-1", "vp9": "VP9", "av1": "AV1", "mpeg4": "MPEG-4"}
+NEVER = "This device can't play this one as it is, and converting is switched off on this server. Try the Apple TV app or another device."
+
+
+def tonemap(look="natural"):
+    light, way = LOOKS[look]
+    return (f"zscale=t=linear:npl={light},format=gbrpf32le,zscale=p=bt709,tonemap={way}:desat=0,"
+            "zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+
+
+TONEMAP = tonemap()
 
 
 class Busy(Exception):
@@ -133,10 +147,13 @@ def chapters(f, p):
     return p["chapters"]
 
 
-def decide(p, quality, caps, most=0):
+def decide(p, quality, caps, most=0, never=False):
     """('copy' | 'convert', target height, kbps). Copy keeps the original picture and costs almost nothing.
-    most is the admin's highest quality: anything bigger is made smaller, even if the browser could show it as it is."""
+    most is the admin's highest quality: anything bigger is made smaller, even if the browser could show it as it is.
+    never: nothing may be converted, so a smaller size that's asked for (a slow connection does it too) gets the original."""
     v = p["video"]
+    if never:
+        quality = "best"
     if v["dv"] == 5:
         if caps.get("dv") and caps.get("hevc10") and quality not in QUALITY and (not most or most >= 2160):
             return "copy", v["h"], 0
@@ -152,7 +169,25 @@ def decide(p, quality, caps, most=0):
         elif v["codec"] == "hevc" and v["pix"] == "yuv420p10le" and caps.get("hevc10") and (caps.get("hdr", True) or not v.get("range")):
             return "copy", v["h"], 0
         quality = "1080"
+    if never:
+        raise CantPlay(NEVER)
     return ("convert",) + picture(quality, most)
+
+
+def reason(p, quality, caps, most=0, burn=None):
+    """Why a video is being converted, in words for the admin"""
+    v = p["video"]
+    if burn is not None:
+        return "The subtitles are drawn into the picture"
+    if quality in QUALITY:
+        return f"{quality}p was picked, or the connection is slow"
+    if most and (v["h"] > most + 8 or v["w"] > most * 16 / 9 + 8):
+        return f"It's bigger than the {most}p allowed here"
+    if v["interlaced"]:
+        return "It's an interlaced TV picture"
+    if v["codec"] == "hevc" and caps.get("hevc10") and v.get("range"):
+        return "This screen doesn't show HDR"
+    return f"This device can't play {CODECS.get(v['codec'], v['codec'].upper())} video"
 
 
 def picture(quality, most):
@@ -160,20 +195,39 @@ def picture(quality, most):
     return QUALITY[str(min(int(quality) if quality in QUALITY else 1080, most or 1080))]
 
 
-def sound(audio, surround):
+# 0.66: how the sound is mixed, as each person likes it. "normal" is left exactly as it always was. The others are made in stereo.
+TONES = ("normal", "clear", "night")
+
+
+def tone_filter(ch, tone):
+    """clear: speech up against the music and effects. night: that, with quiet and loud brought closer together."""
+    if tone not in TONES[1:]:
+        return ""
+    if ch > 2:                  # speech has a speaker of its own, the middle one
+        f = "aformat=channel_layouts=5.1,pan=stereo|c0=0.40*FL+0.85*FC+0.25*BL|c1=0.40*FR+0.85*FC+0.25*BR"
+    else:                       # it's mixed in with the rest, so only so much can be done
+        f = "aformat=channel_layouts=stereo,pan=stereo|c0=0.95*c0+0.25*c1|c1=0.95*c1+0.25*c0,equalizer=f=2200:t=q:w=0.7:g=3,bass=g=-3:f=150"
+    if tone == "night":
+        f += ",acompressor=threshold=0.05:ratio=5:attack=10:release=300:makeup=2.5"
+    return f + ",alimiter=limit=0.89:level=disabled:latency=1"
+
+
+def sound(audio, surround, tone="normal"):
     """(codec, channels, untouched) of what the viewer gets. Browsers get stereo; an Apple TV can take Dolby as it is.
     Other surround becomes AAC: a Dolby track made here can come too late for the start of the video, which then won't open.
     surround is False, True, or "aac" to leave Dolby out."""
     if not audio:
         return "", 0, False
+    if tone in TONES[1:]:
+        return "aac", 2, False
     codec, ch = audio["codec"], audio["ch"]
     if codec == "aac" and ch <= (6 if surround else 2) or surround is True and codec in ("ac3", "eac3"):
         return codec, ch, True
     return "aac", min(ch, 6) if surround else 2, False
 
 
-def sound_name(audio, surround):
-    codec, ch, _ = sound(audio, surround)
+def sound_name(audio, surround, tone="normal"):
+    codec, ch, _ = sound(audio, surround, tone)
     if ch <= 2:
         return "Stereo" if ch else ""
     return {"ac3": "Dolby Digital", "eac3": "Dolby Digital Plus"}.get(codec, "Surround") + {6: " 5.1", 7: " 6.1", 8: " 7.1"}.get(ch, "")
@@ -194,7 +248,7 @@ def card():
     return any(os.path.exists(x) for x in CARD)
 
 
-def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False, surround=False, burn=None):
+def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False, surround=False, burn=None, look="natural", tone="normal"):
     """engine: gpu (decode + encode on the card), nvenc (CPU decode), cpu"""
     v = p["video"]
     a = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y", "-threads", "4"]
@@ -227,10 +281,10 @@ def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False
         if engine == "gpu":
             vf += ["yadif_cuda=deint=interlaced"] if v["interlaced"] else []
             vf += [f"scale_cuda={box}:format=" + ("p010le" if v["hdr"] else "yuv420p")]
-            vf += ["hwdownload,format=p010le," + TONEMAP] if v["hdr"] else []
+            vf += ["hwdownload,format=p010le," + tonemap(look)] if v["hdr"] else []
         else:
             vf += ["yadif=deint=interlaced"] if v["interlaced"] else []
-            vf += [f"scale={box}", TONEMAP if v["hdr"] else "format=yuv420p"]
+            vf += [f"scale={box}", tonemap(look) if v["hdr"] else "format=yuv420p"]
         if burn is None:
             a += ["-vf", ",".join(vf)]
         else:
@@ -245,10 +299,12 @@ def ffmpeg_args(path, p, mode, height, kbps, audio, start, engine, out, dv=False
         a += ["-profile:v", "high", "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k",
               "-force_key_frames", "expr:gte(t,n_forced*4)"]
     if audio:
-        codec, ch, untouched = sound(audio, surround)
+        codec, ch, untouched = sound(audio, surround, tone)
         # a converted picture starts exactly where it's asked to, but copied sound starts a few seconds before
         a += ["-c:a", "copy"] if untouched and mode == "copy" else \
              ["-c:a", codec, "-b:a", "448k" if ch > 2 else "192k", "-ac", str(ch), "-ar", "48000"]
+        mix = tone_filter(audio["ch"], tone)
+        a += ["-af", mix] if mix else []
     return a + ["-max_muxing_queue_size", "1024", "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "event",
                 "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_flags", "independent_segments+temp_file",
                 "-hls_segment_filename", os.path.join(out, "s%05d.m4s"), os.path.join(out, "index.m3u8")]
@@ -283,7 +339,7 @@ def master(s):
         name, dolby = codec_names(f.read(200_000))
     v = s.p["video"]
     need = pace(s.file, s.p) * 1000 or 20_000_000
-    voice = {"ac3": "ac-3", "eac3": "ec-3"}.get(sound(s.audio, s.surround)[0], "mp4a.40.2")
+    voice = {"ac3": "ac-3", "eac3": "ec-3"}.get(sound(s.audio, s.surround, s.tone)[0], "mp4a.40.2")
     line = [f"BANDWIDTH={need * 2}", f"AVERAGE-BANDWIDTH={need}",
             'CODECS="' + ",".join([dolby if v["dv"] == 5 else name] + ([voice] if s.audio else [])) + '"']
     if not name:
@@ -303,12 +359,16 @@ class Session:
     remote = False                  # a TV has fetched it with that key
     dv = surround = False
     burn = None                     # a picture subtitle burned into the video
+    look, why = "natural", ""       # how HDR is shown on an ordinary screen, and why it's converted at all
+    tone = "normal"                 # how the sound is mixed
+    pos = None                      # how far in they are, as their player last said
+    ahead = AHEAD_SEGS              # how many segments to get ahead
 
     def __init__(self, user, f, p, mode, height, kbps, audio, start):
         self.id, self.user, self.mode = secrets.token_urlsafe(16), user, mode
         self.file, self.p, self.height, self.kbps, self.audio, self.start = f, p, height, kbps, audio, start
         self.dir = os.path.join(WORK, self.id)
-        self.began = time.time()
+        self.began, self.outside = time.time(), visitor.get()
         self.touched, self.want, self.paused, self.proc, self.engine = time.time(), 0, False, None, ""
         self.closed = self.ready = False
 
@@ -321,11 +381,13 @@ class Session:
 
     def args(self, engine):
         at = self.start + 0.01 if self.mode == "copy" and self.start else self.start
-        return ffmpeg_args(self.file["path"], self.p, self.mode, self.height, self.kbps, self.audio, at, engine, self.dir, self.dv, self.surround, self.burn)
+        return ffmpeg_args(self.file["path"], self.p, self.mode, self.height, self.kbps, self.audio, at, engine, self.dir, self.dv, self.surround, self.burn, self.look, self.tone)
 
     def launch(self):
         cpu = settings.get("convert")["engine"] == "cpu"
         for e in [e for e in self.engines() if not cpu or e in ("cpu", "copy")]:
+            if e == "cpu":
+                self.cpu_room()
             shutil.rmtree(self.dir, ignore_errors=True)
             os.makedirs(self.dir)
             with open(os.path.join(self.dir, "log"), "wb") as err:
@@ -348,6 +410,14 @@ class Session:
             with open(os.path.join(self.dir, "log"), errors="replace") as fh:
                 log.warning("%s failed for file %s: %s", e, self.file["id"], re.sub(r"/s/[^/\s]+/", "/s/***/", fh.read())[-400:].strip())
         raise CantPlay("This file couldn't be converted for the browser.")
+
+    def cpu_room(self):
+        """The processor can have a lower limit of its own. Looked at here, as the card can fail and leave the work to it."""
+        most = settings.get("encode")["cpu_most"]
+        with _lock:
+            if most and not self.live and sum(x.engine == "cpu" and not x.live for x in sessions.values() if x is not self) >= most:
+                raise Busy(f"The processor is already converting {most} video{'s' if most > 1 else ''}, which is its limit. Try again when one has finished.")
+            self.engine = "cpu"
 
     def silent_start(self):
         """Dolby sound that came too late to be described at the start of the video"""
@@ -378,8 +448,9 @@ class Session:
             except OSError:
                 pass
         # always leave at least 3 segments ahead, or a very high bitrate could stall the player
-        far = len(ahead) > AHEAD_SEGS or (size > AHEAD_BYTES and len(ahead) > 3)
-        near = len(ahead) < AHEAD_SEGS // 2 and (size < AHEAD_BYTES // 2 or len(ahead) <= 3)
+        most = max(AHEAD_BYTES, int(self.ahead * 4 * self.kbps * 1.25 * 125 * 1.2))         # room for all of it, sound too
+        far = len(ahead) > self.ahead or (size > most and len(ahead) > 3)
+        near = len(ahead) < max(self.ahead // 2, 5) and (size < most // 2 or len(ahead) <= 3)
         if far and not self.paused:
             self.proc.send_signal(signal.SIGSTOP)
             self.paused = True
@@ -447,10 +518,12 @@ sessions = {}
 _lock = threading.Lock()
 
 
-def start(user, f, p, quality, caps, audio_index, at, replaces=None, limit=0, lang="eng", most=None, device="", burn=None):
-    cfg = settings.get("convert")
+def start(user, f, p, quality, caps, audio_index, at, replaces=None, limit=0, lang="eng", most=None, device="", burn=None, tone="normal"):
+    cfg, enc = settings.get("convert"), settings.get("encode")
+    never = bool(enc["never"])
+    burn = None if never else burn
     top = cfg["quality"] if most is None else most
-    mode, height, kbps = decide(p, quality, caps, top)
+    mode, height, kbps = decide(p, quality, caps, top, never)
     if burn is not None and mode == "copy":         # a picture subtitle has to be drawn into the video
         mode, (height, kbps) = "convert", picture(quality, top)
     stop(replaces, user)
@@ -459,10 +532,13 @@ def start(user, f, p, quality, caps, audio_index, at, replaces=None, limit=0, la
     if mode == "copy" and at:
         at = keyframe_before(f["path"], p, at)
     s = Session(user, f, p, mode, height, kbps, audio, at)
-    s.device = device
+    s.device, s.tone = device, tone if tone in TONES else "normal"
     s.surround = bool(caps.get("surround")) and (mode == "copy" or "aac")
     s.dv = mode == "copy" and bool(caps.get("dv") and p["video"].get("dvok"))
     s.burn = burn if mode == "convert" else None
+    if mode == "convert":           # the original is never touched by these
+        s.kbps, s.look, s.ahead = int(kbps * RATES[enc["rate"]]), enc["look"], round(enc["ahead"] / 4)
+        s.why = reason(p, quality, caps, top, burn)
     return admit(s, lambda all_:
                  f"{cfg['most']} video{'s are' if cfg['most'] > 1 else ' is'} already being converted. Try again when one has finished."
                  if mode == "convert" and sum(x.mode == "convert" for x in all_) >= cfg["most"] else None, limit)
@@ -476,6 +552,8 @@ def admit(s, full, limit=0):
             return f"You're already watching on {limit} screen{'s' if limit > 1 else ''}, which is your limit. Stop one, wait a minute, and try again."
         if len(all_) >= MAX_SESSIONS:
             return "The server is busy. Try again when someone has finished watching."
+        if s.outside and (few := settings.get("anywhere")["most"]) and sum(x.outside for x in all_) >= few:
+            return f"{few} {'people are' if few > 1 else 'person is'} already watching away from home, which is the limit. Try again when one has finished."
         return full(all_)
     with _lock:
         left, gone = list(sessions.values()), []

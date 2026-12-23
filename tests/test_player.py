@@ -585,6 +585,20 @@ def test_devices(web):
     k = TestClient(main.app, headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605 (KHTML, like Gecko) Version/26.0 Mobile/15E Safari/604.1"}); k.post("/api/login", json={"username": "kid", "password": "correct-horse2"})
     l = web.get("/api/devices"); assert all(x not in l.text for x in (web.cookies[auth.COOKIE], k.cookies[auth.COOKIE])); l = l.json()
     mine, kid = next(d for d in l if d["this"]), next(d for d in l if d["user"] == "kid"); assert kid["name"] == "Safari on iPhone" and mine["user"] == "boss"
+    # 0.70.1: Connected Devices: a name of your own, where it was used, and what it played
+    assert "mark" not in kid and kid["playing"] is None and not kid["outside"] and k.post(f"/api/devices/{kid['id']}/name", json={"name": "x"}).status_code == 403
+    assert web.post(f"/api/devices/{kid['id']}/name", json={"name": "x" * 41}).status_code == 400 and web.post("/api/devices/99999/name", json={"name": "x"}).status_code == 400
+    look = lambda: next(d for d in web.get("/api/devices").json() if d["id"] == kid["id"])
+    assert web.post(f"/api/devices/{kid['id']}/name", json={"name": " Kid's phone\n"}).status_code == 200 and look()["name"] == "Kid's phone" and look()["kind"] == "Safari on iPhone"
+    assert k.get("/api/account/devices").json()[0]["name"] == "Kid's phone"
+    fid = next(web.get(f"/api/title/{t['id']}").json()["items"][0]["files"][0]["id"] for t in web.get("/api/library").json()["titles"] if t["kind"] == "film")
+    r = k.post(f"/api/play/{fid}", json={}); assert r.status_code == 200 and look()["playing"] and look()["watched"] == look()["playing"]
+    k.post(f"/api/progress/{fid}", json={"pos": 7, "dur": 60, "sid": r.json()["sid"]})
+    w = web.get("/api/dashboard").json()["watching"]; assert len(w) == 1 and w[0]["device"] == "Kid's phone" and w[0]["who"] == "kid" and w[0]["pos"] == 7 and w[0]["dur"] > 0 and w[0]["title_id"] and not w[0]["outside"] and w[0]["rate"] > 0, w
+    k.post(f"/api/stop/{r.json()['sid']}"); assert look()["playing"] is None and look()["watched"]
+    k.get("/api/library", headers={"x-tellynest-outside": "1"}); assert look()["outside"]
+    k.get("/api/library"); assert not look()["outside"]
+    assert web.post(f"/api/devices/{kid['id']}/name", json={"name": ""}).status_code == 200 and look()["name"] == "Safari on iPhone"
     assert web.post(f"/api/devices/{mine['id']}/remove").status_code == 404 and web.post(f"/api/devices/{kid['id']}/remove").status_code == 200 and k.get("/api/library").status_code == 401
 
 
@@ -902,9 +916,20 @@ def test_from_plex(web, tmp_path, monkeypatch):
     # the invite's Plex user stays linked, so the nightly sync keeps following it
     with db.conn() as x: assert x.execute("SELECT plex FROM users WHERE username='pal'").fetchone()[0] == 3
     # people bring over their own linked history, and only that
-    assert kid.get("/api/account/plex").json() == {"linked": None} and kid.post("/api/account/plex").status_code == 400
+    x = kid.get("/api/account/plex").json(); assert x["linked"] is None and x["ready"] and "pick" not in x and not x["owner"]           # the list of Plex users is for admins
+    bell = lambda who: [n["text"] for n in who.get("/api/notices").json()["items"] if "Plex" in n["text"]]
+    for on, n in ((True, 1), (True, 1), (False, 0), (True, 1)):                     # asking twice is one message, and cancelling takes it back
+        assert kid.post("/api/account/plex", json={"what": "ask", "on": on}).status_code == 200 and len(bell(web)) == n and bool(kid.get("/api/account/plex").json()["asked"]) == on
+    assert next(l for l in web.get("/api/settings/plex").json()["links"] if l["username"] == "kid")["asked"] and web.post("/api/account/plex", json={"what": "ask"}).status_code == 400
+    assert kid.post("/api/account/plex", json={"what": "nightly", "on": False}).status_code == 400 and kid.post("/api/account/plex", json={"what": "x"}).status_code == 400
+    x = web.get("/api/account/plex").json(); assert x["owner"] and [y["name"] for y in x["pick"]] == ["me", "Pal"]
+    assert kid.post("/api/account/plex").status_code == 400
     assert kid.post("/api/account/plex", json={"plex_user": 1}).status_code == 400            # can't choose someone else's
     assert web.post("/api/settings/plex/link", json={"username": "kid", "plex_user": 3}).json()["added"] >= 1
+    assert bell(web) == [] and len(bell(kid)) == 1 and not kid.get("/api/account/plex").json()["asked"]
+    # they decide about the nightly one
+    assert kid.post("/api/account/plex", json={"what": "nightly", "on": False}).status_code == 200 and not kid.get("/api/account/plex").json()["nightly"] and "kid" not in plex.sync_all()
+    assert kid.post("/api/account/plex", json={"what": "nightly", "on": True}).status_code == 200 and "kid" in plex.sync_all()
     made = len(backup.listing())
     assert kid.get("/api/account/plex").json()["linked"] == "Pal" and kid.post("/api/account/plex").json() == {"added": 0}
     assert len(backup.listing()) == made            # people's own button never makes a backup (it would push real ones out)
@@ -1000,6 +1025,7 @@ def test_guessing_passwords(env):
 
 def test_changing_film_on_the_same_device(env, monkeypatch):
     class Fake(media.Session):
+        outside = False
         def __init__(self, user, device, live=False):
             self.id, self.user, self.device, self.live, self.began, self.shut = f"{user}{device}{len(made)}", user, device, live, len(made), False; made.append(self)
         def launch(self): pass
@@ -2048,6 +2074,12 @@ def test_setup_makes_the_first_admin_once(fresh):
     r = c.post("/api/setup/admin", json={"code": setup.CODE.lower(), "username": "mum", "password": "long-enough-1"}); assert r.status_code == 200
     assert c.get("/api/library").json()["role"] == "admin" and setup.CODE is None
     assert c.get("/api/setup").json() == {"needed": False}
+    # 0.71: a new install gets a list of what's left, and each can be put away
+    todo = lambda: {x["id"]: x["done"] for x in c.get("/api/dashboard").json()["todo"] or []}
+    assert todo() == {"folders": False, "live": False, "family": False, "away": bool(main.CAST_URL), "apps": False}
+    assert c.post("/api/setup/checklist", json={"skip": "live"}).status_code == 200 and "live" not in todo() and c.post("/api/setup/checklist", json={"skip": "x"}).status_code == 400
+    assert c.post("/api/setup/checklist", json={"skip": "all"}).status_code == 200 and c.get("/api/dashboard").json()["todo"] is None
+    assert not c.get("/api/library").json()["menu"]["advanced"] and c.post("/api/account/advanced", json={"on": True}).status_code == 200 and c.get("/api/library").json()["menu"]["advanced"]
     assert TestClient(main.app).post("/api/setup/admin", json={"code": "AAAA-AAAA", "username": "x2x", "password": "long-enough-1"}).status_code == 404
     with db.conn() as d: assert [r["username"] for r in d.execute("SELECT username FROM users")] == ["mum"]
     f = c.get("/api/setup/folders").json()
@@ -2076,6 +2108,8 @@ def test_no_setup_on_a_server_with_people(web):
     from tellynest import setup
     setup.start(); assert setup.CODE is None and web.get("/api/setup").json() == {"needed": False}
     assert TestClient(main.app).post("/api/setup/admin", json={"code": "", "username": "evil", "password": "long-enough-1"}).status_code == 404
+    assert web.get("/api/dashboard").json()["todo"] is None                      # a server from before 0.71 never gets the list
+    k = person("kid", "correct-horse2"); assert k.post("/api/account/advanced", json={"on": True}).status_code == 403 and k.post("/api/setup/checklist", json={"skip": "all"}).status_code == 403
     k = person("kid", "correct-horse2"); assert k.get("/api/setup/folders").status_code == 403 and k.get("/api/settings/arrs").status_code == 403
     tv, _, _ = pair(web); assert tv.get("/api/settings/arrs").status_code == 403
     assert web.get("/api/settings/arrs", headers={"X-Tellynest-Outside": "1"}).status_code == 404
@@ -2716,6 +2750,48 @@ def test_sports_calendar(web, tuner, monkeypatch):
     assert len([x for x in d["games"] if "Villa" in x["name"]]) == 1 and [x["start"] for x in d["games"]] == sorted(x["start"] for x in d["games"])
 
 
+
+def test_live_sport_on_ordinary_channels(web, tuner):
+    """0.61.5: with only an aerial, sport is on BBC and ITV. It's listed, but never filed as a sports recording (those are deleted after a while)."""
+    from tellynest import live, recorder
+    f = live.free_sport
+    for a, want in ((("FA Cup Football", "Live: Leeds v Hull", "", "Sports, Football"), "FA Cup Football: Leeds v Hull"), (("Live Carabao Cup: Leeds v Hull", "", "", ""), "Carabao Cup: Leeds v Hull"),
+                    (("Six Nations Rugby", "", "Live coverage of England v France.", "Sport"), "Six Nations Rugby"), (("International Football: England v Spain", "", "", "Football"), "International Football: England v Spain")):
+        assert f(*a) == want, a
+    for a in (("Waitrose vs M&S: Who Does Christmas Better", "", "", "Entertainment, Factual"), ("Boxing Day", "", "A romcom", "Movie, Romance"), ("Goodwood Festival of Speed Highlights", "", "", "Sports, Motor Sports"),
+              ("Live at the Apollo", "", "", "Entertainment, Comedy"), ("Morning Live", "", "", "Newsmagazine"), ("Gallagher PREM Unleashed", "", "Action from Round Seven, featuring Newcastle v Bath", "Sports, Rugby"),
+              ("World Cup Final 1966: England v West Germany", "", "", "Sports, Football"), ("Clwb Rygbi", "", "Uchafbwyntiau gemau. Highlights of Super Rygbi Cymru.", "Sports, Rugby"), ("Match of the Day", "", "Action from Leeds v Hull", "Sports, Football"),
+              ("AEW: Collision", "", "Live wrestling", "Sports, Wrestling"), ("Kramer vs Kramer", "", "", ""), ("Oven vs. Air Fryer Taste Test", "", "", ""), ("Leeds Post Game", "Leeds v Hull", "", "Sports, Football"), ("PL Greatest: Leeds v Hull '96", "", "", "Sports, Football")):
+        assert f(*a) is None, a
+    assert f("FA Cup: Leeds v Hull", "", "", "Football", "ITV1 +1") is None
+    n = int(time.time())
+    with db.conn() as c:
+        c.executemany("INSERT INTO live_channels VALUES(?,?,?,?,?,?)", [(80, 80, "1", "BBC One", "", ""), (81, 81, "2", "BBC Two", "", ""), (82, 82, "3", "BBC One Wales", "", "")])
+        for ch, t, sub, cat in ((80, "FA Cup", "Leeds v Hull", "Football"), (82, "FA Cup", "Leeds v Hull", "Football"), (81, "FA Cup", "Derby v Stoke", "Football"), (81, "Kitchen Quiz", "Reds v Blues", "Entertainment")):
+            c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr, icon, cat) VALUES(?,?,?,?,?,'','',?)", (ch, n - 60 + ("Quiz" in t), n + 6000, t, sub, cat))
+    ev = web.get("/api/live/sport").json()["events"]
+    assert [(e["name"], e["sub"], e["kind"], e["live"], [x["name"] for x in e["channels"]]) for e in ev] == [
+        ("FA Cup: Leeds v Hull", "", "Football", True, ["BBC One", "BBC One Wales"]), ("FA Cup: Derby v Stoke", "", "Football", True, ["BBC Two"])]
+    assert not recorder.is_sport("Live FA Cup: Leeds v Hull", "BBC One", "Football") and not recorder.in_folder({"sport": 0, "chname": "BBC One"})
+
+
+def test_calendar_knows_games_on_ordinary_channels(web, tuner):
+    from tellynest import fixtures
+    at = int(time.time()) + 7200; f = [{"id": "lg-900001", "name": "Test Cup", "sport": "Soccer", "badge": "", "teams": [], "sides": True}]
+    with open(os.path.join(db.DATA, "sportarr_events.json"), "w") as o: json.dump({"at": at, "events": [{"league": "Test Cup", "name": "Leeds v Hull", "start": at, "timed": True, "home": "Leeds", "away": "Hull"}]}, o)
+    try:
+        with db.conn() as c:
+            c.execute("INSERT INTO live_channels VALUES(85,85,'3','ITV1','','')"); c.execute("INSERT INTO live_prog(channel, start, stop, title, sub, descr, icon, cat) VALUES(85,?,?,'Test Cup: Leeds v Hull','','','','')", (at - 600, at + 7000))
+        g = fixtures.games(f, live_events(f)); assert [(x["name"], [c["name"] for c in x["channels"]]) for x in g] == [("Leeds v Hull", ["ITV1"])]          # the day's list said "not in the TV guide yet"
+    finally:
+        os.unlink(os.path.join(db.DATA, "sportarr_events.json"))
+
+
+def live_events(follows):
+    from tellynest import live
+    return live.sport("boss", True, follows=follows)["events"]
+
+
 def test_team_follow_gets_its_whole_season(web, tuner, monkeypatch):
     from tellynest import mysports, sportart
     n = int(time.time()); cup = next(x for x in mysports.leagues() if x["name"] == "EFL Cup"); sw = next(t for t in mysports.known()[cup["id"]] if t["name"] == "Sheffield Wednesday")
@@ -2885,3 +2961,170 @@ def test_sports_data_needs_the_owners_key(web, tuner, monkeypatch, caplog):
     kid = TestClient(main.app); kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"}); assert kid.get(P).status_code == 403
     assert web.get(P, headers={"X-Tellynest-Outside": "1"}).status_code in (401, 403, 404)
     assert web.post(P, json={"forget": True}).json() == {"key": False, "photos": False} and sportart.due(n) is None
+
+
+# ---- 0.62: the Transcoding page
+APPLE = {"hevc": True, "hevc10": True, "hdr": True, "dv": True, "surround": True}
+def _pic(**k): return {"index": 0, "codec": "hevc", "pix": "yuv420p10le", "w": 3840, "h": 2160, "hdr": True, "range": "pq", "interlaced": False, "dv": None, "setup": True, "fps": 24} | k
+
+
+def test_encode_settings(web):
+    usual = {"rate": "normal", "look": "natural", "ahead": 60, "cpu_most": 0, "never": 0, "away": 1080}
+    assert settings.get("encode") == usual and web.get("/api/settings").json()["encode"] == usual
+    for bad in ({"rate": "best"}, {"look": 1}, {"ahead": 45}, {"cpu_most": 4}, {"never": True}, {"away": 0}, {"x": 1}, []): assert web.post("/api/settings", json={"encode": bad}).status_code == 400, bad
+    assert web.post("/api/settings", json={"encode": {"rate": "high"}}).status_code == 200 and settings.get("encode") == usual | {"rate": "high"}
+    lib = web.get("/api/library").json(); assert lib["rate"] == 1.5 and lib["never"] is False
+
+
+def test_apple_tv_original_is_never_touched(web, monkeypatch, tmp_path):
+    """4K HDR, HLG, Dolby Vision and Dolby sound go out the same whatever is chosen on the page"""
+    import itertools
+    monkeypatch.setattr(media, "admit", lambda s, full, limit=0: s); monkeypatch.setattr(media, "keyframe_before", lambda *a: 10.0)
+    audio = [{"index": 1, "codec": "eac3", "ch": 6, "lang": "eng", "title": "", "default": True}]; f = {"id": 1, "path": "/x.mkv", "size": 9 ** 9}
+    def go(v):
+        s = media.start("boss", f, {"video": v, "audio": audio, "duration": 5000, "start": 0}, "auto", APPLE, None, 30)
+        return s.mode, s.height, s.kbps, s.ahead, s.dv, s.surround, [a.replace(s.id, "SID") for a in s.args("copy")]
+    kinds = [_pic(), _pic(range="hlg"), _pic(dv=8, dvok=True), _pic(dv=5, dvok=True, range=""), _pic(setup=False)]; first = [go(v) for v in kinds]
+    assert all(x[0] == "copy" and x[3] == media.AHEAD_SEGS for x in first)
+    for rate, look, ahead, never in itertools.product(("low", "high"), ("bright", "rich"), (30, 300), (0, 1)):
+        settings.save({"encode": {"rate": rate, "look": look, "ahead": ahead, "never": never, "away": 480, "cpu_most": 1}})
+        assert [go(v) for v in kinds] == first
+
+
+def test_converting_uses_the_choices(web, monkeypatch):
+    monkeypatch.setattr(media, "admit", lambda s, full, limit=0: s)
+    p = {"video": _pic(), "audio": [], "duration": 5000, "start": 0}; f = {"id": 1, "path": "/x.mkv", "size": 9 ** 9}
+    go = lambda q="auto", caps={}: media.start("boss", f, p, q, caps, None, 0)
+    s = go(); a = " ".join(s.args("cpu")); assert (s.kbps, s.ahead, s.why) == (8000, 15, "This device can't play HEVC video") and "npl=100" in a and "tonemap=hable" in a
+    settings.save({"encode": {"rate": "high", "look": "rich", "ahead": 300}}); s = go("720")
+    assert (s.kbps, s.ahead) == (6000, 75) and s.why.startswith("720p was picked") and "tonemap=mobius" in " ".join(s.args("gpu")) and "-b:v 6000k" in " ".join(s.args("cpu"))
+    assert go("auto", {"hevc": True, "hevc10": True, "hdr": False}).why == "This screen doesn't show HDR"
+
+
+def test_never_convert(web, env):
+    t = web.get("/api/title/1").json()["items"][0]["files"][0]["id"]
+    settings.save({"encode": {"never": 1}})
+    d = web.post(f"/api/play/{t}", json={"quality": "480"}).json(); assert d["mode"] == "copy" and web.get("/api/library").json()["never"] is True       # a smaller size gets the original
+    assert not any(x.get("pic") for x in d["subs"])
+    with pytest.raises(media.CantPlay, match="switched off"): media.decide({"video": _pic()}, "best", {}, 0, True)
+    with pytest.raises(media.CantPlay, match="switched off"): media.decide({"video": _pic()}, "best", APPLE, 1080, True)          # bigger than allowed
+    folder = f"{library.MEDIA}/movie4k/Test Film (2020) {{tmdb-1}}"; os.makedirs(folder, exist_ok=True); big = f"{folder}/Test Film (2020) [WEBDL-2160p].mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=2560x1440:r=5:d=60", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=none", "-pix_fmt", "yuv420p", big], check=True)
+    library.scan()
+    with db.conn() as c: fid = c.execute("SELECT id FROM files WHERE path=?", (big,)).fetchone()[0]
+    r = web.post(f"/api/play/{fid}", json={"quality": "720", "replaces": d["sid"]})         # the 1080p copy plays instead
+    if r.status_code == 200: assert r.json()["mode"] == "copy" and media.sessions[r.json()["sid"]].file["id"] != fid
+    else: assert "switched off" in r.json()["detail"]
+    settings.save({"encode": {"never": 0}}); assert web.post(f"/api/play/{t}", json={"quality": "480"}).json()["mode"] == "convert"
+
+
+def test_processor_limit(web, monkeypatch):
+    f = web.get("/api/title/1").json()["items"][0]["files"][0]["id"]
+    monkeypatch.setattr(media, "card", lambda: True)            # the card is there but doesn't work, so the processor takes over
+    settings.save({"convert": {"most": 4}, "encode": {"cpu_most": 1}})
+    a = web.post(f"/api/play/{f}", json={"quality": "480"}).json(); assert a["mode"] == "convert" and a["engine"] == "cpu"
+    r = person("boss", "correct-horse").post(f"/api/play/{f}", json={"quality": "480"}); assert r.status_code == 503 and "processor" in r.json()["detail"] and len(media.sessions) == 1
+    settings.save({"encode": {"cpu_most": 0}}); assert person("boss", "correct-horse").post(f"/api/play/{f}", json={"quality": "480"}).status_code == 200
+    x = web.get("/api/settings/converting").json(); assert len(x["rows"]) == 2 and x["rows"][0]["why"].startswith("480p") and x["space"]["free"] > 0
+
+
+def test_getting_ahead(web, monkeypatch):
+    import signal
+    s = media.Session("boss", {"id": 1}, {"video": _pic()}, "convert", 1080, 12000, None, 0); sent = []
+    class Proc:
+        def poll(self): return None
+        def send_signal(self, x): sent.append(x)
+    s.proc = Proc(); have = [0]; monkeypatch.setattr(s, "segments", lambda: list(range(1, have[0] + 1))); monkeypatch.setattr(media.os.path, "getsize", lambda p: 7_500_000)
+    for n, ahead, want in ((9, 8, signal.SIGSTOP), (5, 8, None), (4, 8, signal.SIGCONT), (70, 75, None), (76, 75, signal.SIGSTOP), (40, 75, None), (20, 75, signal.SIGCONT)):
+        s.ahead, have[0] = ahead, n; sent.clear(); s.tend(); assert (sent or [None])[0] == want, (n, ahead)
+
+
+def test_away_limit(web):
+    from types import SimpleNamespace as N
+    at = lambda **k: main.highest(N(state=N(**({"outside": False} | k))))
+    assert at() == 0 and at(outside=True) == 1080 and at(cast=True) == 1080
+    settings.save({"encode": {"away": 720}}); assert at() == 0 and at(outside=True) == 720 and at(outside=True, cast=True) == 720 and at(cast=True) == 1080
+    settings.save({"encode": {"away": 2160}}); assert at(outside=True) == 0 and at(outside=True, cast=True) == 1080                      # 0.70.1: 4K, the same as at home
+    assert web.get("/api/settings/anywhere").json()["needs"][0] == [2160, 30] and web.get("/api/settings/anywhere").json()["height"] == 2160
+    # 0.70.3: each kind of device has its own best
+    settings.save({"reach": {"tv": 720, "web": 1080, "cast": 480}}); assert at(acct={"tv": True}) == 720 and at(acct={"tv": False}) == 1080 and at(cast=True) == 480 and at(outside=True, acct={"tv": True}) == 720
+    settings.save({"encode": {"away": 480}}); assert at(outside=True, acct={"tv": True}) == 480 and at(acct={"tv": True}) == 720
+    for bad in ({"tv": 0}, {"cast": 2160}, {"x": 1}): assert web.post("/api/settings", json={"reach": bad}).status_code == 400, bad
+    settings.save({"reach": {}, "encode": {"away": 2160}}); assert at() == 0 and at(cast=True) == 1080
+    settings.save({"convert": {"quality": 480}}); assert at(outside=True) == 480 and at() == 480
+    assert web.get("/api/settings/anywhere").json()["needs"][0][0] == 1080 and web.get("/api/settings/anywhere").json()["height"] == 480
+
+
+def test_converting_page_is_for_admins_and_tests(web, env):
+    k = person("kid", "correct-horse2")
+    assert k.get("/api/settings/converting").status_code == 403 and k.post("/api/settings/converting/test", json={}).status_code == 403 and k.post("/api/settings/looks", json={}).status_code == 403
+    r = web.post("/api/settings/converting/test", json={}).json(); assert r["card"] is False and r["gpu"] is None and r["cpu"] > 0 and not [n for n in os.listdir(media.WORK) if n.startswith("test-")]
+    assert web.post("/api/settings/looks", json={}).json() == {"looks": None}
+    f = f"{library.MEDIA}/movies/Bright (2021) {{tmdb-77}}/Bright (2021).mkv"; os.makedirs(os.path.dirname(f))
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=5:d=20", "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", "log-level=none:colorprim=bt2020:colormatrix=bt2020nc:transfer=smpte2084", f], check=True)
+    library.scan()
+    with db.conn() as c: row = dict(c.execute("SELECT * FROM files WHERE path=?", (f,)).fetchone())
+    assert media.probe(row)["video"]["hdr"]
+    a = web.post("/api/settings/looks", json={}).json()["looks"]; assert a and "Bright" in a["film"]
+    shots = {n: web.get(f"/api/settings/looks/{a['id']}/{n}.jpg") for n in media.LOOKS}; assert all(r.status_code == 200 for r in shots.values()) and len({r.content for r in shots.values()}) == 3
+    assert k.get(f"/api/settings/looks/{a['id']}/rich.jpg").status_code == 403 and web.get("/api/settings/looks/zzz/rich.jpg").status_code == 404 and web.get(f"/api/settings/looks/{a['id']}/about.jpg").status_code == 404
+
+
+# ---- 0.63: Anywhere Access
+def _door(monkeypatch, tmp_path, **k):
+    from tellynest import anywhere
+    f = tmp_path / "status.json"; f.write_text(json.dumps({"at": int(time.time()), "port": "open", "address": True, "cert": int(time.time()) + 60 * 86400, "uk": int(time.time())} | k))
+    monkeypatch.setattr(anywhere, "STATUS", str(f)); monkeypatch.setattr(main, "CAST_URL", "https://watch.example"); return anywhere
+
+
+def test_anywhere_switch(web, monkeypatch, tmp_path):
+    a = _door(monkeypatch, tmp_path); out = {main.OUTSIDE: "1"}; fid = web.get("/api/title/1").json()["items"][0]["files"][0]["id"]
+    assert web.get("/api/settings/anywhere").json()["state"] == "good"
+    kid = TestClient(main.app, headers=out); assert kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"}).status_code == 200
+    s = kid.post(f"/api/play/{fid}", json={}).json(); h = web.post(f"/api/play/{fid}", json={}).json()
+    assert media.sessions[s["sid"]].outside is True and media.sessions[h["sid"]].outside is False
+    d = web.get("/api/settings/anywhere").json(); assert [p["user"] for p in d["playing"]] == ["kid"] and d["recent"][0]["user"] == "kid"
+    assert kid.get("/api/settings/anywhere").status_code == 403 and kid.post("/api/settings/anywhere", json={"on": 1}).status_code == 403
+    assert web.post("/api/settings/anywhere", json={"on": 0}).status_code == 200 and os.path.exists(a.off_note())
+    assert s["sid"] not in media.sessions and h["sid"] in media.sessions                       # only what's playing away stops
+    for u in ("/", "/api/library", "/static/app.js", f"/cast/{h['sid']}/x/index.m3u8"): assert kid.get(u).status_code == 403, u
+    assert kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"}).status_code == 403 and web.get("/api/library").status_code == 200
+    r = web.post(f"/api/play/{fid}", json={"cast": True}); assert r.status_code == 409 and "Anywhere Access" in r.json()["detail"]
+    r = web.post(f"/api/play/{fid}", json={"airplay": True}); assert r.status_code == 200 and r.json()["airplay"] is None
+    d = web.get("/api/settings/anywhere").json(); assert d["state"] == "off" and d["checks"][0]["state"] == "wait"
+    web.post("/api/settings", json={"anywhere": {"on": 1}}); assert not os.path.exists(a.off_note()) and kid.get("/api/library").status_code == 200
+    for bad in ({"on": True}, {"on": 2}, {"most": 9}, {"upload": 1.5}, {"upload": -1}, {"x": 1}): assert web.post("/api/settings/anywhere", json=bad).status_code == 400, bad
+
+
+def test_anywhere_people_limit_and_wrong_signins(web, monkeypatch, tmp_path):
+    a = _door(monkeypatch, tmp_path); a._fails.clear(); out = {main.OUTSIDE: "1"}; fid = web.get("/api/title/1").json()["items"][0]["files"][0]["id"]
+    sign = lambda n, p: (c := TestClient(main.app, headers=out), c.post("/api/login", json={"username": n, "password": p}))
+    kid, r = sign("kid", "correct-horse2"); boss, r2 = sign("boss", "correct-horse"); assert r.status_code == r2.status_code == 200
+    web.post("/api/settings/anywhere", json={"most": 1}); s = kid.post(f"/api/play/{fid}", json={}).json()
+    r = boss.post(f"/api/play/{fid}", json={}); assert r.status_code == 503 and "away from home" in r.json()["detail"]
+    assert web.post(f"/api/play/{fid}", json={}).status_code == 200 and kid.post(f"/api/play/{fid}", json={"replaces": s["sid"]}).status_code == 200        # home isn't limited, moving on isn't either
+    assert web.post("/api/people/kid/away", json={"on": False}).status_code == 200 and not any(x.outside for x in media.sessions.values())
+    r = kid.get("/api/library"); assert r.status_code == 403 and "only works at home" in r.json()["detail"]
+    _, r = sign("kid", "correct-horse2"); assert r.status_code == 401 and "only works at home" in r.json()["detail"]
+    home = TestClient(main.app); assert home.post("/api/login", json={"username": "kid", "password": "correct-horse2"}).status_code == 200 and home.get("/api/library").status_code == 200
+    sign("kid", "wrong-password"); sign("my-secret-pass", "x"); f = web.get("/api/settings/anywhere").json()["fails"]
+    assert [x["name"] for x in f] == [None, "kid"] and "my-secret-pass" not in json.dumps(f)
+    assert home.post("/api/people/kid/away", json={"on": True}).status_code == 403 and web.post("/api/people/nobody/away", json={"on": True}).status_code == 400
+
+
+def test_anywhere_checks_in_plain_words(web, monkeypatch, tmp_path):
+    now = int(time.time()); state = lambda **k: (_door(monkeypatch, tmp_path, **k), web.get("/api/settings/anywhere").json())[1]
+    for k, want in (({}, "good"), ({"port": "closed"}, "wait"), ({"port": "other"}, "bad"), ({"port": "unknown"}, "bad"), ({"address": False}, "bad"), ({"cert": now + 5 * 86400}, "bad"), ({"cert": now - 9}, "bad"),
+                    ({"uk": now - 100 * 86400}, "bad"), ({"at": now - 3600}, "unknown")): assert state(**k)["state"] == want, k
+    a = _door(monkeypatch, tmp_path); monkeypatch.setattr(a, "STATUS", str(tmp_path / "none")); assert web.get("/api/settings/anywhere").json()["state"] == "unknown"
+    (tmp_path / "junk").write_text("[1]"); monkeypatch.setattr(a, "STATUS", str(tmp_path / "junk")); assert web.get("/api/settings/anywhere").json()["state"] == "unknown"
+    monkeypatch.setattr(main, "CAST_URL", ""); assert web.get("/api/settings/anywhere").json()["state"] == "none"
+    assert web.get("/api/settings/anywhere").json()["needs"] == [[2160, 30], [1080, 10.0], [720, 5.0], [480, 1.9]]
+
+
+def test_whats_new(web):
+    """Each release has its own entry, and only admins see the admin part"""
+    d = web.get("/api/news").json(); assert d[0]["version"] == main.VERSION and d[0]["all"] and d[0]["admin"]
+    assert all(set(n) == {"version", "when", "all", "admin"} and all(isinstance(x, str) and x for x in n["all"] + n["admin"]) for n in main.NEWS)
+    k = person("kid", "correct-horse2").get("/api/news").json(); assert len(k) == len(d) and not any(n["admin"] for n in k) and k[0]["all"] == d[0]["all"]
+    assert TestClient(main.app).get("/api/news").status_code == 401

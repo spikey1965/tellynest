@@ -2,13 +2,14 @@
 
 Saved logins are never sent back: a source shows only its address's server, and whether a login is saved."""
 import asyncio
+import os
 import threading
 import time
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from . import addon, catalog, db, matching
+from . import addon, catalog, db, importer, matching
 from .proxy import manager
 
 KINDS = ("m3u", "xtream")
@@ -75,12 +76,13 @@ def make_router(admin):
                        "last": g["last_refresh"], "error": addon.scrub(g["last_error"]) if g["last_error"] else None,
                        "channels": g["channel_count"], "programmes": g["programme_count"]}
                       for g in c.execute("SELECT * FROM epg_sources ORDER BY id")]
+            lists = addon.lineups(c, every=True)
             on, a = _shown(c)
             n = c.execute(f"""SELECT COUNT(*) total, SUM({on}) shown, SUM({on} AND ch.epg_xml_id IS NOT NULL) guided FROM channels ch
                               WHERE EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)""", a).fetchone()
         job = addon.state["job"]
         return out | {"sources": src, "guides": guides, "channels": {"total": n["total"] or 0, "on": n["shown"] or 0, "guided": n["guided"] or 0},
-                      "busy": f"{job[0]} {job[1]}" if job else None, "log": addon.state["log"][:8]}
+                      "undo": importer.undo_from(), "lists": lists, "busy": f"{job[0]} {job[1]}" if job else None, "log": addon.state["log"][:8]}
 
     @r.post("/use", dependencies=[Depends(ready)])
     def use(builtin: bool = Body(embed=True)):
@@ -90,6 +92,68 @@ def make_router(admin):
         except ValueError as e:
             raise HTTPException(400, str(e))
         return {"builtin": live.builtin()}
+
+    def said(fn, *a):
+        try:
+            return fn(*a)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @r.post("/lists/{lid}", dependencies=[Depends(ready)])
+    def list_change(lid: int, name: str | None = Body(None, max_length=40), on: bool | None = Body(None), main: bool = Body(False)):
+        """0.65: a country's list: its name, whether people can pick it, or make it the main one"""
+        with db.conn() as c:
+            known = {x["id"]: x for x in addon.lineups(c, every=True)}
+            if lid not in known:
+                raise HTTPException(404, "That list has gone.")
+            if name is not None:
+                if not name.strip():
+                    raise HTTPException(400, "Give it a name.")
+                c.execute("UPDATE profiles SET name=? WHERE id=?", (name.strip(), lid))
+            if on is False and (main or known[lid]["main"]):
+                raise HTTPException(400, "The main list is always shown.")
+            off = {i for i, x in known.items() if not x["on"]}
+            if on is not None:
+                off = off - {lid} if on else off | {lid}
+            if main:
+                off -= {lid}
+                c.execute("INSERT INTO settings(key, value) VALUES('tellynest_profile', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(lid),))
+            c.execute("INSERT INTO settings(key, value) VALUES('lineups_off', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (",".join(map(str, sorted(off))),))
+        _tell_tellynest()
+        return {"ok": True}
+
+    @r.post("/import/file", dependencies=[Depends(ready)])
+    async def import_file(request: Request):
+        """A Tunerkit backup, kept on the server until it's used. Says what's in it; nothing changes yet."""
+        size = int(request.headers.get("content-length") or 0) if (request.headers.get("content-length") or "0").isdigit() else 0
+        if size > importer.MAX_FILE:
+            raise HTTPException(413, "That file is too big to be a Tunerkit backup.")
+        said(importer.room_for, size)
+        token, path = importer.new_file()
+        got, ok = 0, False
+        try:
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                async for part in request.stream():
+                    if not got and not part.startswith(b"SQLite format 3"[:len(part)]):
+                        raise HTTPException(400, "That isn't a Tunerkit backup. In Tunerkit, go to Settings, Backups, and download the .db file.")
+                    got += len(part)
+                    if got > importer.MAX_FILE:
+                        raise HTTPException(413, "That file is too big to be a Tunerkit backup.")
+                    await asyncio.to_thread(f.write, part)
+            out = await asyncio.to_thread(said, importer.look, token)
+            ok = True
+            return out
+        finally:
+            if not ok:
+                path.unlink(missing_ok=True)
+
+    @r.post("/import", dependencies=[Depends(ready)])
+    def import_go(token: str = Body(max_length=40), lineup: int = Body()):
+        return said(importer.bring, token, lineup)
+
+    @r.post("/import/undo", dependencies=[Depends(ready)])
+    def import_undo():
+        return said(importer.undo)
 
     @r.post("/sources", dependencies=[Depends(ready)])
     def source_save(id: int | None = Body(None), name: str = Body(max_length=60), kind: str = Body("m3u"), url: str = Body("", max_length=2000),

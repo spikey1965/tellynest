@@ -11,13 +11,23 @@ DEFAULTS = {"libs": {k: {"on": True, "name": n} for k, n in LIBS.items()}, "scan
             "previews": True,                                               # pictures for skipping, and Skip Intro
             "hidden": [],                                                   # channels nobody is shown
             "convert": {"most": 2, "engine": "auto", "quality": 0},         # 0 = the original picture is allowed
+            # 0.62: how a video is converted. On its own, so an older version that doesn't know these still starts.
+            # cpu_most 0 = no limit of its own, ahead is seconds, away is the best height outside the home
+            "encode": {"rate": "normal", "look": "natural", "ahead": 60, "cpu_most": 0, "never": 0, "away": 1080},
+            "reach": {"tv": 2160, "web": 2160, "cast": 1080},               # 0.70.3: the best each kind of device gets (2160 = no limit). Its own key, so an older version still starts
+            "checklist": {"on": 0, "skip": []},                             # 0.71: "Finish setting up" on the dashboard: only on new installs; what was put away
+            "anywhere": {"on": 1, "most": 0, "upload": 0},                  # 0.63: away from home; most 0 = no limit of its own, upload in Mbit/s (0 = not known)
             "network": {"url": ""},                                         # "" = the address from the NAS setup
             "audio": {"surround": True, "lang": "eng", "subs": "off", "sublang": "eng"},   # surround for TVs; languages new people start with
             "plex_sync": True,                                              # bring linked people's Plex history over every night
             "folders": {},
+            "pack": {"on": 1, "each": 50, "all": 200, "keep": 14},          # 0.70: Pack for a trip: GB a person, GB together, days
             "sport_keep": 30}                                               # 0.55: days a sport recording is kept (0 = until deleted by hand)                                                  # 0.53: library -> its folder under /media, when it isn't named like the library
-PICK = {"dvr": {"early": (0, 1, 2, 5, 10), "late": (0, 3, 5, 10, 15, 30), "keep": (0, 7, 30, 90, 365)},
-        "convert": {"most": (1, 2, 3, 4), "engine": ("auto", "cpu"), "quality": (0, 1080, 720, 480)}}
+PICK = {"reach": {"tv": (2160, 1080, 720, 480), "web": (2160, 1080, 720, 480), "cast": (1080, 720, 480)},
+        "pack": {"on": (0, 1), "each": (20, 50, 100, 200), "all": (100, 200, 500, 1000), "keep": (7, 14, 30)},
+        "dvr": {"early": (0, 1, 2, 5, 10), "late": (0, 3, 5, 10, 15, 30), "keep": (0, 7, 30, 90, 365)},
+        "convert": {"most": (1, 2, 3, 4), "engine": ("auto", "cpu"), "quality": (0, 1080, 720, 480)},
+        "encode": {"rate": ("low", "normal", "high"), "look": ("natural", "bright", "rich"), "ahead": (30, 60, 120, 300), "cpu_most": (0, 1, 2, 3), "never": (0, 1), "away": (2160, 1080, 720, 480)}}
 FOLDER = re.compile(r"[^/\\\x00-\x1f.][^/\\\x00-\x1f]{0,99}")      # one folder name, not hidden, no slashes
 SCAN_HOURS = (0, 1, 3, 6, 12, 24)               # 0 = only when asked
 KEEP = (7, 14, 30)
@@ -52,6 +62,16 @@ def clean(key, v):
         v = DEFAULTS[key] | v if isinstance(v, dict) else {}
         if set(v) != set(PICK[key]) or any(type(x) not in (int, str) or x not in PICK[key][k] for k, x in v.items()):
             raise ValueError("Pick these settings from the lists.")
+        return v
+    if key == "checklist":
+        v = DEFAULTS["checklist"] | v if isinstance(v, dict) else {}
+        if set(v) != set(DEFAULTS["checklist"]) or v["on"] not in (0, 1) or not isinstance(v["skip"], list) or not set(map(str, v["skip"])) <= {"folders", "live", "family", "away", "apps"}:
+            raise ValueError("That list isn't right.")
+        return v
+    if key == "anywhere":
+        v = DEFAULTS["anywhere"] | v if isinstance(v, dict) else {}
+        if set(v) != set(DEFAULTS["anywhere"]) or any(type(x) is not int for x in v.values()) or v["on"] not in (0, 1) or not 0 <= v["most"] <= 6 or not 0 <= v["upload"] <= 10000:
+            raise ValueError("Pick these settings from the lists. The upload speed is a whole number of Mbit/s, up to 10000.")
         return v
     if key == "audio":
         from .auth import LANGS             # auth reads settings, so not at the top

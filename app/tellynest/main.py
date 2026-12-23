@@ -24,11 +24,13 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import alerts, arrs, auth, chansearch, livepics, sportart, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, mysports, nights, recorder, reports, screen, settings, setup
+from . import alerts, arrs, auth, bazarr, subfix, chansearch, livepics, sportart, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, mysports, nights, recorder, reports, screen, settings, setup
 from . import chancheck, fixtures, sportarr          # 0.61
+from . import anywhere, converting
+from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
 
-VERSION = "0.61.4"
+VERSION = "0.71.1"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -103,6 +105,7 @@ async def lifespan(_):
     except Exception:
         logging.getLogger("tellynest").exception("wants seed")
     media.sweep()
+    anywhere.note()
     if tuner:
         try:
             await tuner.start()
@@ -118,6 +121,9 @@ async def lifespan(_):
     threading.Thread(target=downloads.watch_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=screen.tick_forever, args=(_stop,), daemon=True).start()       # 0.52
     threading.Thread(target=arrs.run_forever, args=(_stop,), daemon=True).start()
+    threading.Thread(target=subfix.run_forever, args=(_stop,), daemon=True).start()        # 0.69: only with Bazarr connected in Settings
+    threading.Thread(target=pack.run_forever, args=(_stop,), daemon=True).start()        # 0.70: Pack for a trip
+    threading.Thread(target=peoplepages.run_forever, args=(_stop,), daemon=True).start()        # 0.70: only with a TMDB key in Settings
     threading.Thread(target=sportarr.run_forever, args=(_stop,), daemon=True).start()      # 0.61: only with Sportarr connected in Settings
     threading.Thread(target=livepics.run_forever, args=(_stop,), daemon=True).start()      # 0.54: small copies of live sport pictures          # 0.53: only with /config/arrs.json, never with host-jobs
     threading.Thread(target=sportart.run_forever, args=(_stop,), daemon=True).start()      # 0.60: photos for the top of the Sports page
@@ -143,14 +149,19 @@ TV_MAY = re.compile(r"/hls/.+|/api/(screen|report|library|person|logout|live|rec
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off
 HOME_ONLY = re.compile(r"/health|/api/tv/(start|collect)|/api/setup(/admin)?")
-HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?|/api/settings/sportarr(/.*)?|/api/settings/sportsdb")          # 0.52: Movie night is for the people at home (checked after the sign-in)
+HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?|/api/settings/bazarr(/.*)?|/api/settings/tmdb|/api/trip(/.*)?|/api/settings/sportarr(/.*)?|/api/settings/sportsdb")          # 0.52: Movie night is for the people at home (checked after the sign-in)
 
 
 def highest(request):
-    """The best quality this visitor may have: 0 is no limit. Away from home it's 1080p, so 4K doesn't fill the broadband.
-    A Chromecast gets 1080p too: it comes in from outside, and most of them can't show more."""
-    q = settings.get("convert")["quality"]
-    return min(q or 1080, 1080) if request.state.outside or getattr(request.state, "cast", False) else q
+    """The best quality this visitor may have: 0 is no limit. Away from home it's 1080p, so 4K doesn't fill the broadband,
+    unless the admin allows 4K (0.70.1): then it's the same as at home. A Chromecast gets 1080p too: it comes in from outside, and most of them can't show more."""
+    q, reach = settings.get("convert")["quality"], settings.get("reach")
+    cast = getattr(request.state, "cast", False)
+    caps = [reach["cast"] if cast else reach["tv"] if (getattr(request.state, "acct", None) or {}).get("tv") else reach["web"]]      # 0.70.3: each kind of device has its own
+    if request.state.outside:                   # 0.62: the admin can make it less than 1080p
+        caps.append(settings.get("encode")["away"])
+    caps = [x for x in (q, *caps) if x and x != 2160]
+    return min(caps) if caps else 0
 
 
 def this_device(request):
@@ -164,6 +175,8 @@ CORS = {"Access-Control-Allow-Origin": "*"}        # the Chromecast's player pag
 @app.middleware("http")
 async def guard(request: Request, call_next):
     path = request.url.path
+    if OUTSIDE in request.headers and not await asyncio.to_thread(anywhere.on):          # 0.63: switched off means nobody gets in, a Chromecast included
+        return PlainTextResponse("Watching away from home is switched off.", status_code=403)
     if path.startswith("/cast/"):       # a Chromecast: no account, only the key in the address, which the route checks
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=CORS | {"Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "*", "Access-Control-Max-Age": "86400"})
@@ -184,16 +197,20 @@ async def guard(request: Request, call_next):
     if path not in OPEN and not path.startswith("/static/"):
         kind, _, key = request.headers.get("authorization", "").partition(" ")
         token = request.state.token = key.strip() if kind.lower() == "bearer" else request.cookies.get(auth.COOKIE)
-        acct = await asyncio.to_thread(auth.session_user, token)
+        acct = await asyncio.to_thread(auth.session_user, token, request.headers.get("user-agent", ""), out)
         if not acct:
             return JSONResponse({"detail": "Please sign in."}, status_code=401)
         if acct["tv"] and not TV_MAY.fullmatch(path):
             return JSONResponse({"detail": "Do this on your phone or computer."}, status_code=403)
+        if out and not acct["away"] and path != "/api/logout":
+            return JSONResponse({"detail": "This account only works at home."}, status_code=403)
         if out:                         # nobody is an admin from outside, whatever their account says
             acct["role"] = "viewer"
             if HOME_SIGNED.fullmatch(path):
                 return JSONResponse({"detail": "This only works at home."}, status_code=404)
         request.state.user, request.state.role, request.state.acct = acct["username"], acct["role"], acct
+        if out:
+            anywhere.came_in(this_device(request), acct["username"], request.client.host if request.client else "")
     r = await call_next(request)
     r.headers.setdefault("X-Content-Type-Options", "nosniff")
     r.headers.setdefault("Referrer-Policy", "same-origin")
@@ -241,7 +258,11 @@ def login(request: Request, username: str = Body(max_length=40), password: str =
         token = auth.login(username, password, request.client.host if request.client else "", auth.device(request.headers.get("user-agent", "")), request.state.outside, code)
     except auth.NeedCode as e:
         return JSONResponse({"detail": str(e), "code": True}, status_code=401)
+    except auth.NotAway as e:
+        raise HTTPException(401, str(e))
     except ValueError as e:
+        if request.state.outside:
+            anywhere.failed(username, request.client.host if request.client else "")
         raise HTTPException(401, str(e))
     return signed_in(request, token)
 
@@ -319,9 +340,12 @@ def lib(request: Request):
     return {"titles": titles, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "lists": own_lists, "menu": _menu(request.state.user), "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
             "scan": library.state if request.state.role == "admin" else {"running": library.state["running"]}, "user": request.state.user, "picture": auth.picture_mark(auth.picture(request.state.user)),
             "names": {k: v["name"] for k, v in settings.get("libs").items()}, "role": request.state.role, "version": VERSION, "url": settings.get("network")["url"] or URL, "most": highest(request),
+            "rate": media.RATES[settings.get("encode")["rate"]], "never": bool(settings.get("encode")["never"]),
             "live": request.state.acct["live"] and bool(live.playlist_url()),
             "record": request.state.acct["record"] and recorder.enabled(),
             "recs": request.state.acct["record"] and (recorder.enabled() or recorder.has_any(request.state.user, request.state.role == "admin")),      # 0.61: may be watched without live TV
+            "plex": request.state.acct["maxage"] is None and plex.available(),         # 0.70.2
+            "trip": not request.state.outside and pack.why_not() is None,          # 0.70
             "leagues": request.state.acct["live"] and bool(live.playlist_url()) and bool(mysports.leagues()),
             "profile": {"name": request.state.acct["profile"], "limit": request.state.acct.get("maxage"), "main": request.state.user.lower() == request.state.acct["home"].lower(),
                         "others": n_profiles}}
@@ -360,7 +384,10 @@ def title(tid: int, request: Request):
         like = json.loads(d["similar"]) if d else []
         have = {r["key"]: r["id"] for r in c.execute("""SELECT key, id FROM titles WHERE key IN (SELECT value FROM json_each(?)) AND id<>? AND EXISTS(
                 SELECT 1 FROM files WHERE title_id=titles.id AND root IN (SELECT value FROM json_each(?)))""", (json.dumps(like), tid, libs))}
-    more = {"cast": cast, "extras": [{"id": i, "name": n} for n, i in reversed(extras.items())], "similar": [have[k] for k in like if k in have and have[k] not in hide][:16],
+        pids, crew = peoplepages.crew(c, t["key"])
+        for p in cast:
+            p["pid"] = pids.get(p["name"].lower())
+    more = {"cast": cast, "crew": crew, "extras": [{"id": i, "name": n} for n, i in reversed(extras.items())], "similar": [have[k] for k in like if k in have and have[k] not in hide][:16],
             "directors": json.loads(d["directors"]) if d else [], "reviews": json.loads(d["reviews"]) if d else [], "latest": json.loads(d["latest"]) if d else [],
             "scores": json.loads(d["scores"]) if d else {}}
     with db.conn() as c:
@@ -401,17 +428,272 @@ def title(tid: int, request: Request):
 
 
 @app.get("/api/person")
-def person_page(name: str, request: Request):
-    """Everything in this person's libraries with that actor."""
+def person_page(request: Request, name: str = "", pid: int = 0, title: int = 0):
+    """Someone who made something in this person's libraries. With only a name (the Apple TV app) it's the library's own list;
+    pid, or the title they were picked from, brings everything they've made (0.70)."""
+    child, poke = request.state.acct.get("maxage") is not None, False
     with db.conn() as c:
-        rows = [dict(r) for r in c.execute("""SELECT t.id, p.name, p.role, p.photo FROM people_in p JOIN titles t ON t.key=p.key WHERE p.name=? AND EXISTS(
-                SELECT 1 FROM files WHERE title_id=t.id AND root IN (SELECT value FROM json_each(?))) GROUP BY t.id ORDER BY t.year DESC""",
-                                            (name, json.dumps(request.state.acct["libs"])))]
-        hide = _hidden(c, request)
-    rows = [r for r in rows if r["id"] not in hide]
+        hide, on = _hidden(c, request), peoplepages.ready()
+        t = _title(c, title, request) if title else None
+        if not pid and t:
+            pid = peoplepages.find(c, name, t["key"]) or 0
+            if not pid and on and not peoplepages.done_title(c, t["key"]) and peoplepages.want(c, "c:" + t["key"]):
+                people_wait, poke = True, True
+            else:
+                people_wait = False
+        else:
+            people_wait = False
+        if pid and peoplepages.known(c, pid):
+            d = peoplepages.page(c, pid, request.state.acct["libs"], hide, child)
+            if not d["fresh"] and on and peoplepages.want(c, f"p:{pid}"):
+                poke = people_wait = True
+            if not d["titles"] and (child or not d["known"] and not people_wait):
+                raise HTTPException(404, "Nothing with that person in your library.")
+            asked = {r["key"]: r["state"] for r in c.execute("SELECT key, state FROM requests")} if _may_request(request) else {}
+            for m in d["missing"]:
+                k, _ = peoplepages.title_key(c, m["t"], m["id"])
+                m["asked"] = asked.get(k) not in (None, "failed")
+            d["state"] = "wait" if people_wait and not d["known"] else "ready" if d["known"] else "off"
+        else:
+            rows = [dict(r) for r in c.execute("""SELECT t.id, p.name, p.role, p.photo FROM people_in p JOIN titles t ON t.key=p.key WHERE p.name=? AND EXISTS(
+                    SELECT 1 FROM files WHERE title_id=t.id AND root IN (SELECT value FROM json_each(?))) GROUP BY t.id ORDER BY t.year DESC""",
+                                                (name, json.dumps(request.state.acct["libs"])))]
+            rows = [r for r in rows if r["id"] not in hide]
+            if not rows and not people_wait:
+                raise HTTPException(404, "Nothing with that person in your library.")
+            d = {"name": rows[0]["name"] if rows else name, "photo": next((r["photo"] for r in rows if r["photo"]), ""), "titles": [{"id": r["id"], "role": r["role"]} for r in rows],
+                 "state": "wait" if people_wait else "off"}
+    if poke:
+        peoplepages.poke()
+    return d
+
+
+def _may_request(request):
+    return request.state.role == "admin" and not request.state.acct["tv"]
+
+
+def _missing(c, request, pid, t, ident):
+    grown_up(request)
+    i = peoplepages.missing_title(c, pid, t, ident) if t in ("m", "t") and peoplepages.known(c, pid) else None
+    if not i:
+        raise HTTPException(404, "That isn't in their list any more.")
+    return i
+
+
+@app.get("/api/person/{pid}/title/{t}/{ident}")
+def person_title(pid: int, t: str, ident: int, request: Request):
+    """Something they made that isn't in the library: what it is, and whether it can be requested"""
+    poke = False
+    with db.conn() as c:
+        i, may = _missing(c, request, pid, t, ident), _may_request(request)
+        key, _ = peoplepages.title_key(c, t, ident)
+        wait = not key and may and peoplepages.ready() and peoplepages.want(c, f"s:{ident}")
+        poke = wait
+        r = c.execute("SELECT state, note FROM requests WHERE key=?", (key,)).fetchone() if key and may else None
+        here = c.execute("""SELECT t.id FROM titles t LEFT JOIN credited x ON x.key=t.key WHERE (t.key=? OR x.tmdb=? AND t.kind=?) AND EXISTS(SELECT 1 FROM files WHERE title_id=t.id AND root IN
+                         (SELECT value FROM json_each(?)))""", (key or "", ident, "film" if t == "m" else "show", json.dumps(request.state.acct["libs"]))).fetchone()
+    if poke:
+        peoplepages.poke()
+    return {"t": t, "id": ident, "title": i["title"], "kind": "film" if t == "m" else "show", "year": i["year"], "date": i["date"], "overview": i["about"], "rating": i["rating"], "poster": i["poster"],
+            "genres": peoplepages.genres(i["genres"]), "role": i["role"], "jobs": i["jobs"], "here": here["id"] if here else None, "may_request": may, "wait": wait, "key": key,
+            "request": {"state": r["state"], "said": discover.STATES[r["state"]], "note": r["note"]} if r else None}
+
+
+@app.post("/api/person/{pid}/title/{t}/{ident}/request")
+def person_request(pid: int, t: str, ident: int, request: Request):
+    """The same way as Discover's Request button: admins only, and only at home. The title comes from the saved list, not from the browser."""
+    admin(request)
+    with db.conn() as c:
+        i = _missing(c, request, pid, t, ident)
+        key, tvdb = peoplepages.title_key(c, t, ident)
+        if not key:
+            raise HTTPException(503, "This series is still being looked up. Try again in a few seconds.")
+        r = discover.request(c, request.state.user, {"key": key, "kind": "film" if t == "m" else "show", "tmdb": ident, "tvdb": tvdb, "title": i["title"]})
+        downloads.want(c, request.state.user, key, i["title"])
+    return {"state": r["state"], "said": discover.STATES[r["state"]]}
+
+
+# ---------- 0.70: Pack for a trip (at home only: the files are big, and the way out is the broadband's upload) ----------
+def _pack_subs(f, p, langs):
+    """The text subtitles to put in a packed file, already moved to the timing people set: (WebVTT, language, on at the start)"""
+    subs = _text_subs(f, p)
+    lang = langs.get("sublang", "eng")
+    audio = media.pick_audio(p["audio"], None, langs.get("audio") if langs.get("audio") != "file" else "")
+    on = media.pick_subs(subs, audio["lang"] if audio else "", langs.get("subs", "off"), lang)
+    pick = on or media.pick_subs(subs, "", "always", lang)
+    r = None
+    for _ in range(300 if pick else 0):
+        try:
+            r = _subs(f, pick, 0)
+            if r.status_code != 202:
+                break
+        except HTTPException as e:
+            if e.status_code != 503:            # 503: another video's are being read out
+                break
+        if _stop.is_set():
+            break
+        time.sleep(1)                       # they're being read out of the video
+    return (r.body.decode(), lang, bool(on)) if r is not None and r.status_code == 200 and b"-->" in r.body else None
+
+
+pack.SUBTITLES = _pack_subs
+
+
+def _trip(request, asking=False):
+    if why := pack.why_not():
+        raise HTTPException(409, why)
+    if asking and request.state.acct.get("maxage") is not None and screen.state(request.state.user)["limited"]:       # packed films can't count towards screen time
+        raise HTTPException(403, "This profile has screen time set. Ask a grown-up to pack for you.")
+
+
+def _trip_files(c, request, tid):
+    """[(title, [files], season, ep)] of what's left to watch in one title, in order: a film, or a show from where they'd got to"""
+    t = _title(c, tid, request)
+    if not t:
+        return []
+    rows = [dict(r) for r in c.execute("SELECT f.*, t.key, t.title, t.kind, t.year FROM files f JOIN titles t ON t.id=f.title_id WHERE t.id=? AND f.root IN (SELECT value FROM json_each(?)) ORDER BY season, ep",
+                                        (tid, json.dumps(request.state.acct["libs"])))]
+    mine = {r["path"] for r in c.execute("SELECT path FROM packed WHERE username=? AND key=? AND state<>'failed'", (request.state.user, t["key"]))}
     if not rows:
-        raise HTTPException(404, "Nothing with that person in your library.")
-    return {"name": rows[0]["name"], "photo": next((r["photo"] for r in rows if r["photo"]), ""), "titles": [{"id": r["id"], "role": r["role"]} for r in rows]}
+        return []
+    if rows[0]["kind"] == "film":
+        return [] if any(r["path"] in mine for r in rows) else [rows]
+    prog = {(r["season"], r["ep"]): r for r in c.execute("SELECT * FROM progress WHERE username=? AND key=?", (request.state.user, t["key"]))}
+    eps = {}
+    for r in rows:
+        if r["season"]:                                # not the specials
+            eps.setdefault((r["season"], r["ep"]), []).append(r)
+    order = sorted(eps)
+    seen = lambda k: all((x := prog.get((k[0], e))) and x["done"] for e in range(k[1], max(k[1], eps[k][0]["ep_end"] or 0) + 1))
+    last = max((prog[k]["updated"], k) for k in prog)[1] if prog else None                  # carry on from the last one they watched
+    after = [k for k in order if not last or k >= last or (eps[k][0]["ep_end"] or 0) >= last[1] and k[0] == last[0]]
+    left = [k for k in after if not seen(k)] or [k for k in order if not seen(k)]
+    return [eps[k] for k in left if not any(r["path"] in mine for r in eps[k])]
+
+
+def _trip_words(f):
+    if f["season"] is None:
+        return f["title"]
+    return f"{f['title']} S{f['season']} E{f['ep']}" + (f"–{f['ep_end']}" if (f["ep_end"] or 0) > f["ep"] else "")
+
+
+@app.get("/api/trip")
+def trip(request: Request):
+    """What this person has packed, how it's getting on, and how much more fits"""
+    with db.conn() as c:
+        rows = pack.listing(c, request.state.user)
+        ids = {r["key"]: r["id"] for r in c.execute("SELECT id, key FROM titles")}
+        why = pack.why_not()
+        return {"items": [r | {"title_id": ids.get(r.pop("key"))} for r in rows], "why": why, "room": 0 if why else pack.room(c, request.state.user), "qualities": pack.qualities(), "keep": settings.get("pack", c)["keep"]}
+
+
+@app.post("/api/trip/plan")
+def trip_plan(request: Request, titles: list[int] = Body(max_length=20), hours: float = Body(ge=0.5, le=48), quality: str = Body()):
+    """The next unwatched of each, in turn, until there's enough to fill the hours. Nothing is made yet."""
+    _trip(request, True)
+    if quality not in pack.qualities():
+        raise HTTPException(400, "Pick a size from the list.")
+    with db.conn() as c:
+        lines = [q for q in (_trip_files(c, request, t) for t in dict.fromkeys(titles)) if q]
+        free = pack.room(c, request.state.user)
+    out, secs, skipped, tries = [], 0, [], 0
+    while lines and secs < hours * 3600 and len(out) < pack.MOST and tries < pack.MOST * 2:
+        for q in list(lines):
+            if not q:
+                lines.remove(q)
+                continue
+            if secs >= hours * 3600 and len(out) >= len(set(titles)):         # everything picked gets a turn
+                break
+            f, tries = pack.best(q.pop(0)), tries + 1
+            try:
+                p = media.probe(f)
+                est = pack.plan(p, f["size"], quality)[3]
+            except (media.CantPlay, subprocess.TimeoutExpired) as e:
+                skipped.append({"title": _trip_words(f), "why": str(e) if isinstance(e, media.CantPlay) else "The file took too long to read."})
+                continue
+            out.append({"file": f["id"], "title": _trip_words(f), "name": f["ep_title"] if f["season"] is not None else str(f["year"] or ""), "dur": p["duration"], "size": est})
+            secs += p["duration"]
+    return {"items": out, "skipped": skipped, "secs": secs, "size": sum(x["size"] for x in out), "room": free}
+
+
+@app.post("/api/trip")
+def trip_add(request: Request, files: list[int] = Body(max_length=pack.MOST), quality: str = Body()):
+    _trip(request, True)
+    if quality not in pack.qualities():
+        raise HTTPException(400, "Pick a size from the list.")
+    rows = []
+    with db.conn() as c:
+        found = [_file(c, i, request) for i in dict.fromkeys(files) if i > 0]
+    for f in found:
+        if f["kind"] == "trailer":
+            raise HTTPException(400, "Only films and episodes can be packed.")
+        try:
+            rows.append((f, _trip_words(f), pack.plan(media.probe(f), f["size"], quality)[3]))
+        except media.CantPlay as e:
+            raise HTTPException(400, f"{_trip_words(f)}: {e}")
+    with db.conn() as c:
+        n = _try(pack.add, c, request.state.user, request.state.acct["languages"], rows, quality)
+    pack.wake()
+    return {"added": n}
+
+
+def _packed(c, request, pid):
+    r = c.execute("SELECT * FROM packed WHERE id=? AND username=?", (pid, request.state.user)).fetchone()
+    t = r and c.execute("SELECT id FROM titles WHERE key=?", (r["key"],)).fetchone()
+    if not r or not t or not _title(c, t["id"], request):         # the age limit and libraries count now, not when it was packed
+        raise HTTPException(404, "That isn't packed any more.")
+    return r
+
+
+@app.get("/api/trip/{pid}/file")
+def trip_file(pid: int, request: Request):
+    with db.conn() as c:
+        r = _packed(c, request, pid)
+    if r["state"] != "ready" or not os.path.isfile(pack.file(pid)):
+        raise HTTPException(404, "That one isn't ready yet.")
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", r["title"].replace("–", "-")).strip() or "Tellynest"
+    return FileResponse(pack.file(pid), media_type="video/mp4", filename=f"{name}.mp4", headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/api/trip/{pid}/watched")
+def trip_watched(pid: int, request: Request):
+    """Watched on the trip: ticked off in the library, and the packed copy goes"""
+    with db.conn() as c:
+        r = _packed(c, request, pid)
+        for ep in range(r["ep"] or 0, max(r["ep"] or 0, r["ep_end"] or 0) + 1):
+            c.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?,0,1,1,?)", (request.state.user, r["key"], r["season"] or 0, ep, int(time.time())))
+        if r["key"].startswith("film:"):
+            _seen(c, request, r["key"])
+        pack.remove(c, request.state.user, pid)
+    pack.drop_file(pid)
+    return {"ok": True}
+
+
+@app.post("/api/trip/{pid}/remove")
+def trip_remove(pid: int, request: Request):
+    with db.conn() as c:
+        if not pack.remove(c, request.state.user, pid):
+            raise HTTPException(404, "That isn't packed any more.")
+    pack.drop_file(pid)
+    return {"ok": True}
+
+
+@app.get("/api/settings/tmdb")
+def tmdb_get(request: Request):
+    admin(request)
+    with db.conn() as c:
+        return peoplepages.status(c)
+
+
+@app.post("/api/settings/tmdb")
+def tmdb_save(request: Request, key: str = Body("", embed=True, max_length=400)):
+    admin(request)
+    try:
+        return {"said": peoplepages.save_key(key)}
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 def _title(c, tid, request, soon=False):
@@ -558,13 +840,47 @@ def _best_copy(f, p, quality, caps, track, asked, lang, request):
     return f, p, quality, use
 
 
+def _when(f, name):
+    try:
+        return int(os.stat(os.path.join(os.path.dirname(f["path"]), name)).st_mtime)
+    except OSError:
+        return 0
+
+
+def _text_subs(f, p0):
+    """The subtitles that are text: files next to the video, then the ones inside it"""
+    def known(lang):                # Film.en.forced.srt, and now and then Film.forced.en.srt
+        return next((x for x in lang.split(".") if media.language(x)), lang.split(".")[0])
+    subs = [{"id": f"f{i}", "name": lang, "lang": known(lang), "forced": "forced" in lang.lower().split("."), "deaf": bool({"sdh", "cc", "hi"} & set(lang.lower().split(".")[1:])),  "v": _when(f, n), "file": n, "ours": bool(bazarr.tag(f["path"], n))} for i, (n, lang) in enumerate(media.sidecars(f["path"]))]
+    subs += [{"id": f"e{x['index']}", "lang": x["lang"], "forced": x["forced"] or "forced" in x["title"].lower(), "deaf": bool(re.search(r"\b(sdh|cc|hearing)\b", x["title"], re.I)),
+              "name": " ".join(filter(None, [x["lang"], x["title"], "(forced)" if x["forced"] and "forced" not in x["title"].lower() else ""])) or "Subtitle"}
+             for x in p0["subs"]]
+    for x in subs:
+        x["shift"] = _shift(f, x["id"])
+    return subs
+
+
+def _sub_help(request, f, subs):
+    """0.69: what the player may offer for these subtitles, or None: not for kids' profiles, extras or recordings"""
+    if f["id"] < 0 or f["kind"] == "trailer" or request.state.acct.get("maxage") is not None or not subfix.ready(f["root"]):
+        return None
+    with db.conn() as c:
+        return subfix.offer(c, f, subs, request.state.acct["languages"]["sublang"])
+
+
 @app.post("/api/play/{fid}")
 def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str = Body("auto"), audio: int | None = Body(None),
-         hevc: bool = Body(False), hevc10: bool = Body(False), hdr: bool | None = Body(None), dv: bool = Body(False), surround: bool = Body(False), replaces: str | None = Body(None), cast: bool = Body(False), airplay: bool = Body(False), burn: int | None = Body(None, ge=0, le=999)):
+         hevc: bool = Body(False), hevc10: bool = Body(False), hdr: bool | None = Body(None), dv: bool = Body(False), surround: bool = Body(False), replaces: str | None = Body(None), cast: bool = Body(False), airplay: bool = Body(False), burn: int | None = Body(None, ge=0, le=999), sound: str = Body("normal")):
     if why := screen.blocked(request.state.user):          # 0.52: screen time; 403, never 401, so nobody is signed out
         raise HTTPException(403, why)
     if not settings.get("audio")["surround"]:       # switched off in Settings > Audio: stereo everywhere
         surround = False
+    never = bool(settings.get("encode")["never"])
+    if never:                   # nothing may be converted: the original, and no subtitles drawn into it
+        quality, burn = "best", None
+    media.visitor.set(bool(request.state.outside))
+    if cast and CAST_URL and not anywhere.on():         # it's sent to the outside address, even at home
+        raise HTTPException(409, "Chromecast needs Anywhere Access, and it's switched off. The server's owner can switch it on in Settings.")
     if cast:                    # what every Chromecast can show: H.264 up to 1080p, no HDR, stereo
         hevc = hevc10 = dv = surround = False
         hdr = False
@@ -584,7 +900,7 @@ def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str 
             f, p, quality, use = _best_copy(mine, p0, quality, caps, track, audio is not None, lang, request)
         else:                                       # the subtitle belongs to this file, so this file it is
             f, p, use = mine, p0, track["index"] if track else None
-        s = media.start(request.state.user, f, p, quality, caps, use, start, replaces, request.state.acct["streams"], lang, highest(request), this_device(request), burn)
+        s = media.start(request.state.user, f, p, quality, caps, use, start, replaces, request.state.acct["streams"], lang, highest(request), this_device(request), burn, sound)
         f = mine            # the place, the subtitles and the sound list all belong to the file that was asked for
         s.label = f["title"] + (f" S{f['season']} E{f['ep']}" if f["kind"] == "show" else "")
         g = dict(f)          # a recording has no title
@@ -595,16 +911,12 @@ def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str 
         raise HTTPException(415, str(e))
     except media.Busy as e:
         raise HTTPException(503, str(e))
-    def known(lang):                # Film.en.forced.srt, and now and then Film.forced.en.srt
-        return next((x for x in lang.split(".") if media.language(x)), lang.split(".")[0])
-    subs = [{"id": f"f{i}", "name": lang, "lang": known(lang), "forced": "forced" in lang.lower().split("."), "deaf": bool({"sdh", "cc", "hi"} & set(lang.lower().split(".")[1:]))} for i, (_, lang) in enumerate(media.sidecars(f["path"]))]
-    subs += [{"id": f"e{x['index']}", "lang": x["lang"], "forced": x["forced"] or "forced" in x["title"].lower(), "deaf": bool(re.search(r"\b(sdh|cc|hearing)\b", x["title"], re.I)),
-              "name": " ".join(filter(None, [x["lang"], x["title"], "(forced)" if x["forced"] and "forced" not in x["title"].lower() else ""])) or "Subtitle"}
-             for x in p0["subs"]]
+    subs = _text_subs(f, p0)
     want = request.state.acct["languages"]
     first = None if f["kind"] == "trailer" else media.pick_subs(subs, track["lang"] if track else "", want["subs"], want["sublang"])
+    helped = _sub_help(request, f, subs)
     subs += [{"id": f"p{x['index']}", "lang": x["lang"], "forced": x["forced"], "deaf": False, "pic": True,
-              "name": " ".join(filter(None, [x["lang"], x["title"], "(forced)" if x["forced"] else "", "(burned in)"]))} for x in p0.get("pics", [])]
+              "name": " ".join(filter(None, [x["lang"], x["title"], "(forced)" if x["forced"] else "", "(burned in)"]))} for x in p0.get("pics", []) if not never]
     if s.burn is not None:
         first = f"p{s.burn}"
     v = p["video"]
@@ -614,15 +926,17 @@ def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str 
     kind = ("dv" if s.dv else {"pq": "hdr10", "hlg": "hlg"}.get(v.get("range"))) if s.mode == "copy" else None
     return {"sid": s.id, "url": f"/hls/{s.id}/{'master' if front else 'index'}.m3u8", "range": kind, "fps": v.get("fps") or 0, "width": v["w"] if s.mode == "copy" else 0, "offset": s.start, "sub": first,
             "size": media.size_of(v) if s.mode == "copy" else min(s.height, media.size_of(v)), "need": media.pace(mine, p0),
-            "best": min(media.size_of(p0["video"]), highest(request) or 9999), "sound": media.sound_name(s.audio, s.surround),
+            "best": min(media.size_of(p0["video"]), highest(request) or 9999), "sound": media.sound_name(s.audio, s.surround, s.tone), "tone": s.tone,
             "previews": sheets, "intro": intro, "credits": credits, "chapters": media.chapters(mine, p0) if fid > 0 else [],
             "duration": p["duration"], "mode": s.mode,
-            "engine": s.engine, "height": s.height, "audio": track["index"] if track else None, "subs": subs,
+            "engine": s.engine, "height": s.height, "audio": track["index"] if track else None, "subs": subs, "subhelp": helped,
             "audios": [{"index": a["index"], "name": " ".join(filter(None, [a["lang"], a["title"], f"{a['ch']} ch"]))} for a in p0["audio"]],
             "cast": cast_links(s, request) if cast else None, "airplay": airplay_link(s, request) if airplay else None}
 
 
 def airplay_link(s, request):
+    if CAST_URL and not anywhere.on():          # the Apple TV would be sent to an address that's switched off
+        return None
     hevc = not s.live and s.mode == "copy" and s.p["video"]["codec"] == "hevc"
     return f"{cast_links(s, request)['url'][:-len('index.m3u8')]}{'master' if hevc or s.live and s.range else 'index'}.m3u8"
 
@@ -677,10 +991,10 @@ def cast_hls(sid: str, key: str, name: str):
 
 
 @app.get("/cast/{sid}/{key}/subs/{sub}.vtt")
-def cast_subs(sid: str, key: str, sub: str, offset: float = 0):
+def cast_subs(sid: str, key: str, sub: str, offset: float = 0, shift: float | None = None):
     s = _cast_session(sid, key)
     s.touched = time.time()
-    return _subs(s.asked, sub, offset)
+    return _subs(s.asked, sub, offset, shift)
 
 
 def _hls(s, name, steady):
@@ -728,9 +1042,9 @@ def live_allowed(request):
 
 
 @app.get("/api/live")
-def live_list(request: Request):
+def live_list(request: Request, list: int | None = None):
     live_allowed(request)
-    return live.channels(request.state.user)
+    return live.channels(request.state.user, list)
 
 
 @app.get("/api/live/search")
@@ -865,9 +1179,9 @@ def live_pic(pid: str, request: Request):
 
 
 @app.get("/api/live/guide")
-def live_grid(request: Request, start: int = 0):
+def live_grid(request: Request, start: int = 0, list: int | None = None):
     live_allowed(request)
-    return live.grid(start, request.state.user)
+    return live.grid(start, request.state.user, list)
 
 
 @app.get("/api/live/{cid}/guide")
@@ -942,6 +1256,7 @@ def live_play(cid: int, request: Request, quality: str = Body("auto"), replaces:
     if why := screen.blocked(request.state.user):
         raise HTTPException(403, why)
     surround = surround and settings.get("audio")["surround"]
+    media.visitor.set(bool(request.state.outside))
     try:
         s = live.start(request.state.user, cid, quality, replaces, request.state.acct["streams"], audio, surround, request.state.acct["languages"]["audio"], this_device(request), hdr,
                        request.state.role == "admin")
@@ -999,7 +1314,7 @@ def progress(fid: int, request: Request, pos: float = Body(ge=0), dur: float = B
     """Also the heartbeat that keeps a paused video's session alive."""
     s = media.get(sid, request.state.user) if sid else None
     if s:
-        s.touched = time.time()
+        s.touched, s.pos = time.time(), pos
     with db.conn() as c:
         f = _file(c, fid, request)
         if f["kind"] == "trailer":          # watching a trailer isn't watching the film
@@ -1354,17 +1669,93 @@ def watched(tid: int, request: Request, season: int = Body(0), ep: int = Body(0)
     return {"ok": True}
 
 
+@app.post("/api/subs/{fid}/help")
+def subs_help(fid: int, request: Request, what: str = Body(max_length=10), sub: str = Body("", max_length=10)):
+    """0.69: find subtitles, try different ones, fix their timing or put the old ones back; Bazarr does it"""
+    with db.conn() as c:
+        f = _file(c, fid, request)
+    if what not in subfix.WHAT:
+        raise HTTPException(400, "That isn't something it can do.")
+    if _sub_help(request, f, []) is None:
+        raise HTTPException(403, "That isn't available for this one.")
+    m, found = re.fullmatch(r"f(\d{1,4})", sub), media.sidecars(f["path"])
+    name = found[int(m[1])][0] if m and int(m[1]) < len(found) else ""
+    lang = next((k for k, v in media.CODES.items() if len(k) == 2 and v == request.state.acct["languages"]["sublang"]), "en")
+    with db.conn() as c:
+        u = c.execute("SELECT display FROM users WHERE username=?", (request.state.user,)).fetchone()
+        try:
+            jid = subfix.ask(c, request.state.user, request.state.role == "admin", (u and u["display"]) or request.state.user, f, what, name, lang)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+    subfix.poke()
+    return {"job": jid}
+
+
+@app.get("/api/subs/{fid}/help/{jid}")
+def subs_helped(fid: int, jid: int, request: Request):
+    with db.conn() as c:
+        f = _file(c, fid, request)
+        r = subfix.answer(c, jid, request.state.user)
+    if not r or r["path"] != f["path"]:
+        raise HTTPException(404)
+    if r["state"] in ("queued", "claimed"):
+        return {"wait": True}
+    subs = _text_subs(f, media.probe(f))
+    return {"wait": False, "ok": r["state"] == "done", "note": r["note"], "changed": bool(r["changed"]), "subs": subs,
+            "sub": next((s["id"] for s in subs if r["name"] and s.get("file") == r["name"]), None), "subhelp": _sub_help(request, f, subs)}
+
+
 @app.get("/api/subs/{fid}/{sub}")
-def subs(fid: int, sub: str, request: Request, offset: float = 0):
+def subs(fid: int, sub: str, request: Request, offset: float = 0, shift: float | None = None):
     m = re.fullmatch(r"([fe])(\d{1,4})", sub)
     if not m:
         raise HTTPException(404)
     with db.conn() as c:
         f = _file(c, fid, request)
-    return _subs(f, sub, offset)
+    return _subs(f, sub, offset, shift)
 
 
-def _subs(f, sub, offset):
+def _sub_key(f, sub):
+    """(name, stamp) of a subtitle that stay right when another one is added next to it, or None. The stamp changes when it's replaced,
+    and then the old timing no longer counts."""
+    m = re.fullmatch(r"([fe])(\d{1,4})", sub)
+    if not m:
+        return None
+    try:
+        if m[1] == "e":
+            return sub, int(os.stat(f["path"]).st_mtime)
+        found = media.sidecars(f["path"])
+        name = found[int(m[2])][0]
+        return "f:" + name, int(os.stat(os.path.join(os.path.dirname(f["path"]), name)).st_mtime)
+    except (OSError, IndexError):
+        return None
+
+
+def _shift(f, sub):
+    if not (k := _sub_key(f, sub)):
+        return 0
+    with db.conn() as c:
+        r = c.execute("SELECT shift FROM sub_shift WHERE path=? AND sub=? AND stamp=?", (f["path"], *k)).fetchone()
+    return r["shift"] if r else 0
+
+
+@app.post("/api/subs/{fid}/{sub}/shift")
+def subs_shift(fid: int, sub: str, request: Request, shift: float = Body(embed=True, ge=-120, le=120)):
+    """0.66: move one file's subtitles earlier (less) or later (more), for everybody who watches it"""
+    with db.conn() as c:
+        f = dict(_file(c, fid, request))
+    if not (k := _sub_key(f, sub)):
+        raise HTTPException(404, "Those subtitles have gone.")
+    with db.conn() as c:
+        if shift:
+            c.execute("INSERT OR REPLACE INTO sub_shift VALUES(?,?,?,?)", (f["path"], *k, round(shift, 2)))
+        else:
+            c.execute("DELETE FROM sub_shift WHERE path=? AND sub=?", (f["path"], k[0]))
+    return {"shift": round(shift, 2)}
+
+
+def _subs(f, sub, offset, shift=None):
+    """shift: the timing to use now; left out, the one that was saved"""
     m = re.fullmatch(r"([fe])(\d{1,4})", sub)
     if not m:
         raise HTTPException(404)
@@ -1384,7 +1775,7 @@ def _subs(f, sub, offset):
             raise HTTPException(503, str(e))
         if text is None:
             return JSONResponse({"wait": True}, status_code=202)
-    return Response(media.to_vtt(text, offset), media_type="text/vtt")
+    return Response(media.to_vtt(text, offset - (_shift(f, sub) if shift is None else shift)), media_type="text/vtt")
 
 
 # ---- My profile: your watch history, your reviews and some totals ----
@@ -1425,29 +1816,46 @@ def my_profile(request: Request):
 
 # ---- your own account ----
 def _plex_of(request):
+    if request.state.acct["maxage"] is not None:
+        raise HTTPException(403, "This isn't available on this profile.")
     with db.conn() as c:
-        return c.execute("SELECT plex, plex_at FROM users WHERE username=?", (request.state.user,)).fetchone()
+        return c.execute("SELECT u.plex, u.plex_at, u.plex_off, u.plex_ask, COALESCE(p.role, u.role) role FROM users u LEFT JOIN users p ON p.username=u.parent WHERE u.username=?", (request.state.user,)).fetchone()
 
 
 @app.get("/api/account/plex")
 def account_plex(request: Request):
-    """Whether this person follows a Plex user (an admin chooses which), and when it last caught up"""
+    """Account > Import from Plex. pick: an admin at home chooses for themselves; anyone else asks, so nobody can take someone else's history"""
     r = _plex_of(request)
-    if r["plex"] is None or not plex.available():
-        return {"linked": None}
+    if not plex.available():
+        return {"linked": None, "ready": False}
+    out = {"linked": None, "ready": True, "asked": r["plex_ask"], "nightly": not r["plex_off"], "server": bool(settings.get("plex_sync")), "at": r["plex_at"], "owner": r["role"] == "admin"}
     try:
-        name = plex.people().get(r["plex"], {}).get("name") or "your Plex user"
+        everyone = plex.people() if r["plex"] is not None or request.state.role == "admin" else {}
     except ValueError:
-        name = "your Plex user"
-    return {"linked": name, "at": r["plex_at"]}
+        everyone = {}
+    if r["plex"] is not None:
+        out["linked"] = everyone.get(r["plex"], {}).get("name") or "your Plex user"
+    if request.state.role == "admin":
+        out |= {"me": request.state.user, "plex": r["plex"], "pick": [{"id": k, "name": v["name"]} for k, v in sorted(everyone.items(), key=lambda x: x[1]["name"].lower())]}
+    return out
 
 
 @app.post("/api/account/plex")
-def account_plex_bring(request: Request):
+def account_plex_bring(request: Request, what: str = Body("bring", embed=True), on: bool = Body(True, embed=True)):
     """Only ever the Plex user an admin linked: nobody can pick someone else's history"""
     r = _plex_of(request)
+    if what == "ask":
+        if r["plex"] is not None or r["role"] == "admin" or not plex.available():
+            raise HTTPException(400, "There's nothing to ask for.")
+        plex.ask(request.state.user, on)
+        return {"ok": True}
     if r["plex"] is None:
         raise HTTPException(400, "Your account isn't linked to Plex. Ask an admin.")
+    if what == "nightly":
+        plex.nightly(request.state.user, on)
+        return {"ok": True}
+    if what != "bring":
+        raise HTTPException(400, "Choose something from the page.")
     return {"added": _try(plex.bring, request.state.user, r["plex"], None, r["plex_at"])}
 
 
@@ -1643,6 +2051,26 @@ def setup_folders_save(request: Request, pick: dict = Body(embed=True)):
     return {"ok": True}
 
 
+@app.get("/api/settings/bazarr")
+def bazarr_get(request: Request):
+    admin(request)
+    with db.conn() as c:
+        return subfix.status(c)
+
+
+@app.post("/api/settings/bazarr")
+def bazarr_save(request: Request, change: dict = Body(embed=True)):
+    admin(request)
+    _sportarr(subfix.save, change)
+    return {"ok": True}
+
+
+@app.post("/api/settings/bazarr/test")
+def bazarr_test(request: Request, kind: str = Body(max_length=10), url: str = Body(max_length=300), key: str = Body("", max_length=100)):
+    admin(request)
+    return _sportarr(subfix.test, kind, url, key)
+
+
 @app.get("/api/settings/arrs")
 def arrs_get(request: Request):
     admin(request)
@@ -1816,7 +2244,8 @@ def _menu(user):
         rorder.insert(rorder.index("onnow") + 1 if "onnow" in rorder else len(rorder), "sport")
     return {"order": order + [x for x in MENU if x not in order], "hidden": [x for x in m.get("hidden", []) if x in MENU and x != "home"],
             "rows": {"order": rorder + [x for x in ROWS if x not in rorder], "hidden": [x for x in rows.get("hidden", []) if x in ROWS]},
-            "look": _look(m.get("look"))}
+            "look": _look(m.get("look")), "sound": m.get("sound") if m.get("sound") in media.TONES else "normal",
+            "trailers": m["trailers"] if m.get("trailers") in (0, 1, 2) and type(m["trailers"]) is int else 0, "advanced": m.get("advanced") is True}
 
 
 # how Tellynest looks for each person: the first choice of each is the usual one
@@ -1858,6 +2287,68 @@ def own_look(request: Request, look: dict = Body(embed=True)):
         raise HTTPException(400, "Unknown choice.")
     _menu_save(request.state.user, look=_look(look))
     return _menu(request.state.user)
+
+
+@app.post("/api/account/sound")
+def own_sound(request: Request, sound: str = Body(embed=True)):
+    """How this person likes the sound. The website asks for it with each film: an Apple TV that doesn't ask keeps its Dolby."""
+    if sound not in media.TONES:
+        raise HTTPException(400, "Unknown choice.")
+    _menu_save(request.state.user, sound=sound)
+    return {"sound": sound}
+
+
+@app.post("/api/account/trailers")
+def own_trailers(request: Request, trailers: int = Body(embed=True, ge=0, le=2)):
+    """0.70: how many coming-soon trailers this person gets before a film. Nobody gets any until they choose to."""
+    _menu_save(request.state.user, trailers=trailers)
+    return {"trailers": trailers}
+
+
+@app.post("/api/account/advanced")
+def own_advanced(request: Request, on: bool = Body(embed=True)):
+    """0.71: whether this admin sees the technical settings"""
+    admin(request)
+    _menu_save(request.state.user, advanced=on)
+    return {"on": on}
+
+
+def checklist(c):
+    """0.71: what a new install could still do, or None: when it's all done or put away, and on servers from before this"""
+    x = settings.get("checklist", c)
+    if not x["on"]:
+        return None
+    done = {"folders": bool(c.execute("SELECT 1 FROM titles LIMIT 1").fetchone()), "live": bool(live.playlist_url()),
+            "family": c.execute("SELECT COUNT(*) FROM users WHERE parent IS NULL").fetchone()[0] > 1 or bool(c.execute("SELECT 1 FROM invites LIMIT 1").fetchone()),
+            "away": bool(CAST_URL), "apps": arrs.host_jobs() or any(a["key"] for a in arrs.status()["arrs"].values())}
+    left = [{"id": k, "done": v} for k, v in done.items() if k not in x["skip"]]
+    return left if any(not i["done"] for i in left) else None
+
+
+@app.post("/api/setup/checklist")
+def checklist_skip(request: Request, skip: str = Body(embed=True, max_length=20)):
+    admin(request)
+    x = settings.get("checklist")
+    _try(settings.save, {"checklist": x | ({"on": 0} if skip == "all" else {"skip": sorted({*x["skip"], skip})})})
+    return {"ok": True}
+
+
+@app.get("/api/title/{tid}/before")
+def before_film(tid: int, request: Request):
+    """The trailers to show before this film: films that aren't out yet, of the same kind. None at all is fine: nothing else is shown instead."""
+    n, child = _menu(request.state.user)["trailers"], request.state.acct.get("maxage") is not None
+    with db.conn() as c:
+        t = _title(c, tid, request)
+        if not t or not n or not t["key"].startswith("film:"):
+            return {"trailers": []}
+        kinds = set(json.loads(c.execute("SELECT genres FROM titles WHERE id=?", (tid,)).fetchone()["genres"]))
+        roots = json.dumps(request.state.acct["libs"])
+        soon = c.execute("""SELECT t.id, t.title, t.genres, t.cert, f.id file FROM titles t JOIN files f ON f.title_id=t.id AND f.size>50000 AND f.root IN (SELECT 'soon:' || value FROM json_each(?))
+                WHERE t.kind='film' AND t.id<>? AND NOT EXISTS(SELECT 1 FROM files x WHERE x.title_id=t.id AND x.root NOT LIKE '%:%') GROUP BY t.id""", (roots, tid)).fetchall()
+    fit = [(len(kinds & set(json.loads(r["genres"]))), secrets.randbelow(1000), r) for r in soon if _age_ok(request, r["cert"]) and (r["cert"] or not child)]        # not rated yet: not for children
+    fit = sorted((x for x in fit if x[0]), key=lambda x: x[:2], reverse=True)[:max(n * 2, 3)]              # the closest few, a different one each time
+    secrets.SystemRandom().shuffle(fit)
+    return {"trailers": [{"id": r["file"], "title": r["title"]} for _, _, r in fit[:n]]}
 
 
 @app.get("/api/home/season")
@@ -2033,6 +2524,7 @@ def _played(request, what, tid, season, ep, live_, s):
     """Remember a sitting for Activity. Seeking or changing the sound starts a new stream, so the same thing within 3 hours is the same sitting."""
     try:
         now = int(time.time())
+        auth.device_watched(request.state.token, what)
         with db.conn() as c:
             r = c.execute("""SELECT rowid FROM plays WHERE username=? AND what=? AND last>? ORDER BY last DESC LIMIT 1""", (request.state.user, what, now - 3 * 3600)).fetchone()
             if r:
@@ -2097,6 +2589,31 @@ def watching_now():
             for s in list(media.sessions.values())]
 
 
+def watching_cards():
+    """The same for the dashboard's cards: the picture, how far in, who, on what, and how much data it takes"""
+    devs, now, out = {d["mark"]: d for d in auth.devices("")}, int(time.time()), []
+    with db.conn() as c:
+        people = {r["username"].lower(): r for r in c.execute("SELECT username, parent, display, picture FROM users")}
+        for w in watching_now():
+            s = media.sessions.get(w["sid"])
+            if not s:
+                continue
+            u, d, f, v = people.get(s.user.lower()), devs.get(s.device) or {}, s.file or {}, (s.p or {}).get("video") or {}
+            w |= {"who": (f"{u['parent']} › {u['display']}" if u["parent"] else u["username"]) if u else s.user, "face": u["picture"] if u else "", "device": d.get("name") or "A browser",
+                  "kind": "tv" if d.get("tv") else d.get("kind") or "", "outside": bool(s.outside), "title_id": None, "ep": None, "logo": None, "prog": None, "pos": None, "dur": None}
+            if s.live:
+                ch = getattr(s, "channel", {})
+                p = c.execute("SELECT title, start, stop FROM live_prog WHERE channel=? AND start<=? AND stop>? ORDER BY start DESC LIMIT 1", (ch.get("id"), now, now)).fetchone()
+                w |= {"logo": ch.get("logo") or None, "prog": dict(p) if p else None, "rate": round(s.kbps / 1000, 1), "size": s.height, "hdr": bool(getattr(s, "range", ""))}
+            else:
+                dur = (s.p or {}).get("duration") or 0
+                w |= {"title_id": f.get("title_id"), "ep": [f["season"], f["ep"]] if f.get("season") is not None and f.get("ep") else None, "pos": round(s.start if s.pos is None else s.pos), "dur": round(dur),
+                      "size": media.size_of(v) if s.mode == "copy" and v else s.height, "hdr": bool(s.mode == "copy" and (v.get("range") or v.get("dv"))),
+                      "rate": round((f.get("size") or 0) * 8 / dur / 1e6, 1) if s.mode == "copy" and dur else round((s.kbps or 0) / 1000, 1)}
+            out.append(w)
+    return out
+
+
 _gpu = {"at": 0, "is": None}
 
 
@@ -2127,12 +2644,13 @@ def dashboard(request: Request):
         libs = lib_rows(c)
         people = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         off = set(settings.get("hidden", c))
-        channels = sum(r["id"] not in off for r in c.execute("SELECT id FROM live_channels"))
+        channels = sum(r["id"] not in off for r in c.execute(f"SELECT id FROM live_channels WHERE id {live.MAIN}"))
         rec = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM recordings GROUP BY status")}
+        todo = checklist(c)
         soon = c.execute("SELECT title, chname, start FROM recordings WHERE status='scheduled' AND stop>? ORDER BY start LIMIT 1", (now,)).fetchone()
     errors = [x for x in (library.state["error"], live.state["error"] if live.playlist_url() else None, backup.state["error"]) if x]
     made = backup.listing()
-    return {"watching": watching_now(), "gpu": graphics(), "libs": libs, "people": people, "free": shutil.disk_usage(library.MEDIA).free, "scan": library.state,
+    return {"todo": todo, "watching": watching_cards(), "gpu": graphics(), "libs": libs, "people": people, "free": shutil.disk_usage(library.MEDIA).free, "scan": library.state,
             "live": {"channels": channels, "last": live.state["last"]} if live.playlist_url() else None, "recordings": rec, "next": dict(soon) if soon else None,
             "errors": errors, "problems": list(problems)[::-1][:10], "backup": made[0] if made else None, "version": VERSION, "started": STARTED,
             "load": round(os.getloadavg()[0] / (os.cpu_count() or 1) * 100), "ldoctor": ldoctor.summary()}
@@ -2184,7 +2702,7 @@ def settings_read(request: Request):
     with db.conn() as c:
         _, done, all_ = previews.work()
         return {"previews": {"on": settings.get("previews", c), "done": done, "all": all_, "doing": previews.state["doing"]}, "libs": lib_rows(c), "scan_hours": settings.get("scan_hours", c), "backup": settings.get("backup", c), "scan": library.state, "backups": backup.listing(),
-                "convert": settings.get("convert", c), "gpu": (graphics() or {}).get("name"), "audio": settings.get("audio", c), "plex_sync": settings.get("plex_sync", c),
+                "pack": settings.get("pack", c), "convert": settings.get("convert", c), "encode": settings.get("encode", c), "reach": settings.get("reach", c), "encode_usual": settings.DEFAULTS["encode"], "gpu": (graphics() or {}).get("name"), "audio": settings.get("audio", c), "plex_sync": settings.get("plex_sync", c),
                 "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()]}
 
 
@@ -2194,8 +2712,8 @@ def settings_plex(request: Request):
     if not plex.available():
         return {"people": None, "accounts": []}
     with db.conn() as c:
-        links = [{"username": r["username"], "label": f"{r['parent']} › {r['display']}" if r["parent"] else r["username"], "plex": r["plex"], "at": r["plex_at"]}
-                 for r in c.execute("SELECT username, parent, display, plex, plex_at FROM users ORDER BY COALESCE(parent, username) COLLATE NOCASE, parent IS NOT NULL, display")]
+        links = [{"username": r["username"], "label": f"{r['parent']} › {r['display']}" if r["parent"] else r["username"], "plex": r["plex"], "at": r["plex_at"], "off": bool(r["plex_off"]), "asked": bool(r["plex_ask"])}
+                 for r in c.execute("SELECT username, parent, display, plex, plex_at, plex_off, plex_ask FROM users ORDER BY COALESCE(parent, username) COLLATE NOCASE, parent IS NOT NULL, display")]
     return _try(plex.listing) | {"accounts": [p["username"] for p in auth.people()], "links": links, "sync": settings.get("plex_sync"),
                                  "invited": [i["plex"] for i in auth.invites() if i["plex"] is not None]}
 
@@ -2250,6 +2768,36 @@ def settings_guide(request: Request):
     return {"ok": True}
 
 
+with open(os.path.join(HERE, "news.json"), encoding="utf-8") as _f:          # 0.63: What's new on the About page. The first one is this version
+    NEWS = json.load(_f)
+
+
+@app.get("/api/news")
+def news(request: Request):
+    boss = request.state.role == "admin"
+    return [{"version": n["version"], "when": n["when"], "all": n["all"], "admin": n["admin"] if boss else []} for n in NEWS]
+
+
+@app.get("/api/settings/anywhere")
+def anywhere_read(request: Request):
+    admin(request)
+    return anywhere.overview(CAST_URL)
+
+
+@app.post("/api/settings/anywhere")
+def anywhere_save(request: Request, changes: dict = Body()):
+    admin(request)
+    _try(anywhere.save, changes)
+    return {"ok": True}
+
+
+@app.post("/api/people/{name}/away")
+def person_away(name: str, request: Request, on: bool = Body(embed=True)):
+    admin(request)
+    _try(anywhere.allow, name, on)
+    return {"ok": True}
+
+
 @app.get("/api/settings/network")
 def settings_network(request: Request):
     admin(request)
@@ -2284,6 +2832,8 @@ def settings_test(request: Request):
 def settings_save(request: Request, changes: dict = Body()):
     admin(request)
     before = set(settings.libs_on())
+    if "anywhere" in changes:                       # this one also has to tell the server's job
+        _try(anywhere.save, changes.pop("anywhere"))
     _try(settings.save, changes)
     on = set(settings.libs_on())
     for s in list(media.sessions.values()):
@@ -2294,10 +2844,48 @@ def settings_save(request: Request, changes: dict = Body()):
     return {"ok": True}
 
 
+@app.get("/api/settings/converting")
+def converting_now(request: Request):
+    admin(request)
+    with db.conn() as c:
+        packs = {"used": pack.used(c), "files": c.execute("SELECT count(*) FROM packed WHERE state='ready'").fetchone()[0], "waiting": c.execute("SELECT count(*) FROM packed WHERE state IN ('queued','working')").fetchone()[0], "why": pack.why_not()}
+    return {"rows": converting.rows(), "packs": packs, "gpu": graphics(), "load": round(os.getloadavg()[0] / (os.cpu_count() or 1) * 100), "space": converting.space()}
+
+
+@app.post("/api/settings/converting/test")
+def converting_test(request: Request):
+    admin(request)
+    return _try(converting.test)
+
+
+@app.post("/api/settings/looks")
+def converting_looks(request: Request, another: bool = Body(False, embed=True)):
+    admin(request)
+    return {"looks": _try(converting.looks, another)}
+
+
+@app.get("/api/settings/looks/{sample}/{look}.jpg")
+def converting_look(sample: str, look: str, request: Request):
+    admin(request)
+    f = converting.picture(sample, look)
+    if not f:
+        raise HTTPException(404, "There's no such picture.")
+    return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
 @app.get("/api/devices")
 def device_list(request: Request):
+    """Settings > Connected Devices: everything signed in, and what it's playing now"""
     admin(request)
-    return auth.devices(request.state.token)
+    now = {s.device: s.label for s in list(media.sessions.values()) if s.device}
+    return [d | {"playing": now.get(d.pop("mark"))} for d in auth.devices(request.state.token)]
+
+
+@app.post("/api/devices/{rid}/name")
+def device_name(rid: int, request: Request, name: str = Body(..., embed=True)):
+    admin(request)
+    _try(auth.device_rename, rid, name)
+    return {"ok": True}
 
 
 @app.post("/api/devices/{rid}/remove")

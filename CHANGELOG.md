@@ -1,8 +1,26 @@
 # Changelog
 
-## Unreleased (0.61.4)
+## Unreleased (0.71.1)
 
 Not released yet.
+
+Added since 0.61.4:
+
+- Quick setup or Full setup, a list of what's left to do, and technical settings hidden until you ask for them.
+- Pack for a trip: smaller copies of the next episodes, chosen by how many hours you need.
+- People pages with someone's whole list of films and shows (needs your own TMDB key).
+- Trailers before films, off at first.
+- Subtitles from Bazarr, with sound and subtitle buttons in the player.
+- Country lists, DAZN and pay-per-view sections in Live TV, and an import from Tunerkit with an undo.
+- BBC, ITV and other free channels count when looking for a game, and HDHomeRun channel names match the guide.
+- Settings > Connected Devices, Reports with library health in it, and picture cards for what's being watched.
+- 4K away from home, if you choose it.
+- Each person can ask for their own Plex history to be brought over.
+- A closed live channel gives its connection back after about 5 seconds.
+
+## 0.61.4
+
+Not released.
 
 Added since 0.53.0:
 
