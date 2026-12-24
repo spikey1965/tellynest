@@ -1540,7 +1540,7 @@ function openLive(ch, mini) {
 
 // ---------- TV guide: the same grid as Tunerkit ----------
 const sportOnly = () => localStorage.liveSport === "1" && live.list.some(c => c.sport);        // 0.61: Live TV without everything that isn't sport
-const tvg = {start: 0, run: 0, all: false, d: null, timer: 0, scroll: 0};
+const tvg = {start: 0, run: 0, all: false, d: null, timer: 0, scroll: 0, at: null};        // at: the section it was last opened on
 async function gridPage(quiet) {
   clearInterval(tvg.timer); const run = ++tvg.run;
   const here = () => onLive() && (!P || P.mini) && LIB && run === tvg.run;
@@ -1550,10 +1550,10 @@ async function gridPage(quiet) {
   const go = t => { tvg.start = t; gridPage(); }, at = (days, hour) => { const x = new Date(); x.setDate(x.getDate() + days); if (hour != null) x.setHours(hour, 0, 0, 0); return Math.floor(x / 1000); };
   const listed = c => c.now || c.next || d.rows[c.id], groups = [...new Set(live.list.map(c => c.group))];
   if (live.group && live.group !== "*" && !groups.includes(live.group)) live.group = "";
-  // 0.64: DAZN, PPV: a section of its own. All its channels show, the ones with an event first
+  // 0.64: DAZN, PPV: a section of its own. All its channels show. 0.75.7: in number order, and it opens at the first event that's on or coming
   const sections = [...new Set(live.list.filter(c => c.slot != null).map(c => c.group))], section = sections.includes(live.group);
-  const only = sportOnly(), inGroup = live.list.filter(c => !only || c.sport).filter(c => !live.group || (live.group === "*" ? c.fav : c.group === live.group)), normal = section ? [...inGroup].sort((a, b) => a.slot - b.slot || (a.coming?.start || 0) - (b.coming?.start || 0)) : inGroup.filter(c => tvg.all || listed(c)), off = section ? 0 : inGroup.filter(c => !listed(c)).length;
-  const pick = (g, name) => h("button.pill", {"aria-pressed": String(live.group === g), onclick: () => { live.q = ""; live.group = localStorage.liveGroup = g; if (sections.includes(g)) localStorage.liveSport = ""; tvg.scroll = 0; gridPage(); }}, name);
+  const only = sportOnly(), inGroup = live.list.filter(c => !only || c.sport).filter(c => !live.group || (live.group === "*" ? c.fav : c.group === live.group)), normal = section ? inGroup : inGroup.filter(c => tvg.all || listed(c)), off = section ? 0 : inGroup.filter(c => !listed(c)).length;
+  const pick = (g, name) => h("button.pill", {"aria-pressed": String(live.group === g), onclick: () => { live.q = ""; live.group = localStorage.liveGroup = g; if (sections.includes(g)) localStorage.liveSport = ""; tvg.scroll = 0; tvg.at = null; gridPage(); }}, name);
   const press = (c, p) => { const t = Date.now() / 1000; if (p.start <= t && t < p.stop) { openLive(c); return; } showDialog(c, p); };
   const showDialog = (c, p) => {
     const over = p.stop <= Date.now() / 1000, book = async series => { box.close(); try { await api("recordings", {channel: c.id, start: p.start, series}); toast(series ? `Every new ${p.title} on ${c.name} will be recorded.` : `${p.title} will be recorded.`); } catch (e) { toast(e.message); } gridPage(); };
@@ -1587,11 +1587,13 @@ async function gridPage(quiet) {
   show(h("div.livetop" + (P ? ".playing" : ""), {}, h("div.livebits", {}, h("div.bar", {}, h("h1", {}, "Live TV"), find),
     playing, live.lists.length > 1 ? h("div.pills.countries", {role: "group", "aria-label": "Channel list"}, live.lists.map(l => h("button.pill", {"aria-pressed": String(live.at ? l.id === live.at : l.main), onclick: () => {
       localStorage.liveList = l.main ? "" : l.id; live.q = ""; live.group = localStorage.liveGroup = ""; localStorage.liveSport = ""; tvg.scroll = 0; gridPage(); }}, l.name))) : null, h("div.pills", {role: "group", "aria-label": "Channel group"}, pick("", "All channels"), live.list.some(c => c.sport) ? h("button.pill.sportonly", {"aria-pressed": String(only), onclick: () => { live.q = ""; localStorage.liveSport = only ? "" : "1"; if (!only) live.group = localStorage.liveGroup = ""; tvg.scroll = 0; gridPage(); }}, "Sports only") : null, [...sections, ...groups.filter(g => !sections.includes(g))].map(g => pick(g, g)), pick("*", "★ Favourites"), off ? h("button.pill", {onclick: () => { tvg.all = !tvg.all; gridPage(); }}, tvg.all ? "Hide channels without a guide" : `Show ${off} without a guide`) : null),
-    h("div.when", {}, h("button", {disabled: d.start <= ago - 7200, onclick: () => go(d.start - 7200)}, "◀ Earlier"), h("button", {onclick: () => { tvg.scroll = 0; go(0); }}, "Now"), h("button", {onclick: () => go(Math.max(at(0, 19), Math.floor(now)))}, "Tonight"), h("button", {onclick: () => go(at(1))}, "Tomorrow"), h("button", {onclick: () => go(d.start + 7200)}, "Later ▶"), h("b", {}, `${day(d.start)} ${hm(d.start)}`))), corner),
+    h("div.when", {}, h("button", {disabled: d.start <= ago - 7200, onclick: () => go(d.start - 7200)}, "◀ Earlier"), h("button", {onclick: () => { tvg.scroll = 0; tvg.at = null; go(0); }}, "Now"), h("button", {onclick: () => go(Math.max(at(0, 19), Math.floor(now)))}, "Tonight"), h("button", {onclick: () => go(at(1))}, "Tomorrow"), h("button", {onclick: () => go(d.start + 7200)}, "Later ▶"), h("b", {}, `${day(d.start)} ${hm(d.start)}`))), corner),
     live.error ? h("p.mut", {}, live.error) : null,
     grid, none,
     h("p.sub", {}, "Press a programme that's on now to watch it, or a later one to see more and record it. Go back and your channel carries on in the corner."));
-  fitGuide(); grid.scrollTop = tvg.scroll; placeMini();
+  fitGuide(); const place = country() + "|" + live.group, first = section && !live.q && tvg.at !== place ? normal.findIndex(c => c.slot < 2) : -1; tvg.at = place;
+  if (first > 0) tvg.scroll = grid.children[first + 1].offsetTop - grid.children[1].offsetTop;
+  grid.scrollTop = tvg.scroll; placeMini();
   tvg.timer = setInterval(() => { if (!onLive() || !LIB) return clearInterval(tvg.timer); if ((!P || P.mini) && !document.hidden && !document.querySelector("dialog") && !grid.contains(document.activeElement) && document.activeElement !== find && !live.q) gridPage(true); }, 60000);
 }
 

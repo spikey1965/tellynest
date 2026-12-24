@@ -1,4 +1,9 @@
 [
+  {"version": "0.75.7", "when": "December 2026", "all": [
+    "In Live TV, sections like DAZN and PPV are in number order. They open at the first event that's on or coming up."
+  ], "admin": [
+    "The channel list is in number order there too, so you can arrange a section by changing its channel numbers."
+  ]},
   {"version": "0.75.6", "when": "December 2026", "all": [
     "Skip credits now works for films. If there's a scene after the credits, it takes you to that instead of the end."
   ], "admin": [

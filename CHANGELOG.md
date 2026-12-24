@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.75.7 (beta), 24 December 2026
+
+Changes since 0.75.6:
+
+- In Live TV, sections made of event channels (DAZN, PPV) are in channel number order, and open at the first event that's on or coming up. Before, they were sorted by what was on, so the numbers looked jumbled.
+- In the dark theme, the bar with the times at the top of the TV guide is solid. Before, the channels underneath showed through it when you scrolled.
+
 ## 0.75.6 (beta), 24 December 2026
 
 Changes since 0.75.4:
