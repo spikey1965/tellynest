@@ -2,6 +2,7 @@
 
 Both name the same files, so a film or episode is matched by its folder and file name."""
 import glob
+import json
 import logging
 import os
 import re
@@ -174,6 +175,31 @@ def ask(username, on):
                            for a in c.execute("SELECT username FROM users WHERE role='admin' AND parent IS NULL").fetchall()])
 
 
+def credits():
+    """{(folder, file name): [[start, stop], ...]} in seconds: where Plex found a film's credits. More than one when there's a scene in between."""
+    out = {}
+    with _lock, _open() as (c, _):
+        for path, start, stop in c.execute("""SELECT mp.file, g.time_offset, g.end_time_offset FROM taggings g JOIN tags t ON t.id=g.tag_id AND t.tag_type=12
+                JOIN metadata_items m ON m.id=g.metadata_item_id AND m.metadata_type=1 JOIN media_items mi ON mi.metadata_item_id=m.id JOIN media_parts mp ON mp.media_item_id=mi.id
+                WHERE g.text='credits' AND g.time_offset IS NOT NULL AND g.end_time_offset > g.time_offset
+                AND (SELECT COUNT(*) FROM media_items x WHERE x.metadata_item_id=m.id)=1 ORDER BY g.time_offset"""):       # with two versions of a film, it doesn't say which one it means
+            out.setdefault(tuple(path.replace("\\", "/").split("/")[-2:]), []).append([start / 1000, stop / 1000])
+    return out
+
+
+def keep_credits():
+    """Note the credits of the films in the library. Returns how many are known."""
+    from . import previews
+    found = credits()
+    with db.conn() as c:
+        films = [dict(r) for r in c.execute("SELECT f.path, f.size, f.mtime FROM files f JOIN titles t ON t.id=f.title_id WHERE t.kind='film' AND f.root NOT LIKE '%:%'")]
+        rows = [(previews.name(f), json.dumps(found[k])) for f in films if (k := tuple(f["path"].split("/")[-2:])) in found]
+        if rows:                        # nothing at all: more likely a change in Plex than every film gone
+            c.execute("DELETE FROM film_credits")
+            c.executemany("INSERT OR REPLACE INTO film_credits VALUES(?,?)", rows)
+    return len(rows)
+
+
 def nightly(username, on):
     with db.conn() as c:
         c.execute("UPDATE users SET plex_off=? WHERE username=?", (int(not on), username))
@@ -197,8 +223,15 @@ def sync_all():
 def run_forever(stopped):
     """Every night at 04:00, after the 03:00 backup, while it's switched on in Settings"""
     from . import settings
-    last = None
+    last = looked = None
     while not stopped.wait(300):
+        try:                            # 0.75.6: once after a start, then every morning when Plex has done its own work of the night
+            today = time.strftime("%Y-%m-%d")
+            if looked != today and (looked is None or time.localtime().tm_hour >= 6) and available():
+                looked = today
+                log.info("credits of %d films known from Plex", keep_credits())
+        except Exception as e:
+            log.warning("film credits from Plex: %s", e if isinstance(e, ValueError) else type(e).__name__)
         try:
             today = time.strftime("%Y-%m-%d")
             if time.localtime().tm_hour == 4 and last != today and settings.get("plex_sync"):

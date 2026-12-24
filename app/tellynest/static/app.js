@@ -1145,7 +1145,7 @@ function openPlayer(title, item, file, pos, o = {}) {
   const chapS = h("select", {"aria-label": "Chapters", onchange: () => { if (chapS.value !== "") go(+chapS.value); chapS.value = ""; }}), chapL = opt("Chapters", chapS, true), marks = h("div.chmarks", {"aria-hidden": "true"});
   const thumb = h("div.thumb", {hidden: true, "aria-hidden": "true"}, h("i"), h("span")), skipB = h("button.main.skipin", {hidden: true, onclick: () => { skipB.hidden = true; go(me.intro[1]); }}, "Skip Intro");
   // a film's credits: jump to the end, which counts it as watched
-  const creditsB = h("button.main.skipin", {hidden: true, onclick: () => { creditsB.hidden = true; me.skippedCredits = true; go(Math.max(0, me.dur - 2)); }}, "Skip credits");
+  const creditsB = h("button.main.skipin", {hidden: true, onclick: () => { creditsB.hidden = true; const p = rolling(at()); if (p && me.dur - p[1] > 8) return go(p[1]); me.skippedCredits = true; go(Math.max(0, me.dur - 2)); }}, "Skip credits");
   // picture in picture: keep watching in a small window while using the rest of the page or other apps
   const pipOK = document.pictureInPictureEnabled || HTMLVideoElement.prototype.webkitSupportsPresentationMode;
   const pip = () => { try { if (document.pictureInPictureElement) document.exitPictureInPicture(); else if (v.requestPictureInPicture) v.requestPictureInPicture().catch(e => toast("Picture in picture isn't available here.")); else v.webkitSetPresentationMode?.(v.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture"); } catch { toast("Picture in picture isn't available here."); } };
@@ -1161,6 +1161,7 @@ function openPlayer(title, item, file, pos, o = {}) {
   box.replaceChildren(...[v, ui, note, soon, skipB, creditsB, passB].filter(Boolean)); box.hidden = false; document.body.style.overflow = "hidden";
   const me = P = {v, sid: null, offset: 0, dur: 0, hls: null, gen: 0, dragging: false, beat: 0, hide: 0, retries: 0, sub: "", forceConvert: false, started: false, file, item, level: null, pace: new Pace(), declined: false,
     casting: CAST.connected(), castT: 0, castConvert: false, subList: []};
+  const rolling = t => (me.parts || []).find(([a, b]) => t >= a && t < b - 3);        // 0.75.6: a scene after the credits isn't skipped
   const at = () => me.seekTo ?? me.offset + (me.casting ? me.castT : v.currentTime);
   me.at = at;
   v.volume = +vol.value;
@@ -1181,7 +1182,7 @@ function openPlayer(title, item, file, pos, o = {}) {
     Object.assign(me, {sid: d.sid, offset: d.offset, dur: d.duration, seekTo: casting ? t : null});
     seek.max = Math.floor(d.duration); total.textContent = clock(d.duration);
     info.textContent = me.level ? d.size + "p, slower connection" : d.mode !== "copy" ? d.size + "p converted" : d.size < d.best * .9 ? d.size + "p copy" : "Original picture";
-    Object.assign(me, {size: d.size, best: d.best, need: d.need, sheets: d.previews, intro: d.intro, credits: d.credits}); me.pace.began();
+    Object.assign(me, {size: d.size, best: d.best, need: d.need, sheets: d.previews, intro: d.intro, credits: d.credits, parts: d.credit_parts}); me.pace.began();
     const ch = d.chapters || [], len = d.duration || 0;
     chapL.hidden = !ch.length;
     chapS.replaceChildren(h("option", {value: ""}, "Jump to…"), ...ch.map((c, n) => h("option", {value: c.t}, `${c.title || "Chapter " + (n + 1)}  ${clock(c.t)}`)));
@@ -1384,7 +1385,7 @@ function openPlayer(title, item, file, pos, o = {}) {
   seek.onchange = () => { me.dragging = false; peek(null); go(+seek.value); wake(); };
   const tick = v.ontimeupdate = () => { const left = me.dur - at(); soon.hidden = !(nextItem && !me.declined && !nap.end && me.sid && me.dur > 180 && (left <= 20 || me.credits && at() >= me.credits[0])); if (!soon.hidden) soonB.textContent = left > 20 ? "Play now" : `Play now (${Math.max(1, Math.ceil(left))})`;
     const t = at(); skipB.hidden = !(me.intro && me.sid && t >= me.intro[0] && t < me.intro[1] - 2);
-    creditsB.hidden = !(title.kind === "film" && me.credits && me.sid && !me.skippedCredits && t >= me.credits[0] && t < me.dur - 15);
+    creditsB.hidden = !(title.kind === "film" && me.sid && !me.skippedCredits && rolling(t) && t < me.dur - 15);
     if (me.dragging || target != null || me.seekTo != null) return; now.textContent = clock(at()); seek.value = at(); };
   v.onplaying = () => { if (me.casting) return v.pause(); me.began = true; say(""); playPic(playB, false); wake(); };
   v.onwaiting = () => { if (me.sid && !me.casting) say("Loading…"); };

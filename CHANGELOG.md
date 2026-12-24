@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.75.6 (beta), 24 December 2026
+
+Changes since 0.75.4:
+
+- The next episode is offered when the credits start on many more shows. Before, that often waited until the last 20 seconds. When the credits can't be found from the sound, Tellynest goes by the file's chapters, the rest of the season or the rest of the show, and otherwise offers it 30 seconds before the end.
+- Skip credits works for films. It needs Plex's database connected (read-only, the same one used to bring over your watch history), or a film with its own credits chapter. If there's a scene after the credits, it takes you to that instead of the end.
+- The Apple TV player has the same buttons as the website: back, play, forward and next episode, with everything else under Subtitles and Settings. It also uses the sound choice you saved on the website.
+- The Apple TV app shows its update number at the bottom of the Account page.
+
 ## 0.75.4 (beta), 23 December 2026
 
 Fixes since 0.75.2:

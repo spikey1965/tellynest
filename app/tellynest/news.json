@@ -1,4 +1,14 @@
 [
+  {"version": "0.75.6", "when": "December 2026", "all": [
+    "Skip credits now works for films. If there's a scene after the credits, it takes you to that instead of the end."
+  ], "admin": [
+    "Where a film's credits are comes from Plex, when Tellynest can read its database, or from the film's own chapters. It's looked up again every morning."
+  ]},
+  {"version": "0.75.5", "when": "December 2026", "all": [
+    "The next episode is offered when the credits start for many more shows. Press Play now to go straight to it."
+  ], "admin": [
+    "When an episode's credits can't be found from its sound, the server goes by the file's chapters, the rest of the season or the rest of the show."
+  ]},
   {"version": "0.75.4", "when": "December 2026", "all": [
     "Small fixes behind the scenes."
   ], "admin": [

@@ -31,7 +31,7 @@ from . import anywhere, converting
 from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
 
-VERSION = "0.75.4"
+VERSION = "0.75.6"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -968,13 +968,15 @@ def play(fid: int, request: Request, start: float = Body(0, ge=0), quality: str 
         first = f"p{s.burn}"
     v = p["video"]
     sheets, intro, credits = previews.known(mine)
+    parts = previews.film_parts(mine, p0["duration"], p0.get("chapters"))        # 0.75.6: Skip credits for films
+    credits = credits or previews.last_part(parts, p0["duration"]) or previews.guess(mine, p0["duration"], p0.get("chapters"))        # 0.75.5: so the next episode is offered in time
     # a device that says whether it shows HDR gets the front page that names the kind of picture
     front = hdr is not None and s.mode == "copy" and v["codec"] == "hevc"
     kind = ("dv" if s.dv else {"pq": "hdr10", "hlg": "hlg"}.get(v.get("range"))) if s.mode == "copy" else None
     return {"sid": s.id, "url": f"/hls/{s.id}/{'master' if front else 'index'}.m3u8", "range": kind, "fps": v.get("fps") or 0, "width": v["w"] if s.mode == "copy" else 0, "offset": s.start, "sub": first,
             "size": media.size_of(v) if s.mode == "copy" else min(s.height, media.size_of(v)), "need": media.pace(mine, p0),
             "best": min(media.size_of(p0["video"]), highest(request) or 9999), "sound": media.sound_name(s.audio, s.surround, s.tone), "tone": s.tone,
-            "previews": sheets, "intro": intro, "credits": credits, "chapters": media.chapters(mine, p0) if fid > 0 else [],
+            "previews": sheets, "intro": intro, "credits": credits, "credit_parts": parts, "chapters": media.chapters(mine, p0) if fid > 0 else [],
             "duration": p["duration"], "mode": s.mode,
             "engine": s.engine, "height": s.height, "audio": track["index"] if track else None, "subs": subs, "subhelp": helped,
             "audios": [{"index": a["index"], "name": " ".join(filter(None, [a["lang"], a["title"], f"{a['ch']} ch"]))} for a in p0["audio"]],

@@ -47,6 +47,7 @@ The films are Blender's free ones and the family is made up. The guide and chann
 - **Sports** from Sportarr: each league opens like a show, each event like an episode.
 - **Discover**: new films and series, with an "In library" tag and a Request button that sends things to Seerr.
 - **Brings over your Plex watch history** (read-only; Plex is not changed).
+- **Skip Intro and Skip credits**, and the next episode offered when the credits start. For films, Skip credits comes from Plex's database or the film's own chapters, and it never skips a scene after the credits.
 - **Watching away from home**, through a small entrance that only lets in what it should (see below).
 - **Profiles for the family** inside one account, with age limits, a PIN, and **screen time** for children: a daily limit for weekdays and another for weekends, plus a bedtime. It's counted on the server across every screen. A grown-up's PIN adds half an hour.
 - **Movie night**: pick who's watching, everyone says yes or no to films on their own phone, and it shows the ones you all said yes to.

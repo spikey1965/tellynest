@@ -16,7 +16,7 @@ struct Library: Decodable, Sendable {
     var watchlistMore: [Pick]?          // saved from Discover, not in the library yet
     var languages: Languages?
     var languageChoices: [[String]]?
-    struct Menu: Decodable, Sendable { let order: [String]; let hidden: [String] }
+    struct Menu: Decodable, Sendable { let order: [String]; let hidden: [String]; var sound: String? = nil }
     var menu: Menu?                     // this person's own side menu order
     struct OwnList: Decodable, Identifiable, Hashable, Sendable { let id: Int; let name: String; let items: [Int] }
     var lists: [OwnList]?               // this person's own lists (server 0.43)
@@ -26,6 +26,17 @@ struct Library: Decodable, Sendable {
     func boxset(_ name: String) -> String? {
         guard sets?.contains(name) == true, let n = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
         return "/api/boxset?name=" + n
+    }
+    var most: Int?                      // the best quality this person may have; 0 is no limit
+    var never: Bool?                    // the server may not convert anything
+    /// What the player's Quality list offers. The website leaves out the same ones.
+    func qualities(live: Bool) -> [(String, String)] {
+        let top = most ?? 0
+        var l = [("auto", "Automatic")]
+        if !live { l.append(("best", "Best picture")) }
+        if !live, never == true { return l }
+        for size in [1080, 720, 480] where top == 0 || size <= top { l.append((String(size), "\(size)p")) }
+        return l
     }
     static let empty = Library(titles: [], continue: [], soon: [], user: "", live: false, record: false)
 }
@@ -559,6 +570,12 @@ struct PlayInfo: Decodable, Sendable {
     var sound: String? = nil
     var previews: Sheets? = nil
     var credits: [Double]? = nil
+    var creditParts: [[Double]]? = nil       // a film's credits, with any scene in between left out (server 0.75.6)
+    /// The credits on screen at this moment. An older server only knows the last ones.
+    func rolling(_ t: Double) -> [Double]? {
+        let all = creditParts ?? (credits.map { [$0] } ?? [])
+        return all.first { $0.count == 2 && t >= $0[0] && t < $0[1] - 3 }
+    }
     var intro: [Double]? = nil       // where the opening starts and stops
     struct Chapter: Decodable, Hashable, Sendable { let t: Double; let title: String }
     var chapters: [Chapter]? = nil   // from server 0.46
@@ -567,6 +584,19 @@ struct PlayInfo: Decodable, Sendable {
     let sub: String?            // the subtitles to start with
     let subs: [Sub]
     let audios: [Audio]
+}
+
+/// The lists in the player's Settings.
+enum PlayerChoices {
+    static let tones = [("normal", "Normal"), ("clear", "Clearer speech"), ("night", "Night")]
+    static func sleep(end: String?) -> [(String, String)] {
+        [("off", "Off"), ("30", "30 minutes"), ("60", "1 hour"), ("90", "1½ hours")] + (end.map { [("end", $0)] } ?? [])
+    }
+    static func names(of l: [PlayInfo.Chapter]) -> [(String, String)] {
+        l.enumerated().map { n, c in (String(n), (c.title.isEmpty ? "Chapter \(n + 1)" : c.title) + "   " + clock(c.t)) }
+    }
+    /// The one being watched.
+    static func chapter(at t: Double, in l: [PlayInfo.Chapter]) -> String { String(l.lastIndex { $0.t <= t + 0.5 } ?? 0) }
 }
 
 /// Small pictures of the film, many to a sheet.
@@ -784,8 +814,8 @@ struct API: Sendable {
         return a.alive
     }
 
-    func play(_ file: Int, at: Double, quality: String, audio: Int?, hevc: Bool, hdr: Bool = false, dv: Bool = false, surround: Bool = false, replaces: String?, burn: Int? = nil) async throws -> PlayInfo {
-        var b: [String: Any] = ["start": at, "quality": quality, "hevc": hevc, "hevc10": hevc, "hdr": hdr, "dv": dv, "surround": surround]
+    func play(_ file: Int, at: Double, quality: String, audio: Int?, hevc: Bool, hdr: Bool = false, dv: Bool = false, surround: Bool = false, replaces: String?, burn: Int? = nil, sound: String = "normal") async throws -> PlayInfo {
+        var b: [String: Any] = ["start": at, "quality": quality, "hevc": hevc, "hevc10": hevc, "hdr": hdr, "dv": dv, "surround": surround, "sound": sound]
         if let audio { b["audio"] = audio }
         if let burn { b["burn"] = burn }      // a picture subtitle (Blu-ray), drawn into the video by the server
         if let replaces { b["replaces"] = replaces }

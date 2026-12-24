@@ -21,6 +21,7 @@ final class PlayerModel {
     private(set) var subtitle = ""
     private(set) var sub = ""
     private(set) var audio: Int?
+    private(set) var tone = "normal"               // how the sound is mixed: normal, clear or night
     private(set) var quality = "auto"              // auto, best, 1080, 720 or 480
     private(set) var level: String?                // what Automatic has come down to
     private(set) var inIntro = false
@@ -61,6 +62,7 @@ final class PlayerModel {
         trailer = p.trailer
         about = p.about
         position = p.from
+        tone = app.library.menu?.sound ?? "normal"
         player.appliesMediaSelectionCriteriaAutomatically = false
     }
 
@@ -104,7 +106,7 @@ final class PlayerModel {
         if soon != nextIn { nextIn = soon }
         let opening = info.intro.map { $0.count == 2 && position >= $0[0] && position < $0[1] - 2 } ?? false
         if opening != inIntro { inIntro = opening }
-        let ending = !detail.isShow && !trailer && !creditsSkipped && (info.credits?.first.map { position >= $0 && position < info.duration - 15 } ?? false)
+        let ending = !detail.isShow && !trailer && !creditsSkipped && info.rolling(position) != nil && position < info.duration - 15
         if ending != inCredits { inCredits = ending }
         if quality == "auto", !paused { steady(now, info) }
         let line = cues.isEmpty ? "" : Cue.at(position, in: cues)
@@ -138,7 +140,7 @@ final class PlayerModel {
         player.pause()
         player.replaceCurrentItem(with: nil)
         do {
-            let d = try await app.api.play(file.id, at: at, quality: quality == "auto" ? level ?? "best" : quality, audio: audio, hevc: hevc, hdr: hdr, dv: dolby, surround: surround, replaces: old, burn: burn)
+            let d = try await app.api.play(file.id, at: at, quality: quality == "auto" ? level ?? "best" : quality, audio: audio, hevc: hevc, hdr: hdr, dv: dolby, surround: surround, replaces: old, burn: burn, sound: tone)
             guard mine == run, !closed else { await app.api.stop(d.sid); return }
             info = d
             audio = d.audio
@@ -236,6 +238,7 @@ final class PlayerModel {
     func skipCredits() {
         guard let info else { return }
         inCredits = false
+        if let p = info.rolling(position), info.duration - p[1] > 8 { Task { await jump(p[1]) }; return }       // a scene comes after these
         creditsSkipped = true
         Task { await jump(max(0, info.duration - 2)) }
     }
@@ -278,6 +281,7 @@ final class PlayerModel {
 
     func restart() async { await jump(0) }
     func pickAudio(_ i: Int) { guard i != audio else { return }; audio = i; Task { await start(position) } }
+    func pickTone(_ t: String) { guard t != tone else { return }; tone = t; Task { await start(position) } }
     func pickQuality(_ q: String) { guard q != quality else { return }; quality = q; level = nil; pace = Pace(); troubles = 0; Task { await start(position) } }
 
     func pickSubtitles(_ id: String) {
@@ -434,7 +438,8 @@ struct PlayerScreen: View {
     @State private var showOptions = false
     @State private var hide: Task<Void, Never>?
     @FocusState private var onScreen: Bool
-    @FocusState private var onOption: Bool
+    @State private var panel: Spot?             // the list that's open: Subtitles or Settings
+    @FocusState private var spot: Spot?
     @FocusState private var onNext: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
@@ -453,7 +458,7 @@ struct PlayerScreen: View {
                     Spacer()
                     Text(model.subtitle).font(.system(size: 46, weight: .semibold)).multilineTextAlignment(.center)
                         .padding(.horizontal, 22).padding(.vertical, 8).background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
-                        .padding(.bottom, showBar || showOptions ? 330 : 80)
+                        .padding(.bottom, showOptions ? 350 : showBar ? 330 : 80)
                 }
             }
             // the whole screen is one button: press to pause, left and right to skip, up or down for the options
@@ -472,6 +477,9 @@ struct PlayerScreen: View {
             if let note = model.note { Text(note).font(.headline).multilineTextAlignment(.center).frame(maxWidth: 1200).padding(30).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16)) }
             if let s = model.skipped { skipIcon(s.step, s.total) }
             if showBar || showOptions || model.paused { bar }
+            if showOptions, panel != nil {
+                openPanel.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(.trailing, 90).padding(.bottom, 250)
+            }
             if model.inIntro || model.inCredits, !model.paused, !showOptions, model.nextIn == nil {       // the whole screen is the button, so left and right still skip
                 Text(model.inIntro ? "Skip Intro" : "Skip credits").font(.system(size: 30, weight: .bold)).foregroundStyle(Look.back).padding(.horizontal, 36).padding(.vertical, 20)
                     .background(Look.amber, in: RoundedRectangle(cornerRadius: 14))
@@ -487,7 +495,8 @@ struct PlayerScreen: View {
         }
         .ignoresSafeArea()
         .onPlayPauseCommand { model.toggle(); wake() }
-        .onExitCommand { if showOptions { closeOptions() } else if model.nextIn != nil { model.decline() } else { leave() } }
+        .onChange(of: model.item.id) { _, _ in if showOptions { closeOptions() } }       // the next episode may have no subtitles to stand on
+        .onExitCommand { if panel != nil { closePanel() } else if showOptions { closeOptions() } else if model.nextIn != nil { model.decline() } else { leave() } }
         .task { onScreen = true; wake(); await model.watch() }
         .task {
             for await n in NotificationCenter.default.notifications(named: .AVPlayerItemDidPlayToEndTime) {
@@ -544,8 +553,14 @@ struct PlayerScreen: View {
         }
     }
     private func leave() { Task { await model.close(); dismiss() } }          // so the place is saved before the page reloads
-    private func openOptions() { showOptions = true; Task { onOption = true } }
-    private func closeOptions() { showOptions = false; Task { if model.nextIn != nil { onNext = true } else { onScreen = true } }; wake() }
+    private func openOptions() { showOptions = true; Task { spot = .play } }
+    private func open(_ p: Spot) {                                  // a second press on the same button closes it
+        if panel == p { closePanel(); return }
+        panel = p
+        Task { spot = .list }
+    }
+    private func closePanel() { let was = panel; panel = nil; Task { spot = was } }
+    private func closeOptions() { panel = nil; showOptions = false; Task { if model.nextIn != nil { onNext = true } else { onScreen = true } }; wake() }
 
     private var bar: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -584,7 +599,7 @@ struct PlayerScreen: View {
                 Text(clock(at)).monospacedDigit()
                 if model.paused { Image(systemName: "pause.fill") }
                 Spacer()
-                if !showOptions { Text("Press up or down for subtitles, sound and quality").foregroundStyle(.secondary) }
+                if !showOptions { Text("Press up or down for the buttons").foregroundStyle(.secondary) }
                 Spacer()
                 Text("-" + clock(model.duration - at)).monospacedDigit()
             }
@@ -598,58 +613,29 @@ struct PlayerScreen: View {
         }
     }
 
-    private func chapterName(_ c: PlayInfo.Chapter, _ n: Int) -> String {
-        let name = c.title.isEmpty ? "Chapter \(n + 1)" : c.title
-        return name + "   " + clock(c.t)
-    }
-
     private var options: some View {
-        HStack(spacing: 26) {
-            Button("Close") { closeOptions() }.focused($onOption)
-            if let info = model.info, !info.subs.isEmpty {
-                Menu("Subtitles") {
-                    Picker("Subtitles", selection: Binding(get: { model.sub }, set: { model.pickSubtitles($0) })) {
-                        Text("Off").tag("")
-                        ForEach(info.subs) { Text($0.name).tag($0.id) }
-                    }
-                }
-            }
-            if let info = model.info, let chapters = info.chapters, chapters.count > 1 {
-                Menu("Chapters") {
-                    ForEach(chapters.indices, id: \.self) { n in
-                        Button(chapterName(chapters[n], n)) { model.goTo(chapters[n].t); closeOptions() }
-                    }
-                }
-            }
-            if let info = model.info, info.audios.count > 1 {
-                Menu("Sound") {
-                    Picker("Sound", selection: Binding(get: { model.audio ?? -1 }, set: { model.pickAudio($0) })) {
-                        ForEach(info.audios) { Text($0.name).tag($0.index) }
-                    }
-                }
-            }
-            Menu("Quality") {
-                Picker("Quality", selection: Binding(get: { model.quality }, set: { model.pickQuality($0) })) {
-                    Text("Automatic").tag("auto")
-                    Text("Best picture").tag("best")
-                    Text("1080p").tag("1080")
-                    Text("720p").tag("720")
-                    Text("480p").tag("480")
-                }
-            }
-            Menu("Sleep timer") {
-                Picker("Sleep timer", selection: Binding(get: { app.sleep }, set: { app.setSleep($0) })) {
-                    Text("Off").tag("off")
-                    Text("30 minutes").tag("30")
-                    Text("1 hour").tag("60")
-                    Text("1½ hours").tag("90")
-                    Text(model.trailer ? "At the end" : model.detail.isShow ? "End of this episode" : "End of the film").tag("end")
-                }
-            }
-            Button("Start again") { closeOptions(); Task { await model.restart() } }
-            if let n = model.next { Button("Next episode") { closeOptions(); Task { await model.go(to: n) } } }
+        HStack(spacing: 20) {
+            PlayerButton(picture: "gobackward.10", name: "Back 10 seconds") { model.skip(-1) }
+            PlayerButton(picture: model.paused ? "play.fill" : "pause.fill", name: model.paused ? "Play" : "Pause", main: true) { model.toggle() }.focused($spot, equals: .play)
+            PlayerButton(picture: "goforward.30", name: "Forward 30 seconds") { model.skip(1) }
+            if let n = model.next { PlayerButton(picture: "forward.end.fill", name: "Next episode") { closeOptions(); Task { await model.go(to: n) } } }
             Spacer()
+            if model.info?.subs.isEmpty == false {
+                PlayerButton(picture: "captions.bubble", name: "Subtitles", words: true, on: panel == .subtitles) { open(.subtitles) }.focused($spot, equals: .subtitles)
+            }
+            PlayerButton(picture: "slider.horizontal.3", name: "Settings", words: true, on: panel == .settings) { open(.settings) }.focused($spot, equals: .settings)
         }
         .focusSection()
     }
+
+    @ViewBuilder private var openPanel: some View {
+        switch panel {
+        case .subtitles: FilmSubtitles(model: model).focused($spot, equals: .list)
+        case .settings: FilmSettings(model: model, app: app, close: closeOptions).focused($spot, equals: .list)
+        default: EmptyView()
+        }
+    }
 }
+
+/// Where you are among the player's buttons.
+enum Spot: Hashable { case play, subtitles, settings, list }

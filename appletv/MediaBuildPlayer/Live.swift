@@ -208,7 +208,8 @@ struct LiveScreen: View {
     @State private var said: String?
     @State private var hide: Task<Void, Never>?
     @FocusState private var onScreen: Bool
-    @FocusState private var onOption: Bool
+    @State private var panel: Spot?
+    @FocusState private var spot: Spot?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -223,7 +224,7 @@ struct LiveScreen: View {
                     switch d {
                     case .up: model.hop(1)
                     case .down: model.hop(-1)
-                    case .left: showOptions = true; Task { onOption = true }
+                    case .left: showOptions = true; Task { spot = .play }
                     case .right: if app.library.record, model.channel.now != nil { asking = true }
                     default: break
                     }
@@ -234,6 +235,10 @@ struct LiveScreen: View {
                 Text((model.moved.map { $0 + "\n\n" } ?? "") + note + (model.canTryAnother ? "\n\nPress the middle of the remote to try another channel." : "")).font(.system(size: 32, weight: .semibold)).multilineTextAlignment(.center).frame(maxWidth: 1200).padding(30).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
             }
             if showBar || showOptions || model.paused { bar }
+            if showOptions, panel != nil {
+                LiveSettings(model: model, app: app).focused($spot, equals: .list)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(.trailing, 90).padding(.bottom, 220)
+            }
             if let said {
                 VStack {
                     Text(said).font(.system(size: 28, weight: .semibold)).foregroundStyle(Look.back).padding(.horizontal, 30).padding(.vertical, 18).background(Look.text, in: RoundedRectangle(cornerRadius: 14))
@@ -250,7 +255,7 @@ struct LiveScreen: View {
         .foregroundStyle(Look.text)
         .ignoresSafeArea()
         .onPlayPauseCommand { model.toggle(); wake() }
-        .onExitCommand { if showOptions { closeOptions() } else { leave() } }
+        .onExitCommand { if panel != nil { closePanel() } else if showOptions { closeOptions() } else { leave() } }
         .task { onScreen = true; wake() }
         .onDisappear { hide?.cancel() }
         .onChange(of: model.closed) { _, done in if done { dismiss() } }        // the sleep timer
@@ -269,34 +274,18 @@ struct LiveScreen: View {
         if model.paused { model.toggle() }
         dismiss()
     }
-    private func closeOptions() { showOptions = false; Task { onScreen = true }; wake() }
+    private func closeOptions() { panel = nil; showOptions = false; Task { onScreen = true }; wake() }
+    private func closePanel() { panel = nil; Task { spot = .settings } }
+    private func openSettings() {
+        if panel != nil { closePanel(); return }
+        panel = .settings
+        Task { spot = .list }
+    }
     private var options: some View {
-        HStack(spacing: 26) {
-            Button("Close") { closeOptions() }.focused($onOption)
-            if let s = model.sound, !s.audios.isEmpty {
-                Menu("Sound") {
-                    Picker("Sound", selection: Binding(get: { s.audio }, set: { model.pickSound($0) })) {
-                        ForEach(s.audios) { Text($0.name).tag($0.index) }
-                    }
-                }
-            }
-            Menu("Quality") {
-                Picker("Quality", selection: Binding(get: { model.quality }, set: { model.pickQuality($0) })) {
-                    Text("Automatic").tag("auto")
-                    Text("1080p").tag("1080")
-                    Text("720p").tag("720")
-                    Text("480p").tag("480")
-                }
-            }
-            Menu("Sleep timer") {
-                Picker("Sleep timer", selection: Binding(get: { app.sleep }, set: { app.setSleep($0) })) {
-                    Text("Off").tag("off")
-                    Text("30 minutes").tag("30")
-                    Text("1 hour").tag("60")
-                    Text("1½ hours").tag("90")
-                }
-            }
+        HStack(spacing: 20) {
+            PlayerButton(picture: model.paused ? "play.fill" : "pause.fill", name: model.paused ? "Play" : "Pause", main: true) { model.toggle() }.focused($spot, equals: .play)
             Spacer()
+            PlayerButton(picture: "slider.horizontal.3", name: "Settings", words: true, on: panel != nil, action: openSettings).focused($spot, equals: .settings)
         }
         .focusSection()
     }
@@ -322,7 +311,7 @@ struct LiveScreen: View {
             HStack(spacing: 14) {
                 if model.paused { Image(systemName: "pause.fill") }
                 if !showOptions {
-                    Text("Up or down changes channel, left for sound, quality and sleep timer" + (app.library.record && c.now != nil ? ", right records" : "")).foregroundStyle(Look.quiet)
+                    Text("Up or down changes channel, left for the buttons" + (app.library.record && c.now != nil ? ", right records" : "")).foregroundStyle(Look.quiet)
                 }
                 Spacer()
                 Text(model.about).foregroundStyle(Look.quiet)

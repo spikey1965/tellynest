@@ -1,6 +1,7 @@
 import Security
 import SwiftUI
 
+let appUpdate = 33                   // goes up with every AppleTV-update zip; shown on the Account page
 // Your Tellynest address, as the Apple TV reaches it at home. Change this before building.
 let playerAddress = URL(string: "http://192.168.1.10:8799")!
 
@@ -254,6 +255,7 @@ struct AccountView: View {
                 Button("Sign out") { asking = true }.buttonStyle(Pill()).focusSection()
                 Text("Film and TV information").font(Look.heading).padding(.top, 20)
                 Text("This product uses the TMDB API but is not endorsed or certified by TMDB.").foregroundStyle(Look.quiet)
+                Text("Tellynest for Apple TV, update \(appUpdate)").foregroundStyle(Look.quiet)
             }
             .font(.system(size: 28))
             .padding(.horizontal, Look.edge)

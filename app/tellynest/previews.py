@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import statistics
 import struct
 import subprocess
 import threading
@@ -41,6 +43,58 @@ def known(f):
     with db.conn() as c:
         r = c.execute("SELECT * FROM made WHERE name=?", (name(f),)).fetchone()
     return (json.loads(r["sheets"]) if r and r["sheets"] else None), (json.loads(r["intro"]) if r and r["intro"] else None), (json.loads(r["credits"]) if r and r["credits"] else None)
+
+
+CLOSING = re.compile(r"(?i)\b(end(ing)?|closing)?[ -]*credits?\b|\boutro\b|\bend titles?\b|^ending$")
+MAYBE = 30                                      # seconds before the end, when there's nothing to go by
+
+
+def guess(f, length, chapters=()):
+    """[start, stop] of an episode's credits when they couldn't be heard: from the file's own chapters, else as long as in
+    the same season, else as in the rest of the show, else the last half minute. None for anything that isn't an episode."""
+    if f.get("id", 0) < 0 or f.get("kind") != "show" or f.get("root") not in ("tv", "tv4k") or not length or length <= 180:
+        return None
+    fits = lambda left: 10 <= left <= min(CREDITS, length * .35)
+    for ch in reversed(chapters or ()):
+        if CLOSING.search(ch["title"]) and "open" not in ch["title"].lower() and fits(length - ch["t"]):
+            return [round(ch["t"], 1), round(length, 1)]
+    with db.conn() as c:
+        rows = {name(r): r for r in c.execute("SELECT path, size, mtime, season, json_extract(probe, '$.duration') d FROM files WHERE title_id=? AND id<>? AND root IN ('tv', 'tv4k')", (f["title_id"], f["id"]))}
+        found = c.execute("SELECT name, credits FROM made WHERE credits<>'' AND name IN (SELECT value FROM json_each(?))", (json.dumps(list(rows)),)).fetchall()
+    same, show = [], []
+    for r in found:
+        e = rows[r["name"]]
+        left = (e["d"] or 0) - json.loads(r["credits"])[0]
+        if fits(left):
+            show.append(left)
+            if e["season"] == f["season"]:
+                same.append(left)
+    left = statistics.median(same) if len(same) > 1 else statistics.median(show) if len(show) > 2 else MAYBE
+    return [round(length - left, 1), round(length, 1)]
+
+
+def film_parts(f, length, chapters=()):
+    """[[start, stop], ...] of a film's credits, first to last: from Plex when it knows them, else the film's own chapter. Between two there's a scene."""
+    if f.get("id", 0) < 0 or f.get("kind") != "film" or ":" in (f.get("root") or ":") or not length or length < 1200:
+        return []
+    named = [ch["t"] for ch in chapters or () if CLOSING.search(ch["title"]) and "open" not in ch["title"].lower() and ch["t"] > length * .7]
+    with db.conn() as c:
+        r = c.execute("SELECT parts FROM film_credits WHERE name=?", (name(f),)).fetchone()
+    parts = []
+    for start, stop in json.loads(r["parts"]) if r else ():
+        stop = min(stop, length)
+        # a credits chapter a little later is the safer of the two: nothing of the film is lost
+        start = min((t for t in named if start < t < min(stop - 20, start + 150)), default=start)
+        if start > length * .7 and stop - start >= 8:
+            parts.append([round(start, 1), round(stop, 1)])
+    if not parts and named and length - named[-1] >= 20:
+        parts = [[round(named[-1], 1), round(length, 1)]]
+    return parts
+
+
+def last_part(parts, length):
+    """The credits nothing comes after, for a player that only knows how to skip to the end; or None"""
+    return parts[-1] if parts and length - parts[-1][1] <= 8 and length - parts[-1][0] >= 20 else None
 
 
 def keep(n, **kv):
