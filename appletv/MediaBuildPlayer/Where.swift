@@ -16,7 +16,11 @@ struct WhereView: View {
 
     var body: some View {
         Page {
-            Text(game.name).font(.system(size: 44, weight: .bold)).lineLimit(2).padding(.horizontal, Look.edge).padding(.bottom, 8)
+            HStack(spacing: 22) {
+                if !(game.sides ?? []).isEmpty || !(game.badge ?? "").isEmpty { TeamLogos(sides: game.sides, league: game.league, badge: game.badge, size: 76) }
+                Text(game.name).font(.system(size: 44, weight: .bold)).lineLimit(2)
+            }
+            .padding(.horizontal, Look.edge).padding(.bottom, 8)
             Text(when).font(.system(size: 26)).foregroundStyle(Look.quiet).padding(.horizontal, Look.edge).padding(.bottom, 22)
             if let l = list {
                 Text(summary(l)).font(.system(size: 24)).foregroundStyle(Look.quiet).padding(.horizontal, Look.edge).padding(.bottom, 16)

@@ -46,7 +46,7 @@ def clean_url(url):
 def _call(url, path, token=None, body=None, timeout=15):
     h = {"Accept": "application/json", "User-Agent": "Tellynest"}
     if token:
-        h["Authorization"] = "Bearer " + token
+        h.update({"Authorization": "Bearer " + token} if token.startswith("ldd_") else {"X-Api-Key": token})
     if body is not None:
         h["Content-Type"] = "application/json"
     r = urllib.request.Request(url + path, data=None if body is None else json.dumps(body).encode(), headers=h)
@@ -57,7 +57,7 @@ def _call(url, path, token=None, body=None, timeout=15):
 def _why(e):
     if isinstance(e, urllib.error.HTTPError):
         if e.code == 401:
-            return "Library Doctor doesn't know Tellynest's key any more (it was removed there). Pair again."
+            return "Library Doctor doesn't know Tellynest's key any more (it was changed or removed there). Connect again."
         if e.code == 403:
             return "Library Doctor's address turned Tellynest away. It only lets in devices at home."
         if e.code == 404:
@@ -68,9 +68,23 @@ def _why(e):
 
 def pair(url, code):
     url = clean_url(url)
-    code = re.sub(r"[^A-Za-z0-9-]", "", code or "")[:20]
+    code = re.sub(r"[^A-Za-z0-9-]", "", code or "")[:40]
     if not code:
         raise ValueError("Type the pairing code from Library Doctor.")
+    if re.fullmatch(r"[0-9a-f]{32}", code.lower()):            # 0.76: its API key, copied from its Settings
+        try:
+            d = _call(url, "/api/devices/me", token=code.lower())
+        except urllib.error.HTTPError as e:
+            raise ValueError("Library Doctor didn't accept that key. Copy it again from its Settings → API key." if e.code == 401 else _why(e)) from None
+        except (OSError, ValueError) as e:
+            raise ValueError(_why(e)) from None
+        if not d.get("ok"):
+            raise ValueError("That address isn't Library Doctor.")
+        _save({"url": url, "token": code.lower(), "server": d.get("server") or "", "paired": int(time.time())})
+        _cache.update(at=0, v=None)
+        return {"server": d.get("server") or ""}
+    if len(code) > 20:
+        raise ValueError("That isn't a pairing code. Make one in Library Doctor's Settings → Phone app.")
     try:
         d = _call(url, "/api/devices/claim", body={"code": code, "name": "Tellynest", "platform": "web"})
     except (OSError, ValueError) as e:
@@ -90,6 +104,12 @@ def unlink():
     _cache.update(at=0, v=None)
 
 
+def _score(s):
+    """Out of 100. Library Doctor sends the parts as well, with the whole of it as "overall"."""
+    s = s.get("overall") if isinstance(s, dict) else s
+    return s if isinstance(s, (int, float)) and not isinstance(s, bool) else None
+
+
 def summary(fresh=False):
     """Library Doctor's headline numbers, kept for a couple of minutes. None when it isn't paired."""
     s = saved()
@@ -101,7 +121,7 @@ def summary(fresh=False):
         d = _call(s["url"], "/api/summary", token=s["token"], timeout=5)
         last = d.get("last_scan") or {}
         top = sorted((d.get("by_chk") or {}).items(), key=lambda kv: -kv[1])[:4]
-        v = {"ok": True, "url": s["url"], "server": d.get("name") or s.get("server") or "", "score": d.get("score"), "open": d.get("open") or 0,
+        v = {"ok": True, "url": s["url"], "server": d.get("name") or s.get("server") or "", "score": _score(d.get("score")), "open": d.get("open") or 0,
              "top": [[NAMES.get(k, k.replace("_", " ").capitalize()), n] for k, n in top],
              "last": {"finished": last.get("finished"), "files": last.get("files"), "ok": last.get("ok")} if last else None,
              "trash": d.get("trash") or {"count": 0, "size": 0}, "running": bool(d.get("running")), "progress": d.get("progress"),

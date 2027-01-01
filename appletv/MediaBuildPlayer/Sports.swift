@@ -20,6 +20,7 @@ struct SportsView: View {
                 mine
                 if coming != nil { tabs }
                 if tab == "games", let c = coming { games(c) } else {
+                    recordedTiles
                     search
                     if let found { results(found) }
                     liveSport
@@ -88,8 +89,12 @@ struct SportsView: View {
     private func gameLine(_ g: SportGame) -> some View {
         HStack(spacing: 22) {
             Text(g.timed ? hourMinute(g.start) : "Time later").font(.system(size: 26, weight: .semibold)).foregroundStyle(Look.quiet).frame(width: 140, alignment: .leading)
+            TeamLogos(sides: g.sides, league: g.league, badge: g.badge, size: 60).frame(width: 136)
             VStack(alignment: .leading, spacing: 6) {
-                Text(g.name).font(.system(size: 28, weight: .semibold)).lineLimit(1)
+                HStack(spacing: 12) {
+                    Text(g.name).font(.system(size: 28, weight: .semibold)).lineLimit(1)
+                    if g.timed { Countdown(to: g.start) }
+                }
                 Text(gameSub(g)).font(.system(size: 22)).foregroundStyle(Look.quiet).lineLimit(1)
             }
             Spacer(minLength: 20)
@@ -268,12 +273,18 @@ struct SportsView: View {
     private func line(_ e: SportEvent, more: Int = 0) -> some View {
         let on = e.start <= Date().timeIntervalSince1970
         return HStack(spacing: 22) {
-            Art(path: e.picture, name: String((e.channels.first?.name ?? e.name).prefix(3)), fit: e.pic == nil, space: 12)
-                .frame(width: 200, height: 112).clipShape(RoundedRectangle(cornerRadius: 10))
+            if e.pic == nil, let s = e.sides, !s.isEmpty {
+                TeamLogos(sides: s, size: 78).frame(width: 200, height: 112).background(Look.panel, in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                Art(path: e.picture, name: String((e.channels.first?.name ?? e.name).prefix(3)), fit: e.pic == nil, space: 12)
+                    .frame(width: 200, height: 112).clipShape(RoundedRectangle(cornerRadius: 10))
+            }
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 12) {
+                    if e.pic != nil, let s = e.sides, !s.isEmpty { TeamLogos(sides: s, size: 38) }
                     Text(e.name).font(.system(size: 28, weight: .semibold)).lineLimit(1)
                     if e.fight ?? false { liveTag(e.live ?? false) }
+                    Countdown(to: e.start)
                 }
                 Text(about(e, more: more))
                     .font(.system(size: 22)).foregroundStyle(Look.quiet).lineLimit(1)
@@ -299,7 +310,25 @@ struct SportsView: View {
     /// "UFC" with "Holloway v Oliveira" under it: the fight's own name finds more channels
     private func asGame(_ e: SportEvent) -> SportGame {
         let s = e.sub ?? "", paired = e.name.range(of: " (v|vs|vs\\.|versus) ", options: [.regularExpression, .caseInsensitive]) != nil
-        return SportGame(name: paired || s.isEmpty ? e.name : s, start: e.start, stop: e.stop, timed: true, league: (e.mine ?? []).first ?? "", fight: e.fight ?? false, channels: e.channels)
+        return SportGame(name: paired || s.isEmpty ? e.name : s, start: e.start, stop: e.stop, timed: true, league: (e.mine ?? []).first ?? "", fight: e.fight ?? false, channels: e.channels, sides: e.sides)
+    }
+
+    /// Recordings with a picture of their own, as posters
+    @ViewBuilder private var recordedTiles: some View {
+        let l = (feed?.folder?.items ?? []).filter(\.shown)
+        if !l.isEmpty {
+            Shelf(name: "Recorded matches") {
+                ForEach(l) { r in
+                    VStack(alignment: .leading, spacing: 13) {
+                        Button { stage.showing = .video(.recording(asRecording(r), from: 0)) } label: { Art(path: r.pic ?? "", name: r.title).frame(width: Poster.width, height: Poster.width * 1.5) }
+                            .buttonStyle(Ring())
+                            .accessibilityLabel("Play " + r.title)
+                        Under(name: r.title, sub: r.sub.isEmpty ? friendlyDay(r.start) : r.sub)
+                    }
+                    .frame(width: Poster.width)
+                }
+            }
+        }
     }
 
     private func recordedLine(_ r: SportRecorded) -> some View {
@@ -321,6 +350,11 @@ struct SportsView: View {
         .background(Look.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal, Look.edge).padding(.bottom, 12)
         .focusSection()
+    }
+
+    private func asRecording(_ r: SportFolder.Kept) -> Recording {
+        Recording(id: r.id, username: model.library.user, chname: r.chname, title: r.title, sub: r.sub, descr: "", start: r.start, stop: r.start + r.dur, status: "done", error: "",
+                  size: 0, dur: r.dur, pos: 0, seen: false, sport: true, kept: nil, deletes: nil)
     }
 
     private func asRecording(_ r: SportRecorded) -> Recording {
@@ -356,5 +390,47 @@ struct SportsView: View {
     }
     private func sub(_ name: String) -> some View {
         Text(name).font(.system(size: 26, weight: .semibold)).foregroundStyle(Look.quiet).padding(.horizontal, Look.edge).padding(.top, 12).padding(.bottom, 10)
+    }
+}
+
+/// A game's two teams side by side. Without their logos: the league's.
+struct TeamLogos: View {
+    var sides: [SportSide]?
+    var league = ""
+    var badge: String?
+    let size: CGFloat
+
+    var body: some View {
+        HStack(spacing: size / 6) {
+            if let sides, !sides.isEmpty {
+                ForEach(Array(sides.prefix(2).enumerated()), id: \.offset) { _, s in one(s.badge, s.name) }
+            } else if let badge, !badge.isEmpty {
+                one(badge, league)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func one(_ path: String, _ name: String) -> some View {
+        if path.isEmpty {
+            Text(initials(name)).font(.system(size: size * 0.4, weight: .bold)).foregroundStyle(Look.quiet).lineLimit(1).frame(width: size, height: size)
+        } else {
+            Art(path: path, fit: true, space: 0, back: .clear).frame(width: size, height: size)
+        }
+    }
+
+    private func initials(_ name: String) -> String { String(name.split(separator: " ").prefix(2).compactMap(\.first)).uppercased() }
+}
+
+/// "in 2 h 10 min", kept up to date while the page is open
+struct Countdown: View {
+    let to: Double
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 20)) { t in
+            let s = inTime(to, t.date.timeIntervalSince1970)
+            if !s.isEmpty {
+                Text(s).font(.system(size: 20, weight: .semibold)).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 4).background(Look.raised, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
     }
 }

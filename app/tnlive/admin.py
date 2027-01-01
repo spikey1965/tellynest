@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from . import addon, catalog, db, importer, matching
+from . import addon, catalog, db, guides as free_guides, importer, matching, skyq
 from .proxy import manager
 
 KINDS = ("m3u", "xtream")
@@ -72,6 +72,8 @@ def make_router(admin):
                     "last": s["last_refresh"], "error": addon.scrub(s["last_error"]) if s["last_error"] else None, "streams": s["stream_count"],
                     "expires": catalog.expiry(s["info"]), "groups": s["keep_groups"]}
                    for s in c.execute("SELECT * FROM sources WHERE kind!='manual' ORDER BY id")]
+            have = {g["url"] for g in c.execute("SELECT url FROM epg_sources")}
+            sky_undo = (skyq.undo_from(c) or {}).get("at")
             guides = [{"id": g["id"], "name": g["name"], "server": _host(g["url"]), "enabled": bool(g["enabled"]), "hours": g["refresh_hours"],
                        "last": g["last_refresh"], "error": addon.scrub(g["last_error"]) if g["last_error"] else None,
                        "channels": g["channel_count"], "programmes": g["programme_count"]}
@@ -82,7 +84,7 @@ def make_router(admin):
                               WHERE EXISTS(SELECT 1 FROM channel_streams cs WHERE cs.channel_id=ch.id)""", a).fetchone()
         job = addon.state["job"]
         return out | {"sources": src, "guides": guides, "channels": {"total": n["total"] or 0, "on": n["shown"] or 0, "guided": n["guided"] or 0},
-                      "undo": importer.undo_from(), "lists": lists, "busy": f"{job[0]} {job[1]}" if job else None, "log": addon.state["log"][:8]}
+                      "undo": importer.undo_from(), "lists": lists, "sky_undo": sky_undo, "free": [{"country": k, "guides": [{"name": n, "url": u, "have": u in have} for n, u in l]} for k, l in free_guides.GUIDES], "busy": f"{job[0]} {job[1]}" if job else None, "log": addon.state["log"][:8]}
 
     @r.post("/use", dependencies=[Depends(ready)])
     def use(builtin: bool = Body(embed=True)):
@@ -219,6 +221,16 @@ def make_router(admin):
         addon.enqueue("epg", id)
         return {"id": id}
 
+    @r.post("/guides/free", dependencies=[Depends(ready)])
+    async def guide_free(url: str = Body(embed=True, max_length=300)):
+        """0.76: one of the free guides on our own list, by its address. Channels without a guide are matched to it once it's been read"""
+        if url not in free_guides.KNOWN:
+            raise HTTPException(400, "That guide isn't on the list.")
+        gid = addon.add_guide(free_guides.name_for(url), url)
+        if gid is None:
+            raise HTTPException(400, "You already have that guide.")
+        return {"id": gid, "name": free_guides.name_for(url)}
+
     @r.post("/guides/{gid}/refresh", dependencies=[Depends(ready)])
     def guide_refresh(gid: int):
         addon.enqueue("epg", gid)
@@ -273,6 +285,40 @@ def make_router(admin):
                 settings.save({"hidden": [x for x in off if x not in set(ids)]})
         _tell_tellynest()
         return {"msg": msg}
+
+    @r.post("/skyq/check", dependencies=[Depends(ready)])
+    def sky_check():
+        """0.76: read Sky's own channel list and say which numbers would change. Nothing is changed here"""
+        note = None
+        try:
+            skyq.fetch()
+        except ValueError as e:
+            note = str(e)
+        with db.conn() as c:
+            p = skyq.plan(c, _shown(c))
+        if not p:
+            raise HTTPException(502, f"{note} Try again later. Nothing has changed.")
+        return p | {"note": note}
+
+    @r.post("/skyq/apply", dependencies=[Depends(ready)])
+    def sky_apply(sig: str = Body(embed=True, max_length=40)):
+        with db.conn() as c:
+            try:
+                n = skyq.apply(c, _shown(c), sig)
+            except ValueError as e:
+                raise HTTPException(409, str(e)) from None
+        _tell_tellynest()
+        return {"changed": n}
+
+    @r.post("/skyq/undo", dependencies=[Depends(ready)])
+    def sky_undo():
+        with db.conn() as c:
+            try:
+                n, left = skyq.undo(c)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from None
+        _tell_tellynest()
+        return {"changed": n, "left": left}
 
     @r.get("/channels", dependencies=[Depends(ready)])
     def channels(q: str = "", show: str = "on", start: int = 0, group: str | None = None):

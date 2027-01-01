@@ -130,7 +130,16 @@ class Arr:
         except urllib.error.HTTPError as e:
             if method == "DELETE" and e.code == 404:
                 return None
-            raise Fail(f"{self.name} said {e.code}" + (" (is the API key right?)" if e.code == 401 else "")) from None
+            why = ""
+            if e.code == 400:                          # 0.76: its own words for what's wrong with a request
+                try:
+                    said = json.loads(e.read(20000))
+                    why = ", ".join(str(x.get("errorMessage") or "") for x in said if isinstance(x, dict)) if isinstance(said, list) else str(said.get("message") or "")
+                except (OSError, ValueError, AttributeError):
+                    pass
+            f = Fail(f"{self.name} said {e.code}" + (" (is the API key right?)" if e.code == 401 else f": {why[:150]}" if why else ""))
+            f.code = e.code
+            raise f from None
         except (OSError, ValueError) as e:
             raise Fail(f"{self.name} didn't answer ({e.__class__.__name__}).") from None
 
@@ -167,7 +176,12 @@ def _state(r):
 
 
 def queue_once(arrs):
-    items, wanted = [], []
+    items, wanted, names = [], [], {}          # names: the library's key and the one with the number in it (0.76)
+    def key_of(x, kind):
+        k, n = _key_of(x, kind), x.get("tmdbId" if kind == "film" else "tvdbId")
+        if n:
+            names[k] = f"film:tmdb:{n}" if kind == "film" else f"show:tvdb:{n}"
+        return k
     for lib, arr in arrs.items():
         film = KINDS[lib][0] == "radarr"
         d = arr.call("queue", params={"pageSize": 1000, **({"includeMovie": "true"} if film else {"includeSeries": "true", "includeEpisode": "true"})})
@@ -176,7 +190,7 @@ def queue_once(arrs):
             if not what:
                 continue
             ep = r.get("episode") or {}
-            items.append({"key": _key_of(what, "film" if film else "show"), "lib": lib, "s": None if film else ep.get("seasonNumber", r.get("seasonNumber")),
+            items.append({"key": key_of(what, "film" if film else "show"), "lib": lib, "s": None if film else ep.get("seasonNumber", r.get("seasonNumber")),
                           "e": None if film else ep.get("episodeNumber"), "state": _state(r), "id": str(r.get("downloadId") or r.get("id")),
                           "size": int(r.get("size") or 0), "left": int(r.get("sizeleft") or 0), "secs": _seconds(r.get("timeleft"))})
         d = arr.call("wanted/missing", params={"pageSize": 5000, "monitored": "true", **({} if film else {"includeSeries": "true"})})
@@ -187,12 +201,12 @@ def queue_once(arrs):
             what = r if film else r.get("series")
             if not what:
                 continue
-            k = _key_of(what, "film" if film else "show")
+            k = key_of(what, "film" if film else "show")
             found[k] = found.get(k, 0) + 1
         wanted += [{"key": k, "lib": lib, "n": n} for k, n in found.items()]
     p = os.path.join(db.DATA, "queue.json")
     with open(p + ".tmp", "w") as f:
-        json.dump({"made": int(time.time()), "items": items, "missing": wanted}, f, separators=(",", ":"))
+        json.dump({"made": int(time.time()), "items": items, "missing": wanted, "names": names}, f, separators=(",", ":"))
     os.replace(p + ".tmp", p)
 
 
@@ -265,7 +279,7 @@ def fixes_once(arrs):
         arr = arrs.get(j["root"])
         try:
             if not arr:
-                raise Fail("Radarr or Sonarr for this library isn't connected (Settings > Radarr & Sonarr).")
+                raise Fail("Radarr or Sonarr for this library isn't connected (Settings > Connections).")
             note, ok = fix_one(arr, j), True
         except Fail as e:
             note, ok = str(e), False
@@ -315,6 +329,27 @@ def _fetch(url, dst):
         return 0
 
 
+def _next(eps):
+    """The day the next episode airs, or None"""
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    return min((d for e in eps if e.get("seasonNumber") and (d := str(e.get("airDateUtc") or "")[:10]) >= today), default=None)
+
+
+def _uk(titles):
+    """The UK age rating, dates and description where a server job has them from TMDB (tmdb.json), the same way tools/import_metadata.py does it.
+    Radarr and Sonarr have no age rating for some titles and an American one for others, and a child's profile goes by it."""
+    try:
+        uk = library._json("tmdb.json")
+    except (OSError, ValueError):
+        uk = None
+    for key, d in (uk.items() if isinstance(uk, dict) else ()):
+        t = titles.get(key)
+        if t and isinstance(d, dict):
+            for k in ("overview", "cert", "runtime", "cinema", "home"):
+                t[k] = d.get(k) or t[k]
+            t["rating"] = t["rating"] or d.get("rating")
+
+
 def details_once(arrs):
     titles, episodes, jobs, sets = {}, [], [], []
     art = os.path.join(db.DATA, "art")
@@ -343,13 +378,16 @@ def details_once(arrs):
                                         "rating": _rating(s.get("ratings")), "cert": s.get("certification") or "", "runtime": s.get("runtime") or None,
                                         "cinema": None, "home": _day(s.get("firstAired")), "collection": s.get("network") or None})
                 jobs += [(_picture(s.get("images"), ("poster",)), key, "poster"), (_picture(s.get("images"), ("fanart",)), key, "fanart")]
-                for e in arr.call("episode", params={"seriesId": s["id"]}) or []:
+                eps = arr.call("episode", params={"seriesId": s["id"]}) or []
+                titles[key]["home"] = _next(eps) or titles[key]["home"]          # the next episode's day, else when it first aired
+                for e in eps:
                     episodes.append([key, e.get("seasonNumber"), e.get("episodeNumber"), e.get("title") or "", e.get("overview") or ""])
     for url, key, what in jobs:
         _fetch(url, os.path.join(art, library.art_name(key, what)))
     for url, name in sets:
         if name in {t["collection"] for t in titles.values()}:
             _fetch(url, os.path.join(art, library.set_art(name)))
+    _uk(titles)
     p = os.path.join(db.DATA, "metadata.json")
     with open(p + ".part", "w") as f:
         json.dump({"titles": titles, "episodes": episodes}, f)

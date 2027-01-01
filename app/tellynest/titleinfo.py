@@ -2,7 +2,7 @@
 
 Two ways, and both only fill in what nothing else has given:
 - a picture already in the film's or show's own folder (poster.jpg, folder.jpg, cover.jpg, fanart.jpg, backdrop.jpg), which needs nothing;
-- TMDB, with the free key from Settings > Libraries. A folder's name says what it is ("Sintel (2010)"); "{tmdb-45745}" at the end settles it.
+- TMDB, with the free key from Settings > Connections. A folder's name says what it is ("Sintel (2010)"); "{tmdb-45745}" at the end settles it.
 What TMDB said is kept in /config/tmdb-info.json. Radarr's and Sonarr's own details (metadata.json) always win.
 
 On a server with its own jobs (/config/host-jobs) nothing here runs."""
@@ -46,6 +46,14 @@ def _save(d):
     with open(_path() + ".part", "w") as f:
         json.dump(d, f)
     os.replace(_path() + ".part", _path())
+
+
+_ask = set()                 # looked up again however recently it was, because Library Doctor asked
+
+
+def again(key):
+    _ask.add(key)
+    _soon.set()
 
 
 def poke():
@@ -222,7 +230,7 @@ def todo(info):
                 age = now - i["at"]
                 named = {(e[0], e[1]) for e in i.get("episodes") or []}
                 new = i["tmdb"] and any((s, n) not in named for s, ns in have.items() for n in ns)
-                if age < (NEW_EP if new else AGAIN if i["tmdb"] else MISSING):
+                if age < (NEW_EP if new else AGAIN if i["tmdb"] else MISSING) and t["key"] not in _ask:
                     continue
             out.append((t["key"], (i or {}).get("name") or t["title"], t["year"], have))
     return out
@@ -255,6 +263,7 @@ def once(k, stop=None):
             for key, title, year, have in jobs:
                 if stop and stop.is_set():
                     break
+                _ask.discard(key)
                 got = ask(get, key, title, year, have)
                 old = info.get(key) or {}
                 if not got["tmdb"] and old.get("tmdb"):          # it was known before: keep that

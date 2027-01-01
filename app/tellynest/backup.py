@@ -11,10 +11,10 @@ import threading
 import time
 import zlib
 
-from . import auth, db, settings
+from . import auth, db, settings, mail
 
 log = logging.getLogger(__name__)
-TABLES = ("users", "progress", "live_fav", "watchlist", "rec_rules", "settings", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports", "sub_shift")
+TABLES = ("users", "progress", "live_fav", "live_seen", "watchlist", "rec_rules", "settings", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports", "sub_shift", "petitions", "sport_booked")
 NAME = re.compile(r"(auto|manual|before-restore)-\d{8}-\d{6}(-\d)?\.json\.gz")
 KEEP_OTHERS = 10                # the ones made by hand, and those made just before restoring
 MAX_FILE, MAX_OPEN = 20_000_000, 200_000_000
@@ -132,6 +132,9 @@ def read(data):
             bytes.fromhex(u["salt"]), bytes.fromhex(u["hash"])
             if not 0 <= u.get("sport_gb", 100) <= 10_000:
                 raise bad
+            if u.get("asking", "ask") not in ("no", "ask", "yes") or not 0 <= u.get("ask_most", 5) <= 1000:
+                raise bad
+            mail.address(u.get("email", ""))
             if u["role"] not in ("admin", "viewer") or not 1 <= u["iterations"] <= 5_000_000:
                 raise bad
         out["settings"] = [{"key": s["key"], "value": json.dumps(settings.clean(s["key"], json.loads(s["value"])))} for s in out.get("settings", []) if s["key"] in settings.DEFAULTS]
@@ -158,7 +161,8 @@ def restore(data, me):
                     if t == "users" and r["username"].lower() == me.lower():
                         continue
                     c.execute(f"INSERT OR REPLACE INTO {t}({','.join(r)}) VALUES({','.join('?' * len(r))})", list(r.values()))
-            for t in ("watchlist", "wants", "notices", "reports"):
+            c.execute("DELETE FROM resets")
+            for t in ("watchlist", "wants", "notices", "reports", "petitions"):
                 c.execute(f"DELETE FROM {t} WHERE username NOT IN (SELECT username FROM users)")
             now = {r["username"].lower(): dict(r) for r in c.execute("SELECT * FROM users")}
             changed = [u for u in old if now.get(u) != old[u]]

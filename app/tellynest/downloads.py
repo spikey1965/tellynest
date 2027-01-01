@@ -12,7 +12,7 @@ import os
 import threading
 import time
 
-from . import alerts, auth, db, library, settings
+from . import alerts, asks, auth, db, library, settings
 
 log = logging.getLogger(__name__)
 STALE = 20 * 60                 # older than this, the NAS job has stopped: show nothing rather than an old percentage
@@ -108,8 +108,8 @@ def active_keys():
 # ---------- wants and notices ----------
 def _real(c, key, libs):
     """Is it in these libraries for real (not just a trailer or a coming-soon placeholder)?"""
-    return c.execute("""SELECT t.id FROM titles t JOIN files f ON f.title_id=t.id WHERE t.key=? AND f.root IN (SELECT value FROM json_each(?)) LIMIT 1""",
-                     (key, json.dumps(libs))).fetchone()
+    return c.execute("""SELECT t.id FROM titles t JOIN files f ON f.title_id=t.id WHERE t.key IN (SELECT value FROM json_each(?)) AND f.root IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                     (json.dumps(sorted(asks.same(c, key))), json.dumps(libs))).fetchone()
 
 
 def _libs(c, username):
@@ -166,15 +166,18 @@ def check():
             if libs is None:
                 c.execute("DELETE FROM wants WHERE rowid=?", (w["rowid"],))
                 continue
-            t = c.execute("""SELECT t.id, t.title, t.cert FROM titles t JOIN files f ON f.title_id=t.id
-                             WHERE t.key=? AND f.root IN (SELECT value FROM json_each(?)) LIMIT 1""", (w["key"], json.dumps(libs))).fetchone()
+            t = c.execute("""SELECT t.id, t.key, t.title, t.cert FROM titles t JOIN files f ON f.title_id=t.id
+                             WHERE t.key IN (SELECT value FROM json_each(?)) AND f.root IN (SELECT value FROM json_each(?)) LIMIT 1""", (json.dumps(sorted(asks.same(c, w["key"]))), json.dumps(libs))).fetchone()
             if not t:
                 continue
             c.execute("UPDATE wants SET done=1, since=? WHERE rowid=?", (now, w["rowid"]))
+            if t["key"] != w["key"]:                 # 0.76: on the watchlist by its number, in the library by its folder's name
+                c.execute("UPDATE OR IGNORE watchlist SET key=? WHERE username=? AND key=?", (t["key"], w["username"], w["key"]))
+                c.execute("DELETE FROM watchlist WHERE username=? AND key=?", (w["username"], w["key"]))
             if who["parent"] and not auth.age_ok(t["cert"], who["maxage"], bool(who["unrated"])):
                 continue                    # above this profile's age limit: it can't open it, so it isn't told
             c.execute("INSERT INTO notices(username, key, title_id, text, at, seen) VALUES(?,?,?,?,?,0)",
-                      (w["username"], w["key"], t["id"], f"Ready to watch: {t['title']}", now))
+                      (w["username"], t["key"], t["id"], f"Ready to watch: {t['title']}", now))
             arrived.setdefault(t["title"], []).append(who["display"] or w["username"])
         c.execute("DELETE FROM notices WHERE at<?", (now - KEEP,))
         c.execute("DELETE FROM wants WHERE done=1 AND since<?", (now - KEEP,))
@@ -189,8 +192,8 @@ def check():
 
 
 def notices(c, username):
-    rows = [dict(r) for r in c.execute("SELECT id, key, title_id, text, at, seen FROM notices WHERE username=? ORDER BY at DESC, id DESC LIMIT 30", (username,))]
-    return {"items": [{k: r[k] for k in ("id", "title_id", "text", "at")} | {"seen": bool(r["seen"])} for r in rows],
+    rows = [dict(r) for r in c.execute("SELECT id, key, title_id, text, at, seen, link FROM notices WHERE username=? ORDER BY at DESC, id DESC LIMIT 30", (username,))]
+    return {"items": [{k: r[k] for k in ("id", "title_id", "text", "at", "link")} | {"seen": bool(r["seen"])} for r in rows],
             "unread": sum(1 for r in rows if not r["seen"])}
 
 

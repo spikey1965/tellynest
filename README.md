@@ -38,6 +38,8 @@ The films are Blender's free ones and the family is made up. The guide and chann
 - **Subtitles from Bazarr**, if you run it, and a list of what's missing them.
 - **Connected Devices**: see what's signed in, rename it, or sign it out.
 - **Accounts for the family**, each with their own libraries, watch history, watchlist and number of screens. You invite people with a link.
+- **Forgotten passwords**: with an email account set up, people get a link to choose a new one. There's a command for when you're locked out yourself (see below).
+- **Recently watched channels** on Home, if you use live TV.
 - **Continue watching**, with Mark watched and Remove, and a Mark watched button next to Play.
 - **Seasons and episodes with pictures**: a poster card for each season and a picture for each episode.
 - **Calendar**: a month at a time with new episodes of your shows, films in cinemas or out to stream, and new series. Click a day to see everything on it.
@@ -45,7 +47,8 @@ The films are Blender's free ones and the family is made up. The guide and chann
 - **Box sets**: films that belong together, each set with its own page.
 - **Badges and scores**: New, 4K, Dolby Vision or HDR on posters; IMDb, Rotten Tomatoes, Metacritic and TMDB scores; your own reviews with stars.
 - **Sports** from Sportarr: each league opens like a show, each event like an episode.
-- **Discover**: new films and series, with an "In library" tag and a Request button that sends things to Seerr.
+- **Discover**: new films and series, a search for anything else, and the full cast, scores and reviews. Needs your own free TMDB key.
+- **Requests**: people in the family can ask for a film or series. You choose who may ask, and it goes to your Radarr or Sonarr once you say yes.
 - **Brings over your Plex watch history** (read-only; Plex is not changed).
 - **Skip Intro and Skip credits**, and the next episode offered when the credits start. For films, Skip credits comes from Plex's database or the film's own chapters, and it never skips a scene after the credits.
 - **Watching away from home**, through a small entrance that only lets in what it should (see below).
@@ -55,6 +58,7 @@ The films are Blender's free ones and the family is made up. The guide and chann
 - **Report an issue** on any film or episode. You can check the file, or have Radarr or Sonarr fetch a new copy.
 - **Live sport from the TV guide**, with Watch live and Record. Each person follows their own leagues and teams.
 - **Sports calendar**: the coming games of the teams and leagues you follow (needs your own TheSportsDB key, or Sportarr; without either it shows what's in your TV guide).
+- **Your teams**: pick them to get a reminder 15 minutes before a match, and have every match in the TV guide recorded if you like.
 - **Where to watch**: every channel you have that's showing a game, tested to see which ones work. If the channel you're watching fails, it moves to the next.
 - **A sports folder for each person** (100 GB), with a Keep button. Sport recordings nobody keeps are deleted after 30 days, which you can change.
 - **Chromecast** (Chrome on Android and computers) and **AirPlay** (Safari on iPhone and iPad).
@@ -110,11 +114,19 @@ Your accounts, history and settings are in `config` and stay as they are. What's
 
 The setup only appears while there are no accounts. Once you've made yours, it's gone.
 
+**Locked out?** Run this on the server. It lists the usernames and sets a new password:
+
+```bash
+docker exec -it tellynest python3 -m tellynest.rescue
+```
+
+For everyone else, add an email account in **Settings > Recovery**. Gmail and iCloud need an app password, not your normal one. The sign-in page can then send people their username and a link for a new password.
+
 Live TV, users, quality and backups are all in **Settings**.
 
 ## Live TV
 
-In **Settings > Live TV & DVR**, open **Add a source** and type your provider's Xtream login or M3U address. An Xtream provider's TV guide comes with it. For M3U, add the guide's address under **Guides**. Set how many connections your subscription allows, there and under **Recording**.
+In **Settings > Live TV & DVR**, open **Add a source** and type your provider's Xtream login or M3U address. An Xtream provider's TV guide comes with it. For M3U, add a guide under **Guides**: pick your country from the list of free ones, or type an address. Set how many connections your subscription allows, there and under **Recording**.
 
 Channels arrive switched off, because providers often have thousands. Under **Channels > Groups**, turn on the ones you want. Everyone watching the same channel shares one connection.
 
@@ -143,7 +155,10 @@ There's no account, telemetry or update check. It does fetch these:
 - YouTube, if you press a trailer that isn't on your server
 - pictures from wherever your guide or Sportarr keep them, and TheSportsDB's if you switch them on. Your browser loads some of these itself.
 - Google's Chromecast script, loaded by browsers that can cast
-- TMDB, only once you've added your own key, or if you run the optional scripts below. The connection check in Settings also sees whether TMDB answers.
+- TMDB, only once you've added your own key, or if you run the optional scripts below. Details, pictures, Discover's lists and its search come from there. The connection check in Settings also sees whether TMDB answers.
+- EPGShare01 or epg.pw, if you pick one of the free TV guides in the list
+- Sky's TV guide (`awk.epgsky.com`), only when you press the button for Sky Q channel numbers
+- your own email account's mail server, if you set up Recovery
 - your own Gotify, Library Doctor, Radarr, Sonarr and Sportarr, if you connect them
 
 ## Extras that run on the server
@@ -152,8 +167,8 @@ Radarr and Sonarr are handled inside Tellynest once you've connected them. Their
 
 A few optional scripts in `tools/` run on the server itself, not in the container:
 
-- `discover.py`: makes the Discover lists and Calendar from TMDB once a day. Needs a TMDB key in `/root/.config/tmdb-token`.
-- `seerr_requests.py`: hands Discover requests to Seerr. Run it every minute from cron.
+- `discover.py`: makes the Discover lists and Calendar from TMDB once a day, on a server with `config/host-jobs` (below). Without that, Tellynest does it by itself. Needs a TMDB key in `/root/.config/tmdb-token`.
+- `seerr_requests.py`: hands Discover requests to Seerr instead, also only with `config/host-jobs`. Run it every minute from cron.
 - `import_metadata.py`: reads Radarr's and Sonarr's own databases for more than their API gives: cast, critics' reviews, similar titles, episode pictures, and Sportarr's leagues and events. If you use it, create an empty file `config/host-jobs`. Tellynest then leaves Radarr and Sonarr to your server's jobs, so the two never do the same work twice.
 
 ## Watching away from home
@@ -172,7 +187,7 @@ Change `playerAddress` at the top of `App.swift` to your server, pick your own t
 
 ## Tests
 
-`tools/test.sh` runs 279 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
+`tools/test.sh` runs more than 400 tests in a throwaway container (no media or GPU needed). Build the image first: `docker compose build`.
 
 ## Licence
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import httpx
 
-from . import catchup, config, db, matching
+from . import catchup, config, db, matching, skyq
 from .redact import redact
 from .parsers import m3u, xmltv, xtream
 
@@ -415,12 +415,83 @@ def follow_renames(c, epg_id, before, now):
     return moved, lost
 
 
+def _agree(names, keys):
+    """One of a channel's names is one of the guide entry's"""
+    if set(names) & set(keys) or {matching.tight(n) for n in names} & {matching.tight(k) for k in keys}:
+        return True
+    return bool({skyq.key(n) for n in names} & {skyq.key(skyq.full_name("0", k)) for k in keys})
+
+
+def _names(ch):
+    """The provider's name for a channel, and the one people see"""
+    return [k for k in dict.fromkeys((ch["match_key"], matching.key(ch["name"]))) if k]
+
+
+_PLAIN = {"tv", "channel", "network", "the", "us", "uk", "east", "west", "north", "south", "and", "plus", "live", "event", "scheduled", "sport", "sports", "news", "movies"}
+
+
+def _akin(names, keys):
+    """They share a telling word: 'US ESPN 2 (A)' and 'ESPN2 (Alternate)' can be the same channel, ITVBE and 4seven can't"""
+    def hit(a, b):
+        return any(w in b.split() or len(w) > 2 and w in matching.tight(b) for w in a.split() if len(w) > 1 and not w.isdigit() and w not in _PLAIN)
+    return _agree(names, keys) or any(hit(a, b) or hit(b, a) for a in names for b in keys)
+
+
+def _overused(c):
+    """Guide ids a provider has put on three or more differently named channels: those say nothing about what the channel is"""
+    seen = {}
+    for r in c.execute("SELECT tvg_id, match_key FROM channels WHERE tvg_id<>''"):
+        seen.setdefault(matching.id_key(r["tvg_id"]), set()).add(matching.tight(r["match_key"]))
+    return {k for k, v in seen.items() if len(v) >= 3}
+
+
+def _let_go(c, overused):
+    """0.76: matches made before that can't be right: another region's guide, or one that came from an overused id. Never one picked by hand."""
+    wrong = []
+    for ch in c.execute("""SELECT ch.id, ch.name, ch.match_key, ch.tvg_id, ch.epg_xml_id, e.match_key AS keys FROM channels ch
+                           JOIN epg_channels e ON e.source_id=ch.epg_source_id AND e.xml_id=ch.epg_xml_id WHERE ch.epg_manual=0"""):
+        names, keys = _names(ch), [k for k in ch["keys"].split("\n") if k]
+        if not names or not keys or _agree(names, keys):
+            continue
+        called = names[-1]
+        by_id = matching.id_key(ch["tvg_id"]) == matching.id_key(ch["epg_xml_id"])
+        if marks_differ(called, keys, both=by_id) or by_id and matching.id_key(ch["tvg_id"]) in overused and not _akin(names, keys):
+            wrong.append((ch["id"],))
+    c.executemany("UPDATE channels SET epg_source_id=NULL, epg_xml_id=NULL WHERE id=?", wrong)
+    return len(wrong)
+
+
+def marks_differ(name, keys, both=False):
+    """The name is for another region than every one of the guide's names. both: only when each side names a region (the provider's own id says the rest)"""
+    return all(matching.elsewhere(name, k, both) for k in keys)
+
+
+def _home_first(c):
+    """A switched-on channel made of several countries' streams plays the home country's first: 'Discovery' can be Canada's, Poland's and the UK's.
+    Home is where most switched-on channels' first streams are from; with no clear answer nothing moves. Returns the channels put in order."""
+    chans = {}
+    for r in c.execute("""SELECT cs.channel_id AS ch, cs.stream_id AS id, s.name, s.group_title FROM channels x JOIN channel_streams cs ON cs.channel_id=x.id
+                          JOIN streams s ON s.id=cs.stream_id WHERE x.enabled=1 ORDER BY cs.channel_id, cs.priority, s.id"""):
+        chans.setdefault(r["ch"], []).append((r["id"], matching.country(r["name"], r["group_title"])))
+    firsts = [l[0][1] for l in chans.values()]
+    home = max(set(firsts) - {""}, key=firsts.count, default="")
+    if not home or firsts.count(home) < 5 or firsts.count(home) * 2 <= len(firsts):
+        return []
+    moved = [i for i, l in chans.items() if l[0][1] not in (home, "") and any(cc == home for _, cc in l)]
+    for i in moved:
+        order = sorted(chans[i], key=lambda x: x[1] != home)            # otherwise in the order they were
+        c.executemany("UPDATE channel_streams SET priority=? WHERE channel_id=? AND stream_id=?", [(n, i, sid) for n, (sid, _) in enumerate(order)])
+    return moved
+
+
 def automap(c, fuzzy=True):
-    """Match channels that have no guide yet: tvg-id first, then exact name, then (switched-on channels only) a close name.
+    """Match channels that have no guide yet: tvg-id first, then exact name, then (switched-on channels only) Sky's short names and a close name.
     Name matches prefer guide entries for the channel's own country (from its stream's name or group)."""
-    by_id, by_key = {}, {}
-    for r in c.execute("""SELECT e.source_id, e.xml_id, e.icon, e.match_key FROM epg_channels e
+    moved = _home_first(c)
+    by_id, by_key, rows = {}, {}, []
+    for r in c.execute("""SELECT e.source_id, e.xml_id, e.icon, e.match_key, e.display_name FROM epg_channels e
                           JOIN epg_sources s ON s.id=e.source_id WHERE s.enabled=1 ORDER BY e.source_id"""):
+        rows.append(r)
         by_id.setdefault(matching.id_key(r["xml_id"]), r)
         for k in r["match_key"].split("\n"):
             if k:
@@ -429,29 +500,60 @@ def automap(c, fuzzy=True):
                     lst.append(r)
     if not by_id:
         return 0
+    overused = _overused(c)
+    _let_go(c, overused)
+    c.executemany("UPDATE channels SET epg_source_id=NULL, epg_xml_id=NULL WHERE id=? AND epg_manual=0", [(i,) for i in moved])      # it had the other country's guide
     by_tight = {}
     for k, l in by_key.items():
         by_tight.setdefault(matching.tight(k), []).extend(l)
-    fz = matching.Fuzzy(by_key) if fuzzy else None
+    fz, by_sky = matching.Fuzzy(by_key) if fuzzy else None, None
     hits = []
-    for ch in c.execute("""SELECT ch.id, ch.tvg_id, ch.match_key, ch.enabled, ch.group_title,
+    for ch in c.execute("""SELECT ch.id, ch.name, ch.tvg_id, ch.match_key, ch.enabled, ch.group_title,
                                   (SELECT s.name || char(10) || s.group_title FROM channel_streams cs JOIN streams s ON s.id=cs.stream_id
                                    WHERE cs.channel_id=ch.id ORDER BY cs.priority LIMIT 1) AS first_stream
-                           FROM channels ch WHERE ch.epg_manual=0 AND ch.epg_xml_id IS NULL"""):
+                           FROM channels ch WHERE ch.epg_manual=0 AND ch.epg_xml_id IS NULL""").fetchall():
         sname, _, sgroup = (ch["first_stream"] or "").partition("\n")
+        names, tid = _names(ch), matching.id_key(ch["tvg_id"])
         tvg_cc = matching.xml_country(ch["tvg_id"])
+
+        def strange(hit, name):             # the shown name alone never brings in another country's guide
+            if hit is None or not cc or name == ch["match_key"]:
+                return False
+            theirs = matching.xml_country(hit["xml_id"]) or matching.xml_country("x." + hit["xml_id"].rsplit("_", 1)[-1])       # "...@talk_uk"
+            return theirs != cc
+
         cc = matching.country(sname, sgroup, ch["group_title"]) or tvg_cc
         # a merged channel can carry another country's tvg-id ('Sky.Atlantic.HD.de' on a UK channel): don't follow it
-        hit = by_id.get(matching.id_key(ch["tvg_id"])) if ch["tvg_id"] and not (tvg_cc and cc != tvg_cc) else None
-        if hit is None:
-            hit = matching.pick_for_country(by_key.get(ch["match_key"]), cc)
-            if hit is None and ch["match_key"]:                  # the same name with its spaces in other places
-                near = by_tight.get(matching.tight(ch["match_key"])) or []
+        hit = by_id.get(tid) if tid and not (tvg_cc and cc != tvg_cc) else None
+        if hit is not None:
+            keys = [k for k in hit["match_key"].split("\n") if k]
+            if keys and not _agree(names, keys) and (tid in overused and not _akin(names, keys) or marks_differ(names[-1] if names else "", keys, both=True)):
+                hit = None
+        for name in names if hit is None else ():
+            hit = matching.pick_for_country(by_key.get(name), cc, exact=name == ch["match_key"])
+            if hit is None:                  # the same name with its spaces in other places
+                near = by_tight.get(matching.tight(name)) or []
                 if cc or len({matching.xml_country(r["xml_id"]) for r in near}) == 1:      # no guessing between countries
                     hit = matching.pick_for_country(near, cc, exact=False)
-            if hit is None and fuzzy and ch["enabled"]:
-                k = fz.match(ch["match_key"])
+            if strange(hit, name):
+                hit = None
+            if hit is not None:
+                break
+        if hit is None and fuzzy and ch["enabled"]:
+            if cc == "uk":                    # Sky's guide names are cut short: "Nat Geo HD", "BBC One EMidHD"
+                if by_sky is None:
+                    by_sky = {}
+                    for r in rows:
+                        if matching.xml_country(r["xml_id"]) in ("uk", ""):
+                            by_sky.setdefault(skyq.key(skyq.full_name("0", r["display_name"])), []).append(r)
+                hit = next((x for x in (matching.pick_for_country(by_sky.get(skyq.key(n)), cc, exact=False) for n in dict.fromkeys((ch["name"], *names)) if skyq.key(n)) if x is not None), None)
+            for name in names if hit is None else ():
+                k = fz.match(name, called=names[-1])
                 hit = matching.pick_for_country(by_key.get(k), cc, exact=False) if k else None
+                if strange(hit, name):
+                    hit = None
+                if hit is not None:
+                    break
         if hit is not None:
             hits.append((hit["source_id"], hit["xml_id"], hit["icon"], ch["id"]))
     c.executemany("UPDATE channels SET epg_source_id=?, epg_xml_id=?, logo=CASE WHEN logo='' THEN ? ELSE logo END WHERE id=?", hits)

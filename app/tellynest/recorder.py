@@ -97,6 +97,14 @@ def make_folders():
         os.makedirs(os.path.join(DIR, folder(n)), exist_ok=True)
 
 
+def renamed(old):
+    """The old sports folder goes if it's empty. One with recordings stays: they're found by where they are."""
+    try:
+        os.rmdir(os.path.join(DIR, folder(old)))
+    except OSError:
+        pass
+
+
 def _rate(c):
     """Bytes for an hour of sport, from the last recordings here"""
     rows = [r for r in c.execute("SELECT size, dur, sport, chname FROM recordings WHERE size>0 AND dur>600 ORDER BY start DESC LIMIT 200") if in_folder(r)][:20]
@@ -129,7 +137,7 @@ def sport_use(user, c=None):
     keep = settings.get("sport_keep", c)
     return {"name": who, "used": used, "booked": booked, "limit": limit, "hours": round(max(0, limit - used - booked) / _rate(c), 1) if limit else None,
             "items": [{"id": r["id"], "title": live.sport_title(r["title"]) or live.fight_title(r["title"]) or r["title"], "sub": r["sub"], "chname": r["chname"], "start": r["start"], "dur": r["dur"],
-                       "size": r["size"] or (_guess(c, r) if r["status"] == "scheduled" else 0), "status": r["status"], "sport": bool(r["sport"]), "deletes": deletes_at(r, keep)} | _shared(c, r, who) for r in rows]}
+                       "size": r["size"] or (_guess(c, r) if r["status"] == "scheduled" else 0), "status": r["status"], "sport": bool(r["sport"]), "deletes": deletes_at(r, keep), "pic": picture(r)} | _shared(c, r, who) for r in rows]}
 
 
 def _shared(c, r, user):
@@ -539,6 +547,7 @@ def run_forever(stopped):
             if time.time() - tidied > 3600:
                 tidied = time.time()
                 tidy()
+                tidy_pictures()
                 warn()
             today = time.strftime("%Y-%m-%d")
             if daily != today and time.strftime("%H:%M") >= "04:30":       # once a day, after the 03:00 backup
@@ -567,10 +576,42 @@ def listing(user, admin):
         r["pos"], r["seen"] = (p["pos"], bool(p["done"])) if p else (0, False)
         r["deletes"] = None if r["held"] else deletes_at(r, keep)
         r["sport"] = bool(r["sport"])
+        r["pic"] = picture(r)
         r.pop("path")
         r.pop("kept_by")
         r.pop("warned", None)
     return {"items": rows, "rules": rules, "free": shutil.disk_usage(DIR).free if enabled() else 0}
+
+
+# ---------- 0.76: a picture of someone's own choosing for a recording ----------
+def picture_path(rid):
+    return os.path.join(db.DATA, "art", "custom", f"recording-{int(rid)}.jpg")
+
+
+def picture(r):
+    return f"/api/recordings/{r['id']}/picture?v={r['pic']}" if r["pic"] else ""
+
+
+def set_picture(rid, raw):
+    p = picture_path(rid)
+    if raw:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".part", "wb") as f:
+            f.write(raw)
+        os.replace(p + ".part", p)
+    elif os.path.exists(p):
+        os.remove(p)
+    with db.conn() as c:
+        c.execute("UPDATE recordings SET pic=? WHERE id=?", (int(time.time()) if raw else 0, rid))
+
+
+def tidy_pictures():
+    """Pictures of recordings that have been deleted"""
+    with db.conn() as c:
+        for r in c.execute("SELECT id FROM recordings WHERE pic>0 AND status NOT IN ('scheduled','recording','done')").fetchall():
+            if os.path.exists(picture_path(r["id"])):
+                os.remove(picture_path(r["id"]))
+            c.execute("UPDATE recordings SET pic=0 WHERE id=?", (r["id"],))
 
 
 def schedule(channel, user=""):

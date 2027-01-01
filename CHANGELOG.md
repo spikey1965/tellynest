@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.76.0 (beta), 1 January 2027
+
+Changes since 0.75.7:
+
+**Fixed**
+
+- Live channels could stop and start again, mostly just after you picked one. Some providers send the first half minute at once, and Tellynest cut the viewer off for falling behind.
+- On the Apple TV, films and shows could stop and start, drop to a lower quality or freeze when the connection was fine.
+
+**Discover and requests**
+
+- Discover has a search for any film or series. Each one shows its full cast with photos, its scores and reviews.
+- Discover fills itself in once a day with your own free TMDB key. It no longer needs a script on the server.
+- People in the family can ask for films and series. You choose who may ask and how often, and say yes or no in Settings > Requests. It goes straight to Radarr or Sonarr, so Seerr isn't needed.
+
+**Sport**
+
+- League and team logos on My Sports, if you've added a TheSportsDB key and ticked photos and logos.
+- Pick your teams to get a reminder 15 minutes before a match. You can have every match in the TV guide recorded, and give a recorded match its own picture.
+
+**Live TV**
+
+- Recently watched channels have a row on Home.
+- A list of free TV guides to pick from, by country.
+- Channels can take the numbers they have on Sky Q in the UK. It shows what would change first, and there's an Undo.
+
+**Accounts and settings**
+
+- Forgotten usernames and passwords: set up an email account in Settings > Recovery, and the sign-in page can send a link. `docker exec -it tellynest python3 -m tellynest.rescue` gets you back in when you're locked out.
+- Settings has its own menu, a search, and one page, Connections, for every other app.
+
+**Smaller things**
+
+- Rows for awards season, Valentine's, Mother's Day and Bonfire Night.
+- A Scan for new button on Films and TV Shows.
+- UK age ratings are kept where there is one, so children's profiles go by those.
+- Movie night starts under More in the side menu. If you've arranged your own menu, it stays how you left it.
+- The Apple TV app has recently watched channels, the new Discover pages and search, and team logos. Build it again from `appletv/` to get them.
+
 ## 0.75.7 (beta), 24 December 2026
 
 Changes since 0.75.6:

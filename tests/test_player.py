@@ -582,7 +582,7 @@ def test_dashboard(web):
     import logging
     logging.getLogger("tellynest.live").warning("could not open http://tuner/o/SECRET/x.m3u now"); d = web.get("/api/dashboard")
     assert "SECRET" not in d.text and d.json()["problems"][0]["what"] == "could not open (address) now"
-    d = d.json(); assert d["people"] == 2 and sum(l["titles"] for l in d["libs"]) == 2 and d["watching"] == [] and d["free"] > 0 and d["next"] is None
+    d = d.json(); assert d["people"] == 2 and sum(l["titles"] for l in d["libs"]) == 2 and d["watching"] == [] and d["free"] > 0 and d["disk"] >= d["free"] and d["next"] is None
 
 
 def test_devices(web):
@@ -1118,6 +1118,7 @@ def disc(env):
 
 
 def test_discover_cards(web, disc):
+    open(f"{db.DATA}/host-jobs", "w").close()          # a server with its own jobs and Seerr (0.76)
     d = web.get("/api/discover").json(); cards = {i["key"]: i for r in d["rows"] for i in r["items"]}
     assert d["may_request"] and [r["name"] for r in d["rows"]] == ["New in cinemas", "New series"]
     was = json.load(open(f"{db.DATA}/discover.json")); json.dump(was | {"rows": [{"slug": "home", "name": "New to stream or buy", "items": []}]}, open(f"{db.DATA}/discover.json", "w"))
@@ -1143,6 +1144,7 @@ def test_discover_watchlist(web, disc):
 
 def test_discover_requests(web, disc):
     from tellynest import discover
+    open(f"{db.DATA}/host-jobs", "w").close()                                                                            # Seerr's way is for a server with its own jobs (0.76)
     k = person("kid", "correct-horse2")
     assert k.post("/api/discover/request", json={"key": "film:tmdb:77"}).status_code == 403
     assert web.post("/api/discover/request", json={"key": "film:tmdb:77"}, headers={"X-Tellynest-Outside": "1"}).status_code in (401, 403)   # never from outside
@@ -1200,7 +1202,7 @@ def test_poster_badges(web):
 
 
 def test_side_menu_order(web):
-    m = web.get("/api/library").json()["menu"]; assert {"order": m["order"], "hidden": m["hidden"]} == {"order": list(main.MENU), "hidden": []}
+    m = web.get("/api/library").json()["menu"]; assert {"order": m["order"], "hidden": m["hidden"]} == {"order": list(main.MENU), "hidden": ["night"]}
     r = web.post("/api/account/menu", json={"order": ["live", "home", "live"], "hidden": ["home", "calendar"]}).json()
     assert r["order"][:2] == ["live", "home"] and len(r["order"]) == len(main.MENU) and r["hidden"] == ["calendar"]       # Home can't be hidden
     assert web.post("/api/account/menu", json={"order": ["nope"], "hidden": []}).status_code == 400
@@ -1483,7 +1485,7 @@ def test_title_logo(web):
 def test_home_rows_and_because(web):
     m = web.get("/api/library").json()["menu"]; assert m["rows"]["order"][0] == "banner" and m["rows"]["hidden"] == []
     r = web.post("/api/account/home", json={"order": ["continue", "banner"], "hidden": ["soon"]}).json()
-    assert r["rows"]["order"][:4] == ["continue", "season", "night", "banner"] and len(r["rows"]["order"]) == len(main.ROWS) and r["rows"]["hidden"] == ["soon"]
+    assert r["rows"]["order"][:5] == ["continue", "recent", "season", "night", "banner"] and len(r["rows"]["order"]) == len(main.ROWS) and r["rows"]["hidden"] == ["soon"]
     assert r["order"][0] == "home"                                              # the side menu is left as it was
     web.post("/api/account/menu", json={"order": ["films", "home"], "hidden": []})
     assert web.get("/api/library").json()["menu"]["rows"]["hidden"] == ["soon"]    # and the other way round
@@ -1602,7 +1604,7 @@ def test_library_doctor_card(web, monkeypatch):
     assert d["ok"] and d["score"] == 97.6 and d["top"][0] == ["Picture or sound quality", 20] and d["top"][2] == ["Zzz new", 1]
     assert "ldd_secretkey" not in c.get("/api/dashboard").text and "ldd_secretkey" not in c.get("/api/settings/ldoctor").text
     ldoctor._save(ldoctor.saved() | {"token": "ldd_removed"}); ldoctor._cache.update(at=0)
-    assert "Pair again" in c.get("/api/dashboard").json()["ldoctor"]["error"]
+    assert "Connect again" in c.get("/api/dashboard").json()["ldoctor"]["error"]
     c.post("/api/settings/ldoctor/unlink", json={})
     assert c.get("/api/dashboard").json()["ldoctor"] is None
 
@@ -1724,8 +1726,8 @@ def test_seasons_dates():
     from datetime import date
     from tellynest import seasons
     assert seasons.easter(2027) == date(2027, 3, 28) and seasons.easter(2026) == date(2026, 4, 5) and seasons.easter(2030) == date(2030, 4, 21)
-    assert seasons.now(date(2026, 12, 21)) == "christmas" and seasons.now(date(2027, 1, 6)) == "christmas" and seasons.now(date(2027, 1, 7)) is None
-    assert seasons.now(date(2027, 10, 31)) == "halloween" and seasons.now(date(2027, 11, 1)) is None
+    assert seasons.now(date(2026, 12, 21)) == "christmas" and seasons.now(date(2027, 1, 6)) == "christmas" and seasons.now(date(2027, 1, 7)) == "awards"
+    assert seasons.now(date(2027, 10, 31)) == "halloween" and seasons.now(date(2027, 11, 1)) == "bonfire" and seasons.now(date(2027, 11, 6)) is None
     assert seasons.now(date(2027, 3, 19)) == "easter" and seasons.now(date(2027, 4, 5)) == "easter" and seasons.now(date(2027, 4, 6)) is None
     assert seasons.now(date(2027, 7, 20)) == "summer" and seasons.now(date(2027, 9, 1)) is None
     # the rules: horror stays out of summer; "eastern" isn't Easter
@@ -1756,7 +1758,7 @@ def test_seasonal_rows(web):
     web.post(f"/api/title/{ts['film']}/season", json={"season": "christmas", "on": None})
     assert web.get("/api/home/season?day=2026-12-21").json()["films"] == [ts["film"]]
     assert web.post(f"/api/title/{ts['film']}/season", json={"season": "may-day", "on": True}).status_code == 400
-    assert "season" in web.get("/api/library").json()["menu"]["rows"]["order"][:3]
+    assert "season" in web.get("/api/library").json()["menu"]["rows"]["order"][:4]
     # a viewer gets the row but can't change it, and can't look at other days
     kid = TestClient(main.app); kid.post("/api/login", json={"username": "kid", "password": "correct-horse2"})
     assert kid.post(f"/api/title/{ts['film']}/season", json={"season": "summer", "on": False}).status_code == 403
@@ -1771,7 +1773,7 @@ def test_new_home_row_goes_in_its_usual_place(web):
         v["rows"]["order"] = [x for x in v["rows"]["order"] if x != "season"]
         c.execute("UPDATE menus SET value=? WHERE username='boss'", (json.dumps(v),))
     order = web.get("/api/library").json()["menu"]["rows"]["order"]
-    assert order[:5] == ["continue", "season", "night", "banner", "because"]
+    assert order[:6] == ["continue", "recent", "season", "night", "banner", "because"]
 
 
 # ---------- 0.49: download progress and "Ready to watch" ----------
@@ -1827,6 +1829,7 @@ def test_ready_to_watch_notice(web, disc):
 
 
 def test_request_makes_a_want_and_seed_skips_old_arrivals(web, disc):
+    open(f"{db.DATA}/host-jobs", "w").close()          # a server with its own jobs and Seerr (0.76)
     from tellynest import downloads
     web.post("/api/discover/request", json={"key": "show:tvdb:88"})
     with db.conn() as c:
@@ -1966,7 +1969,7 @@ def test_live_sport_from_the_guide(web, tuner):
 
 def test_saved_home_rows_get_live_sport_after_on_now(web):
     with db.conn() as c: c.execute("INSERT OR REPLACE INTO menus VALUES('boss', ?)", (json.dumps({"rows": {"order": ["onnow", "banner", "continue"], "hidden": []}}),))
-    o = web.get("/api/library").json()["menu"]["rows"]["order"]; assert o[:2] == ["onnow", "sport"] and o.index("season") == o.index("continue") + 1 and o.index("night") == o.index("season") + 1
+    o = web.get("/api/library").json()["menu"]["rows"]["order"]; assert o[:2] == ["onnow", "sport"] and o.index("recent") == o.index("continue") + 1 and o.index("season") == o.index("recent") + 1 and o.index("night") == o.index("season") + 1
 
 
 # ---------- 0.52: screen time + Movie night ----------
@@ -2175,6 +2178,31 @@ def test_radarr_from_inside_the_container(web, fake_arr):
     seen.clear(); arrs.fixes_once(arrs._arrs())
     assert ("DELETE", "/api/v3/moviefile/9") in seen and any(x[:2] == ("POST", "/api/v3/history/failed/3") for x in seen) and any('"MoviesSearch"' in x[2] for x in seen if x[0] == "POST" and x[1] == "/api/v3/command")
     with db.conn() as c: assert c.execute("SELECT state FROM fixjobs").fetchone()["state"] == "done"
+
+
+def test_the_uk_age_rating_wins_over_radarrs(web, fake_arr):
+    from tellynest import arrs
+    url, _ = fake_arr
+    web.post("/api/settings/arrs", json={"change": {"movies": {"url": url, "key": "k" * 32}}})
+    _, film = ids(web); uk = os.path.join(db.DATA, "tmdb.json")
+    def rated():
+        arrs.details_once(arrs._arrs()); d = web.get(f"/api/title/{film}").json(); return d["cert"], d["overview"], d["rating"]
+    try:
+        assert rated() == ("PG", "A film for tests.", 7.2)                                # no server job: Radarr's own
+        with open(uk, "w") as f: json.dump({"film:tmdb:1": {"cert": "15", "overview": "", "runtime": None, "rating": 9.9}, "film:tmdb:2": {"cert": "18"}, "x": None}, f)
+        assert rated() == ("15", "A film for tests.", 7.2)                                # the UK one, and nothing emptied
+        assert "film:tmdb:2" not in json.load(open(os.path.join(db.DATA, "metadata.json")))["titles"]
+        with open(uk, "w") as f: f.write("{half")
+        assert rated()[0] == "PG"                                                         # a broken file never stops the rest
+    finally:
+        if os.path.exists(uk): os.remove(uk)
+
+
+def test_the_next_episode_of_a_series():
+    from tellynest import arrs
+    ep = lambda season, when: {"seasonNumber": season, "airDateUtc": when}
+    assert arrs._next([ep(1, "2001-01-01T20:00:00Z"), ep(2, "2999-05-02T20:00:00Z"), ep(2, "2999-04-25T20:00:00Z"), ep(0, "2998-01-01T20:00:00Z"), ep(3, None), {}]) == "2999-04-25"
+    assert arrs._next([ep(1, "2001-01-01T20:00:00Z")]) is None and arrs._next([]) is None
 
 
 def test_server_jobs_and_container_jobs_never_both_run(web, fake_arr):

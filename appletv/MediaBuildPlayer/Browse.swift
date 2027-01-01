@@ -6,6 +6,7 @@ enum Route: Hashable {
     case person(String)
     case group(kind: String, name: String, collection: Bool)
     case pick(Pick, Bool)
+    case lookup(FoundPick)
     case whereToWatch(SportGame)
 }
 
@@ -75,6 +76,7 @@ struct Pages<Content: View>: View {
                 case .person(let n): PersonView(name: n)
                 case .group(let kind, let name, let collection): GroupView(kind: kind, name: name, collection: collection)
                 case .pick(let p, let may): PickView(pick: p, mayRequest: may)
+                case .lookup(let f): LookupView(found: f)
                 case .whereToWatch(let g): WhereView(game: g)
                 }
             }
@@ -198,6 +200,8 @@ struct HomeView: View {
                 }
             }
             ContinueShelf()
+            if !model.recent.isEmpty { channels("Recently watched channels", model.recent) }
+            if model.hasFavourites { onNow }
             if let s = seasonal, let name = s.name { PosterShelf(name: name, titles: (s.films ?? []).compactMap { model.byID[$0] }) }
             if let s = seasonal, let name = s.episodesName, let eps = s.episodes, !eps.isEmpty {
                 Shelf(name: name) {
@@ -209,15 +213,7 @@ struct HomeView: View {
             if !model.saved.isEmpty { Shelf(name: "Watchlist") { ForEach(model.saved.prefix(20)) { SavedPoster(item: $0) } } }
             ForEach(because) { b in PosterShelf(name: "Because you watched \(b.title)", titles: b.items.compactMap { model.byID[$0] }) }
             ForEach(model.library.lists ?? []) { l in PosterShelf(name: l.name, titles: l.items.compactMap { model.byID[$0] }) }
-            if !model.onNow.isEmpty {
-                Shelf(name: model.onNow.contains(where: \.fav) ? "On now: your favourites" : "On now") {
-                    ForEach(model.onNow) { c in
-                        WideCard(path: c.logo, name: c.now?.title ?? c.name, sub: c.now.map { "\(c.name)  ·  until \(hourMinute($0.stop))" } ?? "No guide for this channel",
-                                 done: c.now.map { $0.done(Date().timeIntervalSince1970) }, logo: true) { stage.watch(c, app: model) }
-                    }
-                    VStack { Button("All channels") { open(.live) }.buttonStyle(Pill()) }.frame(height: 208)
-                }
-            }
+            if !model.hasFavourites { onNow }
             PosterShelf(name: "Newest films", titles: films.newest)
             PosterShelf(name: "Newest TV", titles: shows.newest)
             SoonShelf()
@@ -232,6 +228,20 @@ struct HomeView: View {
                 if stage.showing == nil { await model.loadChannels() }
                 try? await Task.sleep(for: .seconds(60))
             }
+        }
+    }
+
+    /// High up when they're favourites, lower down when it's just the first channels in the list
+    @ViewBuilder private var onNow: some View {
+        if !model.onNow.isEmpty { channels(model.hasFavourites ? "On now: your favourites" : "On now", model.onNow) }
+    }
+    private func channels(_ name: String, _ list: [Channel]) -> some View {
+        Shelf(name: name) {
+            ForEach(list) { c in
+                WideCard(path: c.logo, name: c.now?.title ?? c.name, sub: c.now.map { "\(c.name)  ·  until \(hourMinute($0.stop))" } ?? "No guide for this channel",
+                         done: c.now.map { $0.done(Date().timeIntervalSince1970) }, logo: true) { stage.watch(c, app: model) }
+            }
+            VStack { Button("All channels") { open(.live) }.buttonStyle(Pill()) }.frame(height: 208)
         }
     }
 

@@ -20,18 +20,19 @@ from collections import deque
 from contextlib import asynccontextmanager
 from urllib.parse import quote, urlparse
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import alerts, arrs, auth, bazarr, subfix, chansearch, livepics, sportart, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, mysports, nights, recorder, reports, screen, settings, setup
-from . import titleinfo
+from . import discmore, sportauto, alerts, arrs, auth, bazarr, subfix, chansearch, livepics, mail, sportart, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, mysports, nights, recorder, reports, screen, settings, setup
+from . import titleinfo, ldread
 from . import chancheck, fixtures, sportarr          # 0.61
 from . import anywhere, converting
 from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
+from . import asks, crests, discfill, filmography, petitions          # 0.76: Discover and requests without a server job
 
-VERSION = "0.75.7"
+VERSION = "0.76.0"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -122,12 +123,16 @@ async def lifespan(_):
     threading.Thread(target=downloads.watch_forever, args=(_stop,), daemon=True).start()
     threading.Thread(target=screen.tick_forever, args=(_stop,), daemon=True).start()       # 0.52
     threading.Thread(target=arrs.run_forever, args=(_stop,), daemon=True).start()
+    threading.Thread(target=discfill.run_forever, args=(_stop,), daemon=True).start()      # 0.76: only with a TMDB key in Settings
+    threading.Thread(target=asks.run_forever, args=(_stop,), daemon=True).start()          # 0.76: only with Radarr or Sonarr in Settings
     threading.Thread(target=subfix.run_forever, args=(_stop,), daemon=True).start()        # 0.69: only with Bazarr connected in Settings
     threading.Thread(target=pack.run_forever, args=(_stop,), daemon=True).start()        # 0.70: Pack for a trip
     threading.Thread(target=peoplepages.run_forever, args=(_stop,), daemon=True).start()        # 0.70: only with a TMDB key in Settings
     threading.Thread(target=titleinfo.run_forever, args=(_stop,), daemon=True).start()     # 0.72: descriptions and posters without Radarr or Sonarr
     threading.Thread(target=sportarr.run_forever, args=(_stop,), daemon=True).start()      # 0.61: only with Sportarr connected in Settings
     threading.Thread(target=livepics.run_forever, args=(_stop,), daemon=True).start()      # 0.54: small copies of live sport pictures          # 0.53: only with /config/arrs.json, never with host-jobs
+    threading.Thread(target=sportauto.run_forever, args=(_stop,), daemon=True).start()        # 0.76: record every match, and the bell before one
+    threading.Thread(target=crests.run_forever, args=(_stop,), daemon=True).start()        # 0.76: league and team logos, only with a TheSportsDB key and photos on
     threading.Thread(target=sportart.run_forever, args=(_stop,), daemon=True).start()      # 0.60: photos for the top of the Sports page
     if os.environ.get("CUDA_CACHE_PATH"):
         threading.Thread(target=media.warm, daemon=True).start()
@@ -144,14 +149,14 @@ if tuner:
     from tnlive import admin as tuner_admin
     app.include_router(tuner.router)
     app.include_router(tuner_admin.make_router(lambda request: admin(request)))
-OPEN = {"/", "/health", "/api/setup", "/api/setup/admin", "/api/login", "/api/invite/check", "/api/invite/accept", "/sw.js", "/api/tv/start", "/api/tv/collect"}
+OPEN = {"/", "/health", "/api/setup", "/api/setup/admin", "/api/login", "/api/invite/check", "/api/invite/accept", "/api/forgot", "/api/reset", "/api/reset/check", "/sw.js", "/api/tv/start", "/api/tv/collect"}
 # What a TV's key is good for: browsing and playing. Never accounts, invites, passwords or approving another TV.
-TV_MAY = re.compile(r"/hls/.+|/api/(boxset|screen|report|library|person|logout|live|recordings|languages|discover|calendar|profiles|profiles/switch|lists|home/because|home/season|sports/calendar|sports/where)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover|lists)/.+")
+TV_MAY = re.compile(r"/hls/.+|/api/(boxset|screen|report|library|person|logout|live|recordings|languages|discover|calendar|profiles|profiles/switch|lists|home/because|home/season|sports/calendar|sports/where|sports/logo/[a-z0-9.-]+)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover|lists)/.+")
 
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off
 HOME_ONLY = re.compile(r"/health|/api/tv/(start|collect)|/api/setup(/admin)?")
-HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?|/api/settings/bazarr(/.*)?|/api/settings/tmdb|/api/trip(/.*)?|/api/settings/sportarr(/.*)?|/api/settings/sportsdb")          # 0.52: Movie night is for the people at home (checked after the sign-in)
+HOME_SIGNED = re.compile(r"/api/nights(/.*)?|/api/setup/folders|/api/settings/arrs(/.*)?|/api/settings/bazarr(/.*)?|/api/settings/tmdb|/api/trip(/.*)?|/api/settings/sportarr(/.*)?|/api/settings/sportsdb|/api/settings/ldkey(/.*)?")          # 0.52: Movie night is for the people at home (checked after the sign-in)
 
 
 def highest(request):
@@ -196,7 +201,12 @@ async def guard(request: Request, call_next):
     out = request.state.outside = OUTSIDE in request.headers
     if out and HOME_ONLY.fullmatch(path):
         return JSONResponse({"detail": "This only works at home."}, status_code=404)
-    if path not in OPEN and not path.startswith("/static/"):
+    if path.startswith("/api/ld/"):         # Library Doctor's own key: this and nothing else, at home only. An account doesn't open it
+        if not await asyncio.to_thread(ldread.allowed, request.headers.get(ldread.HEADER, "")):
+            return JSONResponse({"detail": "That key isn't right, or it was removed."}, status_code=401)
+        if out:
+            return JSONResponse({"detail": "This only works at home."}, status_code=404)
+    elif path not in OPEN and not path.startswith("/static/"):
         kind, _, key = request.headers.get("authorization", "").partition(" ")
         token = request.state.token = key.strip() if kind.lower() == "bearer" else request.cookies.get(auth.COOKIE)
         acct = await asyncio.to_thread(auth.session_user, token, request.headers.get("user-agent", ""), out)
@@ -255,7 +265,7 @@ def health():
 
 
 @app.post("/api/login")
-def login(request: Request, username: str = Body(max_length=40), password: str = Body(max_length=200), code: str | None = Body(None, max_length=20)):
+def login(request: Request, username: str = Body(max_length=200), password: str = Body(max_length=200), code: str | None = Body(None, max_length=20)):
     try:
         token = auth.login(username, password, request.client.host if request.client else "", auth.device(request.headers.get("user-agent", "")), request.state.outside, code)
     except auth.NeedCode as e:
@@ -383,7 +393,7 @@ def lib(request: Request):
     return {"titles": titles, "sets": sets, "soon": soon, "continue": cont[:20], "watchlist": saved, "watchlist_more": more, "lists": own_lists, "menu": _menu(request.state.user), "languages": request.state.acct["languages"], "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()],
             "scan": library.state if request.state.role == "admin" else {"running": library.state["running"]}, "user": request.state.user, "picture": auth.picture_mark(auth.picture(request.state.user)),
             "names": {k: v["name"] for k, v in settings.get("libs").items()}, "role": request.state.role, "version": VERSION, "url": settings.get("network")["url"] or URL, "most": highest(request),
-            "rate": media.RATES[settings.get("encode")["rate"]], "never": bool(settings.get("encode")["never"]),
+            "asks": request.state.role == "admin" and not arrs.host_jobs(), "rate": media.RATES[settings.get("encode")["rate"]], "never": bool(settings.get("encode")["never"]),
             "live": request.state.acct["live"] and bool(live.playlist_url()),
             "record": request.state.acct["record"] and recorder.enabled(),
             "recs": request.state.acct["record"] and (recorder.enabled() or recorder.has_any(request.state.user, request.state.role == "admin")),      # 0.61: may be watched without live TV
@@ -448,6 +458,10 @@ def title(tid: int, request: Request):
                 items[k]["still"] = f"/api/art/{tid}/e{k[0]}x{k[1]}"
         items[k]["files"].append({"id": f["id"], "label": f["label"], "uhd": f["uhd"], "size": f["size"]})
     out = {k: t[k] for k in ("id", "kind", "title", "year", "overview", "rating", "cert", "runtime")}
+    if t["kind"] == "show" and _can_ask(request, "show") and discfill.on() and asks.conns("show"):          # 0.76: other seasons of it
+        with db.conn() as c:
+            n = c.execute("SELECT tmdb FROM credited WHERE key=? AND tmdb>0", (t["key"],)).fetchone()
+        out["ref"] = f"t{n['tmdb']}" if n else None
     if request.state.role == "admin" and not request.state.acct["tv"]:          # the seasonal rows it's in, to change by hand
         with db.conn() as c:
             out["seasons"] = seasonal.of_title(c, t)
@@ -512,7 +526,15 @@ def person_page(request: Request, name: str = "", pid: int = 0, title: int = 0):
 
 
 def _may_request(request):
-    return request.state.role == "admin" and not request.state.acct["tv"]
+    return _ask_level(request) != "no"
+
+
+def _ask_level(request):
+    return petitions.level(request.state.acct, request.state.role, request.state.outside)
+
+
+def _can_ask(request, kind):
+    return _may_request(request) and (asks.can(kind) if arrs.host_jobs() else bool(petitions.libs(kind, request.state.acct, request.state.role)))
 
 
 def _missing(c, request, pid, t, ident):
@@ -530,14 +552,15 @@ def person_title(pid: int, t: str, ident: int, request: Request):
     with db.conn() as c:
         i, may = _missing(c, request, pid, t, ident), _may_request(request)
         key, _ = peoplepages.title_key(c, t, ident)
-        wait = not key and may and peoplepages.ready() and peoplepages.want(c, f"s:{ident}")
+        own = not arrs.host_jobs()                       # 0.76: it's asked for on its Discover page, where the quality and seasons are picked
+        wait = not own and not key and may and peoplepages.ready() and peoplepages.want(c, f"s:{ident}")
         poke = wait
         r = c.execute("SELECT state, note FROM requests WHERE key=?", (key,)).fetchone() if key and may else None
         here = c.execute("""SELECT t.id FROM titles t LEFT JOIN credited x ON x.key=t.key WHERE (t.key=? OR x.tmdb=? AND t.kind=?) AND EXISTS(SELECT 1 FROM files WHERE title_id=t.id AND root IN
                          (SELECT value FROM json_each(?)))""", (key or "", ident, "film" if t == "m" else "show", json.dumps(request.state.acct["libs"]))).fetchone()
     if poke:
         peoplepages.poke()
-    return {"t": t, "id": ident, "title": i["title"], "kind": "film" if t == "m" else "show", "year": i["year"], "date": i["date"], "overview": i["about"], "rating": i["rating"], "poster": i["poster"],
+    return {"own": own and discfill.on(), "t": t, "id": ident, "title": i["title"], "kind": "film" if t == "m" else "show", "year": i["year"], "date": i["date"], "overview": i["about"], "rating": i["rating"], "poster": i["poster"],
             "genres": peoplepages.genres(i["genres"]), "role": i["role"], "jobs": i["jobs"], "here": here["id"] if here else None, "may_request": may, "wait": wait, "key": key,
             "request": {"state": r["state"], "said": discover.STATES[r["state"]], "note": r["note"]} if r else None}
 
@@ -546,6 +569,8 @@ def person_title(pid: int, t: str, ident: int, request: Request):
 def person_request(pid: int, t: str, ident: int, request: Request):
     """The same way as Discover's Request button: admins only, and only at home. The title comes from the saved list, not from the browser."""
     admin(request)
+    if not arrs.host_jobs():
+        raise HTTPException(409, "Open it in Discover to request it.")
     with db.conn() as c:
         i = _missing(c, request, pid, t, ident)
         key, tvdb = peoplepages.title_key(c, t, ident)
@@ -734,6 +759,7 @@ def tmdb_save(request: Request, key: str = Body("", embed=True, max_length=400))
     try:
         said = peoplepages.save_key(key)
         titleinfo.poke()
+        discfill.poke()
         return {"said": said}
     except PermissionError as e:
         raise HTTPException(409, str(e))
@@ -790,6 +816,17 @@ def _own_posters():
         return {r["key"]: names[n] for r in c.execute("SELECT key FROM titles") if (n := library.art_name(r["key"], "poster")) in names}
 
 
+def _jpeg(picture):
+    """A small JPEG a browser made, or a 400"""
+    try:
+        raw = base64.b64decode(picture, validate=True)
+    except ValueError:
+        raw = b""
+    if not raw.startswith(b"\xff\xd8\xff") or len(raw) > 1_000_000:
+        raise HTTPException(400, "That picture can't be used. Try another one.")
+    return raw
+
+
 @app.post("/api/art/{tid}/poster")
 def own_poster(tid: int, request: Request, picture: str = Body(embed=True, max_length=1_400_000)):
     """Admins: a poster of their own choosing, or "" to go back to the original."""
@@ -803,12 +840,7 @@ def own_poster(tid: int, request: Request, picture: str = Body(embed=True, max_l
         if os.path.exists(p):
             os.remove(p)
         return {"ok": True}
-    try:
-        raw = base64.b64decode(picture, validate=True)
-    except ValueError:
-        raw = b""
-    if not raw.startswith(b"\xff\xd8\xff") or len(raw) > 1_000_000:
-        raise HTTPException(400, "That picture can't be used. Try another one.")
+    raw = _jpeg(picture)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p + ".part", "wb") as f:
         f.write(raw)
@@ -832,6 +864,10 @@ def art(tid: int, what: str, request: Request, small: bool = False):
     p = t and os.path.join(db.DATA, "art", library.art_name(t["key"], what))
     if t and what == "poster" and os.path.exists(own := _own_poster(t["key"])):
         p = own
+    if t and what == "wide" and not os.path.exists(p):          # 0.76: only a server job makes the wide ones (Continue watching, episodes); the backdrop will do
+        p = os.path.join(db.DATA, "art", library.art_name(t["key"], "fanart"))
+        if os.path.exists(p):
+            p = _small(p, 1600)
     if not p or not os.path.exists(p):
         raise HTTPException(404)
     if small and what == "fanart":            # the website's backdrops: a 4K picture is several MB
@@ -1076,6 +1112,12 @@ def _hls(s, name, steady):
                     time.sleep(0.1)
                     text = read()
                 text = re.sub(r"(TARGETDURATION:)(\d+)", lambda m: m[1] + str(max(20, int(m[2]))), text)
+            if steady and not s.live and not s.remote and "ENDLIST" not in text:
+                # 0.75.8: the server converts well ahead and then rests. An Apple TV that reads the same list for about 40 seconds
+                # stops asking for pieces and freezes, so it's shown a few past the last one it fetched: the list grows as it watches.
+                s.shown = max(s.shown, s.want + 7, 12)          # never shorter than before
+                parts = text.split("#EXTINF")
+                text = "#EXTINF".join(parts[:s.shown + 1])
             if not s.live:              # films start at the beginning, not at the newest part
                 text = text.replace("#EXTM3U\n", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n", 1)
             return Response(text, media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
@@ -1165,20 +1207,36 @@ def sport_teams(lid: str, request: Request):
     if not any(x["id"] == lid for x in mysports.leagues()):
         raise HTTPException(404, "That league isn't in the list any more.")
     t = mysports.teams(lid)
-    return {"ready": t is not None, "teams": t or []}
+    more = bool(t) and any(not x["badge"] for x in t)
+    if more:
+        crests.opened(lid)
+    return {"ready": t is not None, "teams": t or []} | ({"logos": True} if more and crests.filling(lid) else {})          # logos: more of them are on their way
+
+
+@app.get("/api/sports/logo/{name}")
+def sport_logo(name: str, request: Request):
+    """0.76: a league's or team's logo, the small copy made here"""
+    live_allowed(request)
+    p = os.path.join(crests.folder(), name)
+    if not crests.on() or not crests.FILE.fullmatch(name) or not os.path.exists(p):
+        raise HTTPException(404, "No logo.")
+    return FileResponse(p, media_type="image/png", headers={"Cache-Control": "private, max-age=86400, stale-while-revalidate=1209600"})
 
 
 @app.post("/api/sports/mine")
-def sport_follow(request: Request, id: str = Body(max_length=20), teams: list[str] = Body(default=[], max_length=60), remove: bool = Body(default=False)):
-    """Follow a league (no teams = all of it), change its teams, or stop following it. Nothing is recorded or downloaded."""
+def sport_follow(request: Request, id: str = Body(max_length=20), teams: list[str] = Body(default=[], max_length=60), remove: bool = Body(default=False), rec: bool | None = Body(default=None), remind: bool | None = Body(default=None)):
+    """Follow a league (no teams = all of it), change its teams, or stop following it. Nothing is downloaded, and nothing recorded unless rec says so (0.76)."""
     live_allowed(request)
+    if rec:
+        may_record(request)
     mine = _my_sports(request.state.user)
     try:
-        mine = [x for x in mine if x["id"] != id] if remove else mysports.follow(mine, id, teams)
+        mine = [x for x in mine if x["id"] != id] if remove else mysports.follow(mine, id, teams, rec, remind)
     except ValueError as e:
         raise HTTPException(400, str(e))
     _menu_save(request.state.user, sports=mine)
     sportart.poke()
+    sportauto.poke()
     return {"following": mine}
 
 
@@ -1285,6 +1343,26 @@ def recording_keep(rid: int, request: Request, keep: bool = Body(embed=True)):
     return {"ok": True, "kept": keep}
 
 
+@app.post("/api/recordings/{rid}/picture")
+def recording_picture_save(rid: int, request: Request, picture: str = Body(embed=True, max_length=1_400_000)):
+    """0.76: a picture of their own for a recording, or "" to take it off"""
+    may_record(request)
+    with db.conn() as c:
+        _own(c, "recordings", rid, request)
+    recorder.set_picture(rid, _jpeg(picture) if picture else b"")
+    return {"ok": True}
+
+
+@app.get("/api/recordings/{rid}/picture")
+def recording_picture(rid: int, request: Request):
+    with db.conn() as c:
+        r = c.execute("SELECT * FROM recordings WHERE id=? AND pic>0 AND status IN ('scheduled','recording','done')", (rid,)).fetchone()
+        ok = r and (request.state.role == "admin" or recorder.on_it(c, r, request.state.user))
+    if not ok or not os.path.exists(recorder.picture_path(rid)):
+        raise HTTPException(404, "No picture.")
+    return FileResponse(recorder.picture_path(rid), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
 @app.post("/api/rules/{rid}/remove")
 def rule_remove(rid: int, request: Request):
     may_record(request)
@@ -1348,6 +1426,11 @@ def beat(sid: str, request: Request):
     s = media.get(sid, request.state.user)
     if s:
         s.touched = time.time()
+        if isinstance(s, live.LiveSession):
+            try:
+                live.seen(s)
+            except Exception:
+                logging.getLogger("tellynest").exception("recent channels")         # never stops anything playing
     st = screen.state(request.state.user)
     return {"alive": bool(s)} | ({"left": st["left"], "reason": st["reason"]} if st["limited"] else {})
 
@@ -1482,19 +1565,125 @@ def discover_page(request: Request):
     found = discover.data()
     inrows = {i["key"] for r in found["rows"] for i in r["items"]}
     extra = list({i["key"]: i for i in found.get("calendar", []) if i["key"] not in inrows}.values())      # films and series only on the Calendar
-    keys = list(inrows | {i["key"] for i in extra})
-    with db.conn() as c:
-        have = {r["key"]: r["id"] for r in c.execute("""SELECT id, key FROM titles t WHERE key IN (SELECT value FROM json_each(?))
-                   AND EXISTS(SELECT 1 FROM files WHERE title_id=t.id AND root IN (SELECT value FROM json_each(?)))""", (json.dumps(keys), json.dumps(request.state.acct["libs"])))}
-        saved = {r["key"] for r in c.execute("SELECT key FROM watchlist WHERE username=?", (request.state.user,))}
-        asked = {r["key"]: dict(r) for r in c.execute("SELECT key, state, note FROM requests")}
-    may = request.state.role == "admin" and not request.state.acct["tv"]
-    def one(i):
-        r = asked.get(i["key"]) if may else None
-        return discover.card(i) | {"id": have.get(i["key"]), "saved": i["key"] in saved,
-                                   "request": {"state": r["state"], "said": discover.STATES[r["state"]], "note": r["note"]} if r else None}
+    one = _discover_card(request)
     return {"rows": [{"name": "Latest releases" if r["name"] == "New to stream or buy" else r["name"], "items": [one(i) for i in r["items"]]} for r in found["rows"]], "more": [one(i) for i in extra],
-            "made": found.get("made", 0), "may_request": may}
+            "made": found.get("made", 0), "may_request": _can_ask(request, "film") or _can_ask(request, "show"), "wait": _ask_level(request) == "ask", "own": not arrs.host_jobs(),
+            "search": discfill.on(), "filling": discfill.state["running"], "note": discfill.state["note"] if request.state.role == "admin" else ""}
+
+
+def _discover_card(request):
+    """Makes a card into this person's: whether it's in their library or on their watchlist, how a request is getting on, and what they can ask for"""
+    may, kinds = _may_request(request), {k for k in ("film", "show") if _can_ask(request, k)}
+    with db.conn() as c:
+        find = asks.here(c, request.state.acct["libs"])
+        saved = {r["key"] for r in c.execute("SELECT key FROM watchlist WHERE username=?", (request.state.user,))}
+        asked = {r["key"]: dict(r) for r in c.execute("SELECT key, state, note FROM requests")} if may else {}
+        mine = petitions.mine(c, request.state.user) if may and request.state.role != "admin" else {}
+    def one(i):
+        t, r = find(i["key"], i["kind"], i.get("tmdb")), asked.get(i["key"])
+        tid = t["id"] if t else None
+        say = asks.shown(i["key"], i["kind"], r) if may else None          # once it's here, "it'll be in the library shortly" is old news
+        if (p := mine.get(i["key"])) and not (tid and i["kind"] == "film"):                   # 0.76: their own, waiting for a yes or turned down
+            return discover.card(i) | {"id": tid, "saved": i["key"] in saved or bool(t and t["key"] in saved), "request": {k: p[k] for k in ("state", "said", "note")}, "ask": ""}
+        return discover.card(i) | {"id": tid, "saved": i["key"] in saved or bool(t and t["key"] in saved), "request": say if say and not (tid and say["state"] == "available" and not arrs.host_jobs()) else None,
+                                   "ask": asks.ask_state(i["key"], i["kind"], r, tid) if i["kind"] in kinds else ""}
+    return one
+
+
+# ---------- 0.76: Discover's search, and requests straight to Radarr and Sonarr ----------
+def _tmdb(fn, *a):
+    if not discfill.on():
+        raise HTTPException(409, "Search needs the free TMDB key, in Settings > Connections.")
+    try:
+        return fn(*a)
+    except filmography.Fail as e:
+        raise HTTPException(503, f"{e} Try again in a minute.") from None
+
+
+@app.get("/api/discover/search")
+def discover_search(request: Request, q: str = Query(max_length=100)):
+    grown_up(request)
+    found = _tmdb(discfill.search, q)
+    with db.conn() as c:
+        find = asks.here(c, request.state.acct["libs"])
+        tvdb = {r["tmdb"]: r["tvdb"] for r in c.execute("SELECT tmdb, tvdb FROM tvids WHERE tvdb>0")}
+        asked = {(r["kind"], r["tmdb"]): r["state"] for r in c.execute("SELECT kind, tmdb, state FROM requests WHERE state<>'failed'")} if _may_request(request) else {}
+        if _may_request(request) and request.state.role != "admin":
+            asked |= {(p["kind"], p["tmdb"]): p["state"] for p in petitions.mine(c, request.state.user).values()}
+    out = []
+    for i in found:
+        key = f"film:tmdb:{i['tmdb']}" if i["kind"] == "film" else f"show:tvdb:{tvdb.get(i['tmdb'], 0)}"
+        t = find(key, i["kind"], i["tmdb"])
+        out.append({k: i[k] for k in ("ref", "kind", "title", "year", "poster")} | {"id": t["id"] if t else None, "state": asked.get((i["kind"], i["tmdb"]), "")})
+    return {"items": out}
+
+
+@app.get("/api/discover/title/{ref}")
+def discover_title(ref: str, request: Request):
+    grown_up(request)
+    if not discfill.REF.fullmatch(ref):
+        raise HTTPException(404, "That isn't in Discover.")
+    i = _tmdb(discfill.open_title, ref)
+    if not i:
+        raise HTTPException(404, "TMDB doesn't have that one any more.")
+    return _discover_card(request)(i) | {"may_request": _can_ask(request, i["kind"]), "wait": _ask_level(request) == "ask", "own": not arrs.host_jobs()}
+
+
+@app.get("/api/discover/more")
+def discover_more(request: Request, key: str = Query(max_length=40)):
+    """0.76: a Discover page's whole cast, scores and reviews"""
+    grown_up(request)
+    i = _wanted(key)
+    if not peoplepages.key() or not i.get("tmdb"):
+        return {"cast": [], "scores": {}, "latest": []}
+    try:
+        d = discmore.more(i)
+    except filmography.Fail as e:
+        raise HTTPException(503, f"{e} Try again in a minute.") from None
+    with db.conn() as c:
+        ids = {r["pid"] for r in c.execute("SELECT DISTINCT pid FROM credits WHERE pid IN (SELECT value FROM json_each(?))", (json.dumps([p["pid"] for p in d["cast"]]),))}
+    return d | {"cast": [p | {"known": p["pid"] in ids} for p in d["cast"]]}
+
+
+def _wanted(key):
+    i = discover.items().get(key)
+    if not i:
+        raise HTTPException(404, "That's no longer in Discover.")
+    return i
+
+
+@app.get("/api/discover/choices")
+def discover_choices(request: Request, key: str = Query(max_length=40)):
+    """What can be picked for a request: the qualities, and the seasons of a series"""
+    if arrs.host_jobs():
+        admin(request)
+        raise HTTPException(409, "This server's own jobs look after requests here.")
+    grown_up(request)
+    may_ask(request)
+    i = _wanted(key)
+    return _choices(i, request)
+
+
+def may_ask(request):
+    if not _may_request(request):
+        raise HTTPException(403, "Ask an admin if you'd like to request films and series.")
+
+
+def _choices(i, request):
+    """An admin picks the quality; anyone else gets the usual one, in a library they can open"""
+    all_ = request.state.role == "admin"
+    try:
+        d = asks.choices(i, None if all_ else petitions.libs(i["kind"], request.state.acct, request.state.role))
+        if all_:
+            return d
+        with db.conn() as c:
+            left = petitions.left(c, request.state.acct)
+        lib = d["pick"].split(":")[0]
+        return {"options": [], "pick": lib, "seasons": {k: v for k, v in d["seasons"].items() if k == lib}, "ended": d["ended"], "wait": _ask_level(request) == "ask", "left": left, "usual": d["pick"]}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except arrs.Fail as e:
+        raise HTTPException(503, str(e)) from None
 
 
 @app.post("/api/title/{tid}/review")
@@ -1555,6 +1744,8 @@ def downloads_now(request: Request):
     seen = {r["key"]: r for r in rows if r["id"] not in hide}
     found = downloads.badges(libs, {k for k, r in seen.items() if r["here"]})
     grown = request.state.acct.get("maxage") is None
+    names = downloads.data().get("names") or {}          # 0.76: Discover goes by number, the library by folder name
+    found |= {names[k]: b for k, b in found.items() if k in names and names[k] not in found and (k in seen or grown)}
     return {"by_id": {seen[k]["id"]: b for k, b in found.items() if k in seen},
             "by_key": {k: b for k, b in found.items() if k in seen or grown}, "made": downloads.data()["made"]}
 
@@ -1645,12 +1836,15 @@ def discover_art(name: str, request: Request):
 @app.post("/api/discover/watchlist")
 def discover_watchlist(request: Request, key: str = Body(max_length=40), on: bool = Body()):
     grown_up(request)
-    if key not in discover.items():
-        raise HTTPException(404, "That's no longer in Discover.")
+    i = _wanted(key)
     with db.conn() as c:
+        t = asks.here(c, request.state.acct["libs"])(key, i["kind"], i.get("tmdb"))
+        if t and t["key"] != key:                       # it's here under its folder's name: the same entry as on its own page
+            c.execute("DELETE FROM watchlist WHERE username=? AND key=?", (request.state.user, key))
+            key = t["key"]
         if on:
             c.execute("INSERT OR IGNORE INTO watchlist VALUES(?,?,?)", (request.state.user, key, int(time.time())))
-            downloads.want(c, request.state.user, key, discover.items()[key]["title"])
+            downloads.want(c, request.state.user, key, i["title"])
         else:
             c.execute("DELETE FROM watchlist WHERE username=? AND key=?", (request.state.user, key))
             downloads.unwant(c, request.state.user, key)
@@ -1658,16 +1852,117 @@ def discover_watchlist(request: Request, key: str = Body(max_length=40), on: boo
 
 
 @app.post("/api/discover/request")
-def discover_request(request: Request, key: str = Body(embed=True, max_length=40)):
-    """Admins only, and only at home: outside, nobody is an admin."""
-    admin(request)
-    i = discover.items().get(key)
-    if not i:
-        raise HTTPException(404, "That's no longer in Discover.")
+def discover_request(request: Request, key: str = Body(embed=True, max_length=40), pick: str = Body("", embed=True, max_length=20), seasons: list[int] = Body([], embed=True, max_length=200),
+                     more: bool = Body(False, embed=True)):
+    """An admin's goes straight through. Anyone else's is written down first (petitions.py), and waits for a yes unless theirs needn't."""
+    if arrs.host_jobs():
+        admin(request)
+    grown_up(request)
+    may_ask(request)
+    i = _wanted(key)
+    if request.state.role != "admin":
+        return _petition(request, i, seasons, more)
+    if not arrs.host_jobs():
+        if not asks.can(i["kind"]):
+            raise HTTPException(409, f"Connect {asks.app_name(i['kind'])} first, in Settings > Connections.")
+        with db.conn() as c:
+            _try(asks.ask, c, request.state.user, i, pick, seasons, more)
+            downloads.want(c, request.state.user, i["key"], i["title"])
+        r = asks.send_now(i["key"])
+        return asks.shown(i["key"], i["kind"], r) if r else {"state": "failed", "said": "", "note": ""}
     with db.conn() as c:
         r = discover.request(c, request.state.user, i)
         downloads.want(c, request.state.user, i["key"], i["title"])
     return {"state": r["state"], "said": discover.STATES[r["state"]]}
+
+
+def _petition(request, i, seasons, more):
+    acct, user, how = request.state.acct, request.state.user, _ask_level(request)
+    where = petitions.libs(i["kind"], acct, request.state.role)
+    if not where:
+        raise HTTPException(409, "You can't ask for " + ("films" if i["kind"] == "film" else "series") + " here.")
+    usual = _choices(i, request)["usual"] if how == "yes" else where[0] + ":0"
+    if not _try(petitions.add, user, acct, i, usual.split(":")[0], seasons, more, "approved" if how == "yes" else "waiting") or how == "ask":
+        return {"state": "waiting", "said": petitions.SAYS["waiting"], "note": ""}
+    with db.conn() as c:
+        _try(asks.ask, c, user, i, usual, seasons, more)
+        downloads.want(c, user, i["key"], i["title"])
+    r = asks.send_now(i["key"])
+    return asks.shown(i["key"], i["kind"], r) if r else {"state": "failed", "said": "", "note": ""}
+
+
+# ---------- 0.76: Settings > Requests, and someone's own list ----------
+def _own_requests():
+    if arrs.host_jobs():
+        raise HTTPException(409, "This server's own jobs look after requests here.")
+
+
+@app.get("/api/requests")
+def requests_page(request: Request):
+    admin(request)
+    _own_requests()
+    return petitions.page()
+
+
+@app.get("/api/requests/mine")
+def requests_mine(request: Request):
+    grown_up(request)
+    if request.state.role == "admin" or not _may_request(request):
+        return {"items": [], "left": None, "most": 0}
+    with db.conn() as c:
+        return {"items": petitions.own(c, request.state.user), "left": petitions.left(c, request.state.acct), "most": request.state.acct["ask_most"]}
+
+
+@app.post("/api/requests/cancel")
+def requests_cancel(request: Request, key: str = Body(embed=True, max_length=40)):
+    if not petitions.cancel(request.state.user, key):
+        raise HTTPException(409, "That one has been answered already.")
+    return {"ok": True}
+
+
+def _waiting(key):
+    i = petitions.item(key)
+    if not i:
+        raise HTTPException(409, "That one has been answered already.")
+    return i
+
+
+@app.get("/api/requests/choices")
+def requests_choices(request: Request, key: str = Query(max_length=40)):
+    admin(request)
+    _own_requests()
+    return _choices(_waiting(key), request)
+
+
+@app.post("/api/requests/approve")
+def requests_approve(request: Request, key: str = Body(max_length=40), pick: str = Body(max_length=20), seasons: list[int] = Body([], max_length=200), more: bool = Body(False)):
+    admin(request)
+    _own_requests()
+    i = _waiting(key)
+    try:
+        _try(petitions.approve, key, pick, seasons, more)
+    except LookupError:
+        raise HTTPException(409, "That one has been answered already.") from None
+    r = asks.send_now(key)
+    return asks.shown(key, i["kind"], r) if r else {"state": "failed", "said": "", "note": ""}
+
+
+@app.post("/api/requests/decline")
+def requests_decline(request: Request, key: str = Body(max_length=40), note: str = Body("", max_length=300)):
+    admin(request)
+    _own_requests()
+    try:
+        petitions.decline(key, note)
+    except LookupError:
+        raise HTTPException(409, "That one has been answered already.") from None
+    return {"ok": True}
+
+
+@app.post("/api/people/{name}/requests")
+def person_requests(name: str, request: Request, how: str = Body(max_length=5), most: int = Body()):
+    admin(request)
+    _try(petitions.allow, name, how, most)
+    return {"ok": True}
 
 
 @app.post("/api/continue/{tid}/remove")
@@ -2225,11 +2520,105 @@ def invite_accept(request: Request, token: str = Body(max_length=100), username:
     return r
 
 
+@app.get("/api/forgot")
+def forgot_on():
+    return {"on": mail.on()}
+
+
+@app.post("/api/forgot")
+def forgot(request: Request, email: str = Body(embed=True, max_length=200)):
+    """The answer is the same whether or not an account has that address"""
+    _try(mail.forgot, email, request.client.host if request.client else "")
+    return {"ok": True}
+
+
+@app.post("/api/reset/check")
+def reset_check(token: str = Body(embed=True, max_length=100)):
+    return {"username": _try(auth.find_reset, token, code=410)}
+
+
+@app.post("/api/reset")
+def reset(request: Request, token: str = Body(max_length=100), password: str = Body(max_length=200)):
+    name = _try(auth.use_reset, token, password, request.client.host if request.client else "")
+    mail.changed(name, "reset")
+    media.stop_user(name)
+    return {"username": name}
+
+
+@app.post("/api/account/username")
+def own_username(request: Request, current: str = Body(max_length=200), new: str = Body(max_length=40)):
+    main_profile(request)
+    _try(auth.verify, request.state.user, current, request.client.host if request.client else "", request.state.outside)
+    old, name = _try(auth.rename, request.state.user, new)
+    for s in [s for s in list(media.sessions.values()) if s.user.lower().split("~")[0] == old.lower()]:          # what's playing was started under the old name
+        media.stop(s.id, s.user)
+    recorder.renamed(old)
+    return {"username": name}
+
+
+@app.get("/api/account/email")
+def own_email(request: Request):
+    main_profile(request)
+    return {"email": auth.email(request.state.user), "on": mail.on()}
+
+
+@app.post("/api/account/email")
+def own_email_change(request: Request, current: str = Body(max_length=200), email: str = Body(max_length=200)):
+    """Whoever gets this email can change the password, so it takes the password to change it"""
+    main_profile(request)
+    a = _try(mail.address, email)
+    _try(auth.verify, request.state.user, current, request.client.host if request.client else "", request.state.outside)
+    _try(auth.set_email, request.state.user, a)
+    return {"email": a}
+
+
+@app.post("/api/people/{name}/email")
+def person_email(name: str, request: Request, email: str = Body(embed=True, max_length=200)):
+    admin(request)
+    if name.lower() == request.state.user.lower():
+        raise HTTPException(400, "Change your own in your account, under Password.")
+    a = _try(mail.address, email)
+    _try(auth.set_email, name, a)
+    return {"email": a}
+
+
+@app.get("/api/settings/mail")
+def settings_mail(request: Request):
+    admin(request)
+    ppl = auth.people()
+    return mail.public() | {"usual": settings.get("network")["url"] or URL, "people": [{"username": p["username"], "email": p["email"]} for p in ppl]}
+
+
+@app.post("/api/settings/mail")
+def settings_mail_save(request: Request, kind: str = Body(max_length=20), user: str = Body("", max_length=200), password: str = Body("", max_length=200), host: str = Body("", max_length=200),
+                       port: int = Body(465), sender: str = Body("", max_length=200), link: str = Body("", max_length=200)):
+    admin(request)
+    _try(mail.save, kind, host, port, user, password, sender, link)
+    return {"on": True}
+
+
+@app.post("/api/settings/mail/test")
+def settings_mail_test(request: Request, to: str = Body(embed=True, max_length=200)):
+    admin(request)
+    if not _try(mail.address, to):
+        raise HTTPException(400, "Type the address to send it to.")
+    _try(mail.send, to, "A test from Tellynest", "Hello,\n\nThis is a test. Email is working, so people can get a link when they've forgotten their username or password.\n")
+    return {"ok": True}
+
+
+@app.post("/api/settings/mail/off")
+def settings_mail_off(request: Request):
+    admin(request)
+    mail.forget()
+    return {"on": False}
+
+
 @app.post("/api/account/password")
 def own_password(request: Request, current: str = Body(max_length=200), new: str = Body(max_length=200)):
     main_profile(request)
     _try(auth.verify, request.state.user, current, request.client.host if request.client else "", request.state.outside)
     _try(auth.set_password, request.state.user, new, request.cookies.get(auth.COOKIE))
+    mail.changed(request.state.user, "own")
     return {"ok": True}
 
 
@@ -2272,6 +2661,7 @@ def own_picture(request: Request):
 
 
 MENU = ("home", "discover", "calendar", "watchlist", "films", "shows", "sports", "live", "recordings", "night")
+UNDER_MORE = ["night"]          # 0.76: starts under More, until someone arranges their own menu
 
 
 def _menu(user):
@@ -2291,7 +2681,10 @@ def _menu(user):
         rorder.insert(rorder.index("season") + 1, "night")
     if rorder and "sport" not in rorder:         # added in 0.51: after On now
         rorder.insert(rorder.index("onnow") + 1 if "onnow" in rorder else len(rorder), "sport")
-    return {"order": order + [x for x in MENU if x not in order], "hidden": [x for x in m.get("hidden", []) if x in MENU and x != "home"],
+    if rorder and "recent" not in rorder:        # added in 0.76: after Continue watching
+        rorder.insert(rorder.index("continue") + 1 if "continue" in rorder else 0, "recent")
+    hidden = m.get("hidden") or ([] if order else UNDER_MORE)
+    return {"order": order + [x for x in MENU if x not in order], "hidden": [x for x in hidden if x in MENU and x != "home"],
             "rows": {"order": rorder + [x for x in ROWS if x not in rorder], "hidden": [x for x in rows.get("hidden", []) if x in ROWS]},
             "look": _look(m.get("look")), "sound": m.get("sound") if m.get("sound") in media.TONES else "normal",
             "trailers": m["trailers"] if m.get("trailers") in (0, 1, 2) and type(m["trailers"]) is int else 0, "advanced": m.get("advanced") is True}
@@ -2309,7 +2702,7 @@ def _look(x):
 
 
 # the rows on the home page, in their usual order; each person can move and hide them
-ROWS = ("banner", "continue", "season", "night", "because", "watchlist", "onnow", "sport", "newfilms", "newtv", "soon", "rated", "genres")
+ROWS = ("banner", "continue", "recent", "season", "night", "because", "watchlist", "onnow", "sport", "newfilms", "newtv", "soon", "rated", "genres")
 
 
 def _menu_save(user, **part):
@@ -2519,8 +2912,11 @@ def people(request: Request):
 def person(name: str, request: Request, role: str = Body(), libs: list[str] = Body(), live: bool = Body(), streams: int = Body(),
            record: bool = Body(False)):
     admin(request)
+    had = lambda: next(({*p["libs"], *(["live"] if p["live"] else [])} for p in auth.people() if p["username"].lower() == name.lower()), set())
+    was = had()
     _try(auth.update, name, role, libs, live, streams, record)
-    media.stop_user(name)           # so a library that was taken away stops playing now
+    if was - had():                 # something was taken away: it stops playing now. Any other change leaves them watching (0.76)
+        media.stop_user(name)
     return {"ok": True}
 
 
@@ -2538,6 +2934,7 @@ def person_sport_folder(name: str, request: Request, gb: int = Body(embed=True, 
 def person_password(name: str, request: Request, password: str = Body(embed=True, max_length=200)):
     admin(request)
     _try(auth.set_password, name, password, request.cookies.get(auth.COOKIE))
+    mail.changed(name, "own" if name.lower() == request.state.user.lower() else "admin")
     if name.lower() != request.state.user.lower():
         media.stop_user(name)
     return {"ok": True}
@@ -2685,6 +3082,11 @@ def lib_rows(c):
     return [{"id": k, "kind": kinds[k], "name": v["name"], "on": v["on"]} | {x: have[k][x] if k in have else 0 for x in ("files", "titles", "size")} for k, v in cfg.items()]
 
 
+def _newest(c, root):
+    """The last few titles added to one library, for its picture strip in Settings"""
+    return [r["title_id"] for r in c.execute("SELECT title_id FROM files WHERE root=? GROUP BY title_id ORDER BY MAX(mtime) DESC, title_id DESC LIMIT 5", (root,))]
+
+
 @app.get("/api/dashboard")
 def dashboard(request: Request):
     admin(request)
@@ -2698,11 +3100,11 @@ def dashboard(request: Request):
         todo = checklist(c)
         soon = c.execute("SELECT title, chname, start FROM recordings WHERE status='scheduled' AND stop>? ORDER BY start LIMIT 1", (now,)).fetchone()
     errors = [x for x in (library.state["error"], live.state["error"] if live.playlist_url() else None, backup.state["error"]) if x]
-    made = backup.listing()
-    return {"todo": todo, "watching": watching_cards(), "gpu": graphics(), "libs": libs, "people": people, "free": shutil.disk_usage(library.MEDIA).free, "scan": library.state,
+    made, disk = backup.listing(), shutil.disk_usage(library.MEDIA)
+    return {"todo": todo, "watching": watching_cards(), "gpu": graphics(), "libs": libs, "people": people, "free": disk.free, "disk": disk.total, "scan": library.state,
             "live": {"channels": channels, "last": live.state["last"]} if live.playlist_url() else None, "recordings": rec, "next": dict(soon) if soon else None,
-            "errors": errors, "problems": list(problems)[::-1][:10], "backup": made[0] if made else None, "version": VERSION, "started": STARTED,
-            "load": round(os.getloadavg()[0] / (os.cpu_count() or 1) * 100), "ldoctor": ldoctor.summary()}
+            "errors": errors, "problems": [p for p in list(problems)[::-1] if "use this setup code" not in p["what"]][:10], "backup": made[0] if made else None, "version": VERSION, "started": STARTED,
+            "load": round(os.getloadavg()[0] / (os.cpu_count() or 1) * 100), "ldoctor": ldoctor.summary(), "requests": 0 if arrs.host_jobs() else petitions.waiting()}
 
 
 @app.get("/api/settings/ldoctor")
@@ -2716,6 +3118,61 @@ def settings_ldoctor(request: Request):
 def settings_ldoctor_pair(request: Request, url: str = Body(max_length=300), code: str = Body(max_length=40)):
     admin(request)
     return _try(ldoctor.pair, url, code)
+
+
+@app.get("/api/settings/ldkey")
+def settings_ldkey(request: Request):
+    admin(request)
+    return ldread.status()
+
+
+@app.post("/api/settings/ldkey")
+def settings_ldkey_make(request: Request):
+    admin(request)
+    return {"key": ldread.make()}
+
+
+@app.post("/api/settings/ldkey/remove")
+def settings_ldkey_remove(request: Request):
+    admin(request)
+    ldread.remove()
+    return {"ok": True}
+
+
+# ---------- what Library Doctor reads (its key is checked in guard) ----------
+def _has_own(key):
+    return os.path.exists(_own_poster(key))
+
+
+@app.get("/api/ld/info")
+def ld_info():
+    return ldread.info(VERSION)
+
+
+@app.get("/api/ld/libraries")
+def ld_libraries():
+    return {"libraries": ldread.libraries()}
+
+
+@app.get("/api/ld/items")
+def ld_items(library: str, kind: str, start: int = 0, size: int = 1000, show: str = ""):
+    if start < 0 or size < 0:
+        raise HTTPException(400, "There's no such page.")
+    return _try(ldread.items, library, kind, start, size, show or None, None, _has_own)
+
+
+@app.get("/api/ld/item")
+def ld_item(id: str):
+    got = _try(ldread.item, id, _has_own)
+    if not got:
+        raise HTTPException(404)
+    return got
+
+
+@app.post("/api/ld/rescan")
+def ld_rescan(id: str = Body("", embed=True, max_length=600)):
+    ldread.rescan(id)
+    return {"ok": True}
 
 
 @app.get("/api/settings/alerts")
@@ -2750,7 +3207,7 @@ def settings_read(request: Request):
     admin(request)
     with db.conn() as c:
         _, done, all_ = previews.work()
-        return {"previews": {"on": settings.get("previews", c), "done": done, "all": all_, "doing": previews.state["doing"]}, "libs": lib_rows(c), "scan_hours": settings.get("scan_hours", c), "backup": settings.get("backup", c), "scan": library.state, "backups": backup.listing(),
+        return {"previews": {"on": settings.get("previews", c), "done": done, "all": all_, "doing": previews.state["doing"]}, "libs": [x | {"there": os.path.isdir(os.path.join(library.MEDIA, x["id"])), "newest": _newest(c, x["id"])} for x in lib_rows(c)], "scan_hours": settings.get("scan_hours", c), "backup": settings.get("backup", c), "scan": library.state, "backups": backup.listing(),
                 "pack": settings.get("pack", c), "convert": settings.get("convert", c), "encode": settings.get("encode", c), "reach": settings.get("reach", c), "encode_usual": settings.DEFAULTS["encode"], "gpu": (graphics() or {}).get("name"), "audio": settings.get("audio", c), "plex_sync": settings.get("plex_sync", c),
                 "language_choices": [[k, v[0]] for k, v in auth.LANGS.items()]}
 

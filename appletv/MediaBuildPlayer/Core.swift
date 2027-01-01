@@ -108,6 +108,7 @@ struct Channel: Decodable, Identifiable, Hashable, Sendable {
     let now: Programme?
     let next: Programme?
     var sport: Bool?                    // a sports channel, for "Sports only" (server 0.61)
+    var seen: Double?                   // when this person last had it on for a couple of minutes; 0 is never (server 0.76)
 }
 
 struct Recording: Decodable, Identifiable, Hashable, Sendable {
@@ -154,6 +155,12 @@ struct SportChannel: Decodable, Hashable, Sendable {
     let rec: Bool?
 }
 
+/// One of a game's two teams. No logo: badge is empty. (server 0.76)
+struct SportSide: Decodable, Hashable, Sendable {
+    let name: String
+    let badge: String
+}
+
 struct SportEvent: Decodable, Hashable, Identifiable, Sendable {
     let name: String
     let sub: String?
@@ -166,6 +173,7 @@ struct SportEvent: Decodable, Hashable, Identifiable, Sendable {
     let pic: String?
     let logo: String?
     var mine: [String]?                 // the leagues this person follows that it belongs to (server 0.57)
+    var sides: [SportSide]?             // both teams' logos (server 0.76)
     var id: String { "\(name)|\(Int(start))|\(channels.first?.id ?? 0)" }
     var picture: String { pic ?? logo ?? channels.first?.logo ?? "" }
     var booked: Bool { channels.contains { $0.rec ?? false } }
@@ -210,6 +218,19 @@ struct SportFolder: Decodable, Hashable, Sendable {
     let booked: Double
     let limit: Double                   // 0 = no limit
     let hours: Double?
+    var items: [Kept]?
+    /// What's in the folder. Unlike "recorded", it has everything, also what didn't come from a sports channel
+    struct Kept: Decodable, Hashable, Identifiable, Sendable {
+        let id: Int
+        let title: String
+        let sub: String
+        let chname: String
+        let start: Double
+        let dur: Double
+        let status: String
+        var pic: String?                // a picture of their own choosing (server 0.76)
+        var shown: Bool { status == "done" && !(pic ?? "").isEmpty }
+    }
     var full: Double { limit > 0 ? min(1, used / limit) : 0 }
     var said: String {
         var l = [limit > 0 ? size(used) + " of " + size(limit) + " used" : size(used) + " used"]
@@ -226,6 +247,8 @@ struct SportGame: Decodable, Hashable, Identifiable, Sendable {
     let league: String
     let fight: Bool
     let channels: [SportChannel]
+    var badge: String?                  // the league's logo
+    var sides: [SportSide]?             // both teams' logos (server 0.76)
     var id: String { "\(name)|\(Int(start))" }
     var booked: Bool { channels.contains { $0.rec ?? false } }
     func soon(_ now: Double) -> Bool { timed && start - 900 <= now && (stop > 0 ? stop : start + 3 * 3600) > now }
@@ -391,6 +414,13 @@ func niceWhen(_ s: String) -> String {
 }
 
 func shortDate(_ s: String, year: Bool) -> String { formatter("yyyy-MM-dd").date(from: s).map { formatter(year ? "d MMM yyyy" : "d MMM").string(from: $0) } ?? s }
+/// "in 2 h 10 min", for anything in the coming day; otherwise nothing
+func inTime(_ start: Double, _ now: Double) -> String {
+    let left = start - now
+    guard left > 0, left < 86400 else { return "" }
+    let m = Int((left / 60).rounded(.up))
+    return m < 60 ? "in \(m) min" : "in \(m / 60) h" + (m % 60 > 0 ? " \(m % 60) min" : "")
+}
 func hourMinute(_ t: Double) -> String { formatter("HH:mm").string(from: Date(timeIntervalSince1970: t)) }
 
 /// The same shelves as the website, worked out the same way.
@@ -457,6 +487,14 @@ struct Resume: Decodable, Hashable, Sendable {
     let dur: Double
 }
 
+/// The rest of a Discover page: everyone in it, the scores and the reviews (server 0.76)
+struct PickMore: Decodable, Sendable {
+    struct Star: Decodable, Hashable, Sendable { let name: String; let role: String; let photo: String; let known: Bool }
+    let cast: [Star]
+    let scores: [String: Double]
+    let latest: [Detail.Review]
+}
+
 struct Detail: Decodable, Sendable {
     struct Person: Decodable, Hashable, Sendable { let name: String; let role: String; let photo: String }
     struct Review: Decodable, Hashable, Sendable {
@@ -497,8 +535,9 @@ struct Detail: Decodable, Sendable {
     }
     var seasonCards: [SeasonCard]?
     var scores: [String: Double]?
+    var scoreLine: String { Self.line(scores) }
     /// "IMDb 7.5   Rotten Tomatoes 52%   Metacritic 75   TMDB 77%"
-    var scoreLine: String {
+    static func line(_ scores: [String: Double]?) -> String {
         guard let s = scores else { return "" }
         return [("imdb", "IMDb ", ""), ("rt", "Rotten Tomatoes ", "%"), ("mc", "Metacritic ", ""), ("tmdb", "TMDB ", "%")].compactMap { k, name, end in
             s[k].map { name + (k == "imdb" ? String(format: "%.1f", $0) : String(Int($0))) + end }
@@ -794,6 +833,21 @@ struct API: Sendable {
     }
     func calendar() async throws -> CalendarList { try await decode(request("/api/calendar")) }
     func discover() async throws -> Discover { try await decode(request("/api/discover")) }
+    func discoverSearch(_ words: String) async throws -> [FoundPick] {
+        struct List: Decodable { let items: [FoundPick] }
+        var c = URLComponents()
+        c.path = "/api/discover/search"
+        c.queryItems = [URLQueryItem(name: "q", value: String(words.prefix(100)))]
+        let l: List = try await decode(request((c.string ?? "").replacingOccurrences(of: "+", with: "%2B")))
+        return l.items
+    }
+    func discoverTitle(_ ref: String) async throws -> Pick { try await decode(request("/api/discover/title/\(ref)")) }
+    func discoverMore(_ key: String) async throws -> PickMore {
+        var c = URLComponents()
+        c.path = "/api/discover/more"
+        c.queryItems = [URLQueryItem(name: "key", value: key)]
+        return try await decode(request(c.string ?? ""))
+    }
     func keepPick(_ key: String, _ on: Bool) async throws { _ = try await send(request("/api/discover/watchlist", ["key": key, "on": on])) }
     struct AskedNow: Decodable { let state: String; let said: String }
     func ask(_ key: String) async throws -> AskedNow { try await decode(request("/api/discover/request", ["key": key])) }
@@ -954,6 +1008,9 @@ final class AppModel {
     func loadChannels() async { if library.live, let l = try? await api.channels() { channels = l } }
     /// Favourites if there are any, else the first channels with something on.
     var onNow: [Channel] { let f = channels.filter(\.fav); return Array((f.isEmpty ? channels.filter { $0.now != nil } : f).prefix(20)) }
+    var hasFavourites: Bool { channels.contains(where: \.fav) }
+    /// The channels this person watched last, newest first.
+    var recent: [Channel] { Array(channels.filter { ($0.seen ?? 0) > 0 }.sorted { ($0.seen ?? 0) > ($1.seen ?? 0) }.prefix(12)) }
     func toggleFavourite(_ c: Channel) async {
         guard (try? await api.favourite(c.id, !c.fav)) != nil, let i = channels.firstIndex(where: { $0.id == c.id }) else { return }
         channels[i].fav.toggle()

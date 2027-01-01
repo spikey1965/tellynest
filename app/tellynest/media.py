@@ -363,6 +363,7 @@ class Session:
     tone = "normal"                 # how the sound is mixed
     pos = None                      # how far in they are, as their player last said
     ahead = AHEAD_SEGS              # how many segments to get ahead
+    shown = 0                       # how many segments an Apple TV has been told about
 
     def __init__(self, user, f, p, mode, height, kbps, audio, start):
         self.id, self.user, self.mode = secrets.token_urlsafe(16), user, mode

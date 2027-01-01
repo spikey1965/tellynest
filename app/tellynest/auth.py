@@ -21,6 +21,7 @@ LOCK_SECONDS = 300
 NAME_FAILS, NAME_LOCK = 20, 900
 COOKIE = "mbp_session"
 INVITE_DAYS = 7
+RESET_MINUTES = 30
 TV_DAYS = 180                   # counted from the last day it was used
 PAIR_SECONDS = 600
 LETTERS = "BCDFGHJKLMNPQRSTVWXZ"  # no vowels or look-alikes: easy to read off a TV, and no words
@@ -183,9 +184,22 @@ def _second_step(u, code):
     return False
 
 
+def _who(typed):
+    """The username someone means: the username itself, or the email address of one account. An address two accounts share can't say which."""
+    typed = (typed or "").strip()
+    if "@" in typed:
+        with db.conn() as c:
+            known = c.execute("SELECT 1 FROM users WHERE username=?", (typed,)).fetchone()
+        l = [] if known else by_email(typed)
+        if len(l) == 1:
+            return l[0]
+    return typed
+
+
 def verify(username, password, ip, outside=False, code=None, twostep=False):
     """The account's real name, or ValueError with the reason. Wrong tries count towards the lock-out.
     From outside they also count against the name, for someone who keeps changing address. Signing in at home isn't affected by that."""
+    username = _who(username)               # before counting, so the name and the address share the same tries
     limits = [(ip, MAX_FAILS, LOCK_SECONDS)] + ([("name:" + username.lower(), NAME_FAILS, NAME_LOCK)] if outside else [])
     _count_try(int(time.time()), limits)
     with db.conn() as c:
@@ -234,6 +248,7 @@ def _public(r):
     admin = r["role"] == "admin"            # an admin can open everything
     return {"username": r["username"], "role": r["role"], "streams": r["streams"], "languages": {k: r[k] for k in ("audio", "subs", "sublang")}, "live": admin or bool(r["live"]),
             "record": admin or bool(r["live"] and r["record"]),
+            "ask": "yes" if admin else r["asking"], "ask_most": 0 if admin else r["ask_most"],                      # 0.76
             "libs": list(LIBS) if admin else [x for x in r["libs"].split(",") if x]}
 
 
@@ -274,7 +289,7 @@ def set_picture(username, data):
 
 def people():
     with db.conn() as c:
-        return [_public(r) | {"created": r["created"], "twostep": bool(r["totp"]), "profiles": [p["display"] for p in c.execute("SELECT display FROM users WHERE parent=? ORDER BY display", (r["username"],))]}
+        return [_public(r) | {"created": r["created"], "twostep": bool(r["totp"]), "email": r["email"], "profiles": [p["display"] for p in c.execute("SELECT display FROM users WHERE parent=? ORDER BY display", (r["username"],))]}
                 for r in c.execute("SELECT * FROM users WHERE parent IS NULL ORDER BY role, username")]
 
 
@@ -311,9 +326,50 @@ def set_password(username, password, keep=None):
         if not c.execute("UPDATE users SET salt=?, hash=?, iterations=? WHERE username=? AND parent IS NULL", (salt, h, n, username)).rowcount:
             raise ValueError("That account no longer exists.")
         c.execute("DELETE FROM sessions WHERE (username=? COLLATE NOCASE OR home=? COLLATE NOCASE) AND token<>?", (username, username, _key(keep)))
+        c.execute("DELETE FROM resets WHERE username=?", (username,))
 
 
-OWN_TABLES = ("sessions", "progress", "live_fav", "watchlist", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports", "screen_time", "nights", "night_votes", "packed", "users")      # recordings stay, for the admins
+def _not_their_email(c, name, own=""):
+    """A username can't be someone else's email address: they sign in with that"""
+    if "@" in name and c.execute("SELECT 1 FROM users WHERE email=? COLLATE NOCASE AND parent IS NULL AND username<>?", (name, own)).fetchone():
+        raise ValueError("That username is taken. Pick another one.")
+
+
+def rename(username, new):
+    """0.76: another username. Everything of the account's and its profiles' goes with it, in one step, and nobody is signed out."""
+    new = (new or "").strip()
+    check_name(new)
+    _drop_pairs(username)
+    try:
+        with db.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            r = c.execute("SELECT username FROM users WHERE username=? AND parent IS NULL", (username,)).fetchone()
+            if not r:
+                raise ValueError("That account no longer exists.")
+            old, low = r["username"], r["username"].lower()
+            if c.execute("SELECT 1 FROM users WHERE username=? AND username<>? COLLATE NOCASE", (new, old)).fetchone():
+                raise ValueError("That username is taken. Pick another one.")
+            _not_their_email(c, new, old)
+            mine = lambda n: n.lower() == low or n.lower().startswith(low + "~")          # the account, or one of its profiles
+            moved = lambda n: new + n[len(old):] if isinstance(n, str) and mine(n) else n
+            if any(mine(x["username"]) for x in c.execute("SELECT username FROM recordings WHERE status='recording'")):
+                raise ValueError("Something is recording for this account. Try again when it's finished.")
+            c.create_function("moved", 1, moved)
+            for t in [x["name"] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]:
+                for col in [x["name"] for x in c.execute(f"PRAGMA table_info({t})").fetchall()]:
+                    if col == "username" or (t, col) in (("users", "parent"), ("sessions", "home"), ("petitions", "home"), ("reports", "who"), ("subjobs", "who")):
+                        c.execute(f"UPDATE {t} SET {col}=moved({col}) WHERE {col} IS NOT moved({col}) COLLATE BINARY")          # BINARY: bob to Bob is a change too
+            for t, col in (("recordings", "kept_by"), ("nights", "people")):               # lists of names
+                for x in c.execute(f"SELECT rowid AS i, {col} AS l FROM {t} WHERE {col}<>'[]'").fetchall():
+                    l = json.loads(x["l"])
+                    if [moved(n) for n in l] != l:
+                        c.execute(f"UPDATE {t} SET {col}=? WHERE rowid=?", (json.dumps([moved(n) for n in l]), x["i"]))
+    except sqlite3.IntegrityError:          # rolled back
+        raise ValueError("That username can't be used. Pick another one.") from None
+    return old, new
+
+
+OWN_TABLES = ("sessions", "progress", "live_fav", "live_seen", "watchlist", "cont_off", "requests", "menus", "own_reviews", "lists", "wants", "notices", "reports", "screen_time", "nights", "night_votes", "packed", "petitions", "resets", "sport_booked", "users")      # recordings stay, for the admins
 
 
 def delete(username):
@@ -330,6 +386,62 @@ def delete(username):
         for name in names:
             for t in OWN_TABLES:
                 c.execute(f"DELETE FROM {t} WHERE username=? COLLATE NOCASE", (name,))
+
+
+# ---- 0.76: a forgotten username or password, by email ----
+def email(username):
+    with db.conn() as c:
+        r = c.execute("SELECT email FROM users WHERE username=? AND parent IS NULL", (username,)).fetchone()
+    return r["email"] if r else ""
+
+
+def set_email(username, address):
+    """Links sent to the old address stop working"""
+    with db.conn() as c:
+        if not c.execute("UPDATE users SET email=? WHERE username=? AND parent IS NULL", (address, username)).rowcount:
+            raise ValueError("That account no longer exists.")
+        c.execute("DELETE FROM resets WHERE username=?", (username,))
+
+
+def by_email(address):
+    """The accounts with this address: a family can share one"""
+    if not address:
+        return []
+    with db.conn() as c:
+        return [r["username"] for r in c.execute("SELECT username FROM users WHERE email=? COLLATE NOCASE AND parent IS NULL ORDER BY username", (address,))]
+
+
+def new_reset(username):
+    token, now = secrets.token_urlsafe(32), int(time.time())
+    with db.conn() as c:
+        c.execute("DELETE FROM resets WHERE expires<?", (now,))
+        c.execute("INSERT INTO resets VALUES(?,?,?)", (_invite_hash(token), username, now + RESET_MINUTES * 60))          # only a hash is kept
+    return token
+
+
+def find_reset(token, c=None):
+    if c is None:
+        with db.conn() as c:
+            return find_reset(token, c)
+    r = c.execute("SELECT u.username FROM resets r JOIN users u ON u.username=r.username WHERE r.hash=? AND r.expires>? AND u.parent IS NULL", (_invite_hash(token), int(time.time()))).fetchone()
+    if not r:
+        raise ValueError("This link has expired or has already been used. Ask for a new one from the sign-in page.")
+    return r["username"]
+
+
+def use_reset(token, password, ip=""):
+    """The new password, and the link is used up in the same step. It doesn't sign anyone in: two-step sign-in and "only at home" still count."""
+    name = find_reset(token)
+    salt, h, n = new_hash(password)
+    with db.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        name = find_reset(token, c)
+        c.execute("UPDATE users SET salt=?, hash=?, iterations=? WHERE username=?", (salt, h, n, name))
+        c.execute("DELETE FROM resets WHERE username=?", (name,))
+        c.execute("DELETE FROM sessions WHERE username=? COLLATE NOCASE OR home=? COLLATE NOCASE", (name, name))
+        c.executemany("DELETE FROM login_fail WHERE ip=?", [(ip,), ("name:" + name.lower(),)])          # the wrong tries that led here
+    _drop_pairs(name)
+    return name
 
 
 def _invite_hash(token):
@@ -370,6 +482,7 @@ def accept(token, username, password, device=""):
             r = find_invite(c, token)
             if not c.execute("DELETE FROM invites WHERE id=?", (r["id"],)).rowcount:
                 raise ValueError("This invite has already been used.")
+            _not_their_email(c, username)
             a = settings.get("audio", c)            # new people start with the languages chosen in Settings, and follow the Plex user they were invited as
             c.execute("INSERT INTO users(username, salt, hash, iterations, role, created, libs, live, streams, record, audio, subs, sublang, plex) VALUES(?,?,?,?,'viewer',?,?,?,?,?,?,?,?,?)",
                       (username, salt, h, n, int(time.time()), r["libs"], r["live"], r["streams"], r["record"], a["lang"], a["subs"], a["sublang"], r["plex"]))
@@ -384,6 +497,16 @@ def _key(token):
     if not token or ":" in token:                   # a copied hash is not a key
         return ""
     return ("tv:" if token.startswith("tv_") else "s:") + hashlib.sha256(token.encode()).hexdigest()
+
+
+def account(username):
+    """What an account or profile may do, for the jobs that run without anyone signed in. None when it's gone."""
+    with db.conn() as c:
+        r = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        p = c.execute("SELECT * FROM users WHERE username=?", (r["parent"],)).fetchone() if r and r["parent"] else None
+    if not r or r["parent"] and not p:
+        return None
+    return _public(p) | {"username": r["username"], "role": "viewer", "live": _public(p)["live"] and bool(r["live"]), "record": False} if p else _public(r)
 
 
 def session_user(token, agent="", outside=False):
@@ -406,7 +529,7 @@ def session_user(token, agent="", outside=False):
     if p:                           # a profile: its account's libraries and screens, never admin, never recording, Live TV only if allowed
         base = _public(p)
         who = base | {"username": r["username"], "role": "viewer", "languages": {k: r[k] for k in ("audio", "subs", "sublang")},
-                      "live": base["live"] and bool(r["live"]), "record": False, "maxage": r["maxage"], "unrated": bool(r["unrated"]),
+                      "live": base["live"] and bool(r["live"]), "record": False, "ask": "no" if base["ask"] == "no" else "ask", "maxage": r["maxage"], "unrated": bool(r["unrated"]),
                       "home": p["username"], "profile": r["display"]}
     else:
         who = _public(r) | {"maxage": None, "unrated": True, "home": r["username"], "profile": r["username"]}

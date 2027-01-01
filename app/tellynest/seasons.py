@@ -1,4 +1,4 @@
-"""Seasonal rows on Home: Christmas, Halloween, Easter and summer, each only in its own weeks.
+"""Seasonal rows on Home: Christmas, awards season, Valentine's, Mother's Day, Easter, summer, Halloween and Bonfire Night, each only in its own days.
 
 Films are found from their TMDB keywords (copied from Radarr each night), their title and their genres.
 An admin can put a title in or take it out of a season by hand; that beats the rules.
@@ -8,10 +8,12 @@ import re
 from datetime import date, timedelta
 
 # shown in this order when two ever overlap
-ORDER = ("christmas", "halloween", "easter", "summer")
-NAMES = {"christmas": "Christmas", "halloween": "Halloween", "easter": "Easter", "summer": "Summer"}
+ORDER = ("christmas", "awards", "valentine", "mothers", "easter", "summer", "halloween", "bonfire")
+NAMES = {"christmas": "Christmas", "halloween": "Halloween", "easter": "Easter", "summer": "Summer",
+         "awards": "Awards season", "valentine": "Valentine's", "mothers": "Mother's Day", "bonfire": "Bonfire Night"}
 ROWS = {"christmas": ("Christmas films", "Christmas episodes"), "halloween": ("Halloween films", "Halloween episodes"),
-        "easter": ("Easter holidays: family films", None), "summer": ("Summer holidays", None)}
+        "easter": ("Easter holidays: family films", None), "summer": ("Summer holidays", None),
+        "awards": ("Awards season: highly rated films", None), "valentine": ("Valentine's films", None), "mothers": ("Mother's Day films", None), "bonfire": ("Bonfire Night: big action films", None)}
 WORDS = {"christmas": re.compile(r"\b(christmas|xmas|santa claus)\b", re.I), "halloween": re.compile(r"\bhalloween\b", re.I),
          "easter": re.compile(r"\beaster\b", re.I),
          "summer": re.compile(r"\b(summer|summer camp|summer vacation|beach|beach house|beach town|road trip|family holiday|holiday abroad|vacation|seaside)\b", re.I)}
@@ -20,6 +22,8 @@ TITLES = {"christmas": re.compile(r"\b(christmas|xmas|santa)\b", re.I), "hallowe
 EPISODES = {"christmas": TITLES["christmas"], "halloween": TITLES["halloween"]}
 DARK = {"Horror", "Thriller", "Crime", "War"}
 FAMILY_CERTS = {"U", "PG", "12", "12A", "G", "PG-13"}        # Easter and summer are for everyone: no 15s or 18s
+MOTHERS = re.compile(r"\b(mother|motherhood|pregnancy|mum|mom)\b", re.I)
+SAD = re.compile(r"\b(death|dying|grieving|grief|estranged|estrangement|murder|abusive|abuse|loss)\b", re.I)        # not for Mother's Day
 MOST = 40
 
 
@@ -42,8 +46,16 @@ def when(season, year):
         return date(year, 12, 1), date(year + 1, 1, 6)
     if season == "halloween":
         return date(year, 10, 1), date(year, 10, 31)
+    if season == "awards":
+        return date(year, 1, 7), date(year, 2, 6)                     # from the end of Christmas
+    if season == "valentine":
+        return date(year, 2, 7), date(year, 2, 14)
+    if season == "bonfire":
+        return date(year, 11, 1), date(year, 11, 5)
+    e = easter(year)
+    if season == "mothers":                                           # the UK's: three weeks before Easter, and the six days up to it
+        return e - timedelta(days=27), e - timedelta(days=21)
     if season == "easter":
-        e = easter(year)
         return e - timedelta(days=9), e + timedelta(days=8)          # the Saturday a week before Good Friday, to the Monday after Easter Monday
     return date(year, 7, 20), date(year, 8, 31)                       # summer: the school holidays
 
@@ -58,11 +70,22 @@ def now(day=None):
     return None
 
 
-def auto(season, title, genres, words, cert="U"):
+def auto(season, title, genres, words, cert="U", rating=0):
     """Would the rules put this film in the season?"""
     genres = set(genres)
     if season in ("easter", "summer") and cert not in FAMILY_CERTS:
         return False
+    if season == "awards":
+        return (rating or 0) >= 7.5 and bool(genres & {"Drama", "History"})
+    if season == "valentine":
+        return "Romance" in genres and not genres & DARK
+    if season == "bonfire":
+        return "Action" in genres and not genres & {"Horror", "Animation", "Family"}
+    if season == "mothers":
+        words = [w for w in words if MOTHERS.search(w) or SAD.search(w)]
+        if any(TITLES[x].search(title) for x in ("christmas", "halloween")):
+            return False
+        return cert in FAMILY_CERTS and not genres & (DARK | {"Action", "Science Fiction"}) and bool(words) and not any(SAD.search(w) for w in words)
     if WORDS[season].search(" | ".join(words)) and season in ("christmas", "halloween", "easter"):
         return True
     if TITLES[season].search(title) and (season != "summer" or not genres & DARK):
@@ -83,7 +106,7 @@ def member(season, t, words, hand):
     k = (t["key"], season)
     if k in hand:
         return hand[k]
-    return t["kind"] == "film" and auto(season, t["title"], json.loads(t["genres"] or "[]"), words, t["cert"])
+    return t["kind"] == "film" and auto(season, t["title"], json.loads(t["genres"] or "[]"), words, t["cert"], t["rating"])
 
 
 def films(c, season, can_see):

@@ -2,7 +2,7 @@
 
 Who made each title in the library is kept in credits, by TMDB's number for the person, so two people with the same name aren't mixed up.
 A person's whole list is fetched when their page is first opened and kept a month. On a server with its own jobs (/config/host-jobs)
-tools/people.py asks TMDB and holds the key; anywhere else this does it itself, with the free key from Settings > Libraries (/config/tmdb-key.json)."""
+tools/people.py asks TMDB and holds the key; anywhere else this does it itself, with the free key from Settings > Connections (/config/tmdb-key.json)."""
 import json
 import logging
 import os

@@ -57,6 +57,33 @@ def numbers(k):
     return tuple(sorted(re.findall(r"\+?\d+", k)))
 
 
+# words that make two nearly equal names different channels, and the short ways guides write them
+_SHORT = {"n": "north", "s": "south", "e": "east", "w": "west", "sth": "south", "nth": "north", "wst": "west", "ne": "north east", "nw": "north west", "se": "south east",
+          "sw": "south west", "northeast": "north east", "northwest": "north west", "southeast": "south east", "southwest": "south west", "mid": "midlands", "mids": "midlands",
+          "emid": "east midlands", "wmid": "west midlands", "wm": "west midlands", "wal": "wales", "scot": "scotland", "ni": "northern ireland"}
+PLACES = {"north", "south", "east", "west", "midlands", "wales", "scotland", "northern", "ireland", "channel islands", "anglia", "yorkshire", "border", "meridian", "granada"}
+_REGIONAL = re.compile(r"\b(bbc|itv|stv)")
+KINDS = {"cinema", "news", "kids", "music", "radio", "arabic", "extra", "xtra"}
+
+
+def marks(k, which=PLACES):
+    k = k or ""
+    short = _SHORT if _REGIONAL.search(k) else {}                # "US HBO East (S)": that S isn't South
+    s = " ".join(short.get(w, w) for w in k.split())
+    return {w for w in which if re.search(rf"\b{w}\b", s)}
+
+
+def apart(a, b):
+    """Two keys that can't be the same channel, however alike they look: BBC One East and BBC One South East, Sky Cinema Comedy and Sky Comedy"""
+    return marks(a, KINDS) != marks(b, KINDS) or elsewhere(a, b)
+
+
+def elsewhere(a, b, both=False):
+    """Two names for different regions. One that names no region is a different channel for the BBC and ITV; elsewhere (HBO East, HBO) it's the same one."""
+    x, y = marks(a), marks(b)
+    return x != y and (bool(x and y) or not both and bool(_REGIONAL.search(f"{a} {b}")))
+
+
 class Fuzzy:
     """Close-name lookup, bucketed by the numbers in each key."""
 
@@ -65,11 +92,12 @@ class Fuzzy:
         for k in keys:
             self.buckets.setdefault(numbers(k), []).append(k)
 
-    def match(self, target, cutoff=0.88):
+    def match(self, target, cutoff=0.88, called=None):
+        """called: the name people see, when target is the provider's"""
         if not target:
             return None
-        m = difflib.get_close_matches(target, self.buckets.get(numbers(target), []), n=1, cutoff=cutoff)
-        return m[0] if m else None
+        m = difflib.get_close_matches(target, self.buckets.get(numbers(target), []), n=5, cutoff=cutoff)
+        return next((k for k in m if not apart(k, called or target)), None)
 
 
 def fuzzy(target, candidates, cutoff=0.88):
@@ -129,7 +157,7 @@ def xml_country(xml_id):
     s = (xml_id or "").split("@", 1)[0].strip().lower()
     if "." not in s:
         return ""
-    tail = s.rsplit(".", 1)[1]
+    tail = re.sub(r"(?<=^[a-z]{2})\d$", "", s.rsplit(".", 1)[1])       # ".us2" is a second American guide
     return _CC_ALIAS.get(tail, "")
 
 

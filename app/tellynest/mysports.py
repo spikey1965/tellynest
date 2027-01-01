@@ -108,7 +108,14 @@ def followed_ids():
 
 def _card(x):
     b = x.get("badge") or ""
-    return {"id": x["id"], "name": x["name"], "sport": SPORTS.get(x.get("sport"), x.get("sport") or "Other"), "badge": b if b.startswith("https://") else "", "teams": bool(x.get("teams"))}
+    b = b if b.startswith("https://") else _crest(x["name"])
+    return {"id": x["id"], "name": x["name"], "sport": SPORTS.get(x.get("sport"), x.get("sport") or "Other"), "badge": b, "teams": bool(x.get("teams"))}
+
+
+def _crest(league="", team=""):
+    """0.76: the logo from TheSportsDB, where Sportarr hasn't given one"""
+    from . import crests
+    return crests.team(team) if team else crests.league(league)
 
 
 def search(q="", sport="", most=60):
@@ -131,7 +138,7 @@ def teams(lid):
     """The league's teams, or None when the server hasn't fetched them yet: then it's asked to (tools/sport_leagues.py, every minute)."""
     t = known().get(lid)
     if t is not None:
-        return [{"name": x["name"], "badge": x["badge"] if str(x.get("badge")).startswith("https://") else ""} for x in t if isinstance(x, dict) and x.get("name")]
+        return [{"name": x["name"], "badge": x["badge"] if str(x.get("badge")).startswith("https://") else _crest(team=x.get("tsdb") or "0")} for x in t if isinstance(x, dict) and x.get("name")]
     from . import arrs, sportarr
     if not arrs.host_jobs() and not sportarr.load() and not _read("leagues.json", {}):
         return []                                       # nobody to ask: the whole league can still be followed
@@ -154,12 +161,13 @@ def clean(saved):
     out = []
     for x in saved if isinstance(saved, list) else []:
         if isinstance(x, dict) and ID.fullmatch(str(x.get("id"))) and isinstance(x.get("name"), str):
-            out.append({"id": x["id"], "name": x["name"][:120], "sport": str(x.get("sport") or "")[:40], "badge": x["badge"] if str(x.get("badge")).startswith("https://") else "",
-                        "teams": [t[:80] for t in x.get("teams") or [] if isinstance(t, str)][:MOST_TEAMS], "sides": x.get("sides") is not False})
+            out.append({"id": x["id"], "name": x["name"][:120], "sport": str(x.get("sport") or "")[:40], "badge": x["badge"] if str(x.get("badge")).startswith("https://") else _crest(x["name"]),
+                        "teams": [t[:80] for t in x.get("teams") or [] if isinstance(t, str)][:MOST_TEAMS], "sides": x.get("sides") is not False,
+                        "rec": x.get("rec") is True, "remind": x.get("remind") is not False})         # 0.76: book every match; the bell before one starts (only for picked teams)
     return out[:MOST_LEAGUES]
 
 
-def follow(saved, lid, picked):
+def follow(saved, lid, picked, rec=None, remind=None):
     """The list with this league added, or its teams changed. Names come from Sportarr's list, not from the browser."""
     mine = clean(saved)
     lg = next((x for x in leagues() if x["id"] == lid), None)
@@ -171,6 +179,8 @@ def follow(saved, lid, picked):
         if not set(picked) <= {t["name"] for t in teams(lid) or []}:
             raise ValueError("Those teams aren't in this league's list.")
     new = {"id": lid, "name": lg["name"], "sport": lg.get("sport") or "", "badge": lg.get("badge") or "", "teams": list(dict.fromkeys(picked)), "sides": bool(lg.get("teams"))}
+    had = next((x for x in mine if x["id"] == lid), {})
+    new |= {"rec": bool(picked) and (had.get("rec", False) if rec is None else rec), "remind": had.get("remind", True) if remind is None else remind}
     if any(x["id"] == lid for x in mine):
         return clean([new if x["id"] == lid else x for x in mine])
     if len(mine) >= MOST_LEAGUES:

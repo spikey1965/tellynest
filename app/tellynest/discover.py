@@ -47,6 +47,12 @@ def upcoming():
 
 
 def items():
+    """Everything that can be saved or requested: the lists, and what was opened from the search (0.76)"""
+    with db.conn() as c:
+        return {r["key"]: json.loads(r["data"]) for r in c.execute("SELECT key, data FROM opened")} | listed()
+
+
+def listed():
     return {i["key"]: i for i in data().get("calendar", [])} | {i["key"]: i for r in data()["rows"] for i in r["items"]}
 
 

@@ -1,7 +1,7 @@
 import Security
 import SwiftUI
 
-let appUpdate = 33                   // goes up with every AppleTV-update zip; shown on the Account page
+let appUpdate = 36                   // goes up with every AppleTV-update zip; shown on the Account page
 // Your Tellynest address, as the Apple TV reaches it at home. Change this before building.
 let playerAddress = URL(string: "http://192.168.1.10:8799")!
 

@@ -16,11 +16,31 @@ from .redact import redact
 
 log = logging.getLogger("tellynest.tnlive.proxy")
 CHUNK = 64 * 1024
-QUEUE_MAX = 512          # chunks buffered per viewer (~32 MB) before a stalled viewer is dropped
+VIEWER_BUFFER = 64 * 2**20    # bytes a viewer may fall behind before it counts as stalled and is dropped
 MAX_SHORT_RUNS = 5       # give up after this many reconnects that each lasted under SHORT_RUN seconds
 SHORT_RUN = 10
 VARIANT_BUFFER = 64 * 2**20   # bytes of the channel's stream a variant's ffmpeg may fall behind before it is stopped
 NEW_STREAM = object()         # put on variants' queues when the channel moves to another stream
+
+
+class ViewerQueue(asyncio.Queue):
+    """What a viewer still has to read, limited by size. A number of chunks won't do: a variant's ffmpeg hands over small ones, so
+    512 of them were only some 18 seconds, and providers send 30 seconds at once when a channel starts."""
+    def _init(self, maxsize):
+        super()._init(maxsize)
+        self.bytes = 0
+
+    def _put(self, item):
+        super()._put(item)
+        self.bytes += len(item) if isinstance(item, bytes) else 0
+
+    def _get(self):
+        item = super()._get()
+        self.bytes -= len(item) if isinstance(item, bytes) else 0
+        return item
+
+    def full(self):
+        return self.bytes >= VIEWER_BUFFER
 
 
 class NoStream(Exception):
@@ -263,7 +283,7 @@ class Manager:
                     s.linger.cancel()
                     s.linger = None
                 base.seen.add(label)                 # the watch history is kept per provider connection
-            q = asyncio.Queue(QUEUE_MAX)
+            q = ViewerQueue()
             s.clients[q] = label
             s.seen.add(label)
         try:
@@ -382,7 +402,7 @@ class Manager:
                     q.put_nowait(chunk)
                     continue
                 except asyncio.QueueFull:
-                    log.info("dropping a stalled viewer of %s", s.channel_name)
+                    log.info("dropping a stalled viewer of %s: %d MB behind", s.channel_name, VIEWER_BUFFER // 2**20)
             self._end(q)
             self.leave(s, q)      # starts the idle timer if that was the last viewer
 

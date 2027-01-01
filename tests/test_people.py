@@ -81,7 +81,8 @@ def ready(web, t):
 
 
 def test_requests_go_the_same_way_as_discover(web, t):
-    ready(web, t); u = "/api/person/7/title/"
+    ready(web, t); u = "/api/person/7/title/"; assert web.get(u + "m/50").json()["own"] and web.post(u + "m/50/request", json={}).status_code == 409      # without server jobs: on its Discover page (0.76)
+    for x in ("host-jobs", "people-job"): open(f"{db.DATA}/{x}", "w").close()
     d = web.get(u + "m/50").json(); assert d["title"] == "Missing One" and d["may_request"] and not d["wait"] and d["here"] is None and d["genres"] == ["Drama"]
     assert web.post(u + "m/50/request", json={}).json()["state"] == "queued"
     assert web.post(u + "t/60/request", json={}).status_code == 503

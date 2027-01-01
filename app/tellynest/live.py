@@ -3,6 +3,8 @@
 Tunerkit opens the provider once per channel, shares it between viewers, and refuses when every connection is in use.
 Settings: <data>/livetv.json  {"playlist": "http://tunerkit:8795/o/<token>/playlist.m3u"}   (private: it holds the token)
 Every channel is converted: broadcasts are often interlaced or damaged, which browsers can't show as they are."""
+import urllib.parse
+import socket
 import functools
 import gzip
 import http.client
@@ -227,7 +229,22 @@ def refresh():
             log.warning("live sport: %s: %s", type(e).__name__, clean(e))
 
 
+def _tuner_up(stopped, tries=60):
+    """The built-in tuner answers on this same server, which starts listening a moment after this thread does. Without the wait, every restart showed an error until the next try."""
+    if not builtin():
+        return
+    at = urllib.parse.urlsplit(playlist_url())
+    for _ in range(tries):
+        try:
+            socket.create_connection((at.hostname, at.port), 1).close()
+            return
+        except OSError:
+            if stopped.wait(.5):
+                return
+
+
 def refresh_forever(stopped):
+    _tuner_up(stopped)
     while True:
         refresh()
         if stopped.wait(120 if state["error"] else REFRESH):
@@ -240,10 +257,22 @@ def booked(c, user):
     return {tuple(r) for r in c.execute(f"SELECT channel, start FROM recordings WHERE status IN ('scheduled','recording') AND {recorder.MINE}", {"u": user})}
 
 
+def seen(s):
+    """Remember a channel that's been on for two minutes, for "Recently watched channels". Ones flicked past don't count."""
+    now = time.time()
+    if now - s.began < 120 or now - getattr(s, "noted", 0) < 60:
+        return
+    s.noted = now
+    with db.conn() as c:
+        c.execute("INSERT INTO live_seen VALUES(?,?,?) ON CONFLICT(username, channel) DO UPDATE SET at=excluded.at", (s.user, s.channel["id"], int(now)))
+        c.execute("DELETE FROM live_seen WHERE username=? AND channel NOT IN (SELECT channel FROM live_seen WHERE username=? ORDER BY at DESC LIMIT 40)", (s.user, s.user))
+
+
 def channels(user, want=None):
     now = int(time.time())
     with db.conn() as c:
         favs = {r[0] for r in c.execute("SELECT channel FROM live_fav WHERE username=?", (user,))}
+        seen = {r[0]: r[1] for r in c.execute("SELECT channel, at FROM live_seen WHERE username=?", (user,))}
         bk = booked(c, user)
         guide = {}
         for r in c.execute("SELECT * FROM live_prog WHERE stop>? AND start<? ORDER BY channel, start", (now, now + 12 * 3600)):
@@ -260,7 +289,7 @@ def channels(user, want=None):
             g = guide.get(r["id"], [])
             on = g[0] if g and g[0]["start"] <= now else None
             out.append({"id": r["id"], "num": r["num"], "name": r["name"], "group": r["grp"], "logo": r["logo"], "sport": sporty(r["name"], r["grp"]),
-                        "fav": r["id"] in favs, "now": on, "next": (g[1] if len(g) > 1 else None) if on else (g[0] if g else None)})
+                        "fav": r["id"] in favs, "seen": seen.get(r["id"], 0), "now": on, "next": (g[1] if len(g) > 1 else None) if on else (g[0] if g else None)})
             if EVENTS.search(r["grp"]):
                 out[-1] |= slot(c, r, on, now)
     return {"channels": out, "error": state["error"], "time": now, "lists": lists, "list": at or next((x["id"] for x in lists if x["main"]), None)}
@@ -405,7 +434,7 @@ def is_sport_channel(name):
 def sport(user, admin=False, ahead=7 * 86400, follows=()):
     """Live sport on the channels this server shows: what's on now and coming up, one entry per event (simulcasts joined).
     0.54: boxing and UFC/MMA from any channel too (live or not, "live" says which), and a picture for every card."""
-    from . import livepics, mysports
+    from . import crests, livepics, mysports
     now = int(time.time())
     off = set(settings.get("hidden"))
     whose = mysports.matcher(follows)
@@ -443,10 +472,10 @@ def sport(user, admin=False, ahead=7 * 86400, follows=()):
                 e["channels"].append({"id": r["channel"], "name": r["chname"], "logo": r["logo"], "start": r["start"], "stop": r["stop"], "rec": (r["channel"], r["start"]) in bk})
         from . import recorder
         mine = "" if admin else f" AND {recorder.MINE}"
-        done = [dict(x) for x in c.execute(f"SELECT id, title, sub, chname, start, stop, dur, status, sport, kept, kept_by, username FROM recordings WHERE status='done'{mine} ORDER BY start DESC LIMIT 200",
+        done = [dict(x) for x in c.execute(f"SELECT id, title, sub, chname, start, stop, dur, status, sport, kept, kept_by, username, pic FROM recordings WHERE status='done'{mine} ORDER BY start DESC LIMIT 200",
                                            {"u": user})]
         for x in done:
-            x.update(recorder._shared(c, x, user)); x.pop("kept_by")
+            x.update(recorder._shared(c, x, user) | {"pic": recorder.picture(x)}); x.pop("kept_by")
         events = sorted((e for l in out.values() for e in l), key=lambda e: e["start"])
         for e in events:            # the picture: Sportarr's event, the guide's, the league's poster, the channel's logo
             n, d = _norm(e["name"]), time.strftime("%Y-%m-%d", time.localtime(e["start"]))
@@ -464,6 +493,7 @@ def sport(user, admin=False, ahead=7 * 86400, follows=()):
                 elif lu and (pid := livepics.want(c, lu, now)):
                     e["pic"] = f"/api/live/pic/{pid}"
             e["logo"] = e["channels"][0]["logo"] if e["channels"] else ""
+            e["sides"] = [] if e["fight"] else crests.sides(e["name"], kind=e["kind"]) or crests.sides(e["sub"], kind=e["kind"])          # 0.76: both teams' logos
             e["mine"] = whose(e)            # 0.57: the leagues this person follows that it belongs to
     recorded = []
     for x in done:

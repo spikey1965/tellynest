@@ -202,6 +202,7 @@ def fetch(name, what, now):
     if what == "photos":
         x = ((_get(f"lookupteam.php?id={team}") or {}).get("teams") if team else (_get(f"lookupleague.php?id={IDS[name]}") or {}).get("leagues")) or [{}]
         x = x[0]
+        crests.learn([{"idHomeTeam": x.get("idTeam"), "strHomeTeamBadge": x.get("strBadge")} if team else {"strLeague": x.get("strLeague"), "strLeagueBadge": x.get("strBadge")}])
         if not team and _plain(x.get("strLeague")) != _plain(name):         # a wrong number: never another sport's pictures
             log.info("sport pictures: %s isn't number %s", name, IDS[name])
             return _save(name, {"photos": [], "photos_at": now, "wrong": True})
@@ -210,10 +211,12 @@ def fetch(name, what, now):
         _, lid, season, part = what.split(":")
         q = f"id={int(lid)}&s={urllib.parse.quote(season)}"
         got = (_get(f"eventsseason.php?{q}" if part == "season" else f"eventsround.php?{q}&r={int(part)}") or {}).get("events") or []
+        crests.learn(got)
         games = {k: v for k, v in (_load().get(name, {}).get("games") or {}).items() if v.get("at", 0) > now - 3 * GAMES}         # rounds that have been played go
         _save(name, {"games": games | {part: {"at": now, "list": [g for g in map(_event, got[:40]) if g and g["start"] > now - 86400]}}})
     else:
         got = ((_get(f"eventsnext.php?id={team}" if team else f"eventsnextleague.php?id={IDS[name]}") or {}).get("events") or [])[:10]
+        crests.learn(got)
         first = got[0] if got else {}
         _save(name, {"next": [g for g in map(_event, got) if g], "next_at": now, "season": str(first.get("strSeason") or "")[:12], "lg": int(first["idLeague"]) if str(first.get("idLeague") or "").isdigit() else 0, "round": int(first["intRound"]) if str(first.get("intRound") or "").isdigit() else 0,
                      "sides": bool(first.get("idHomeTeam") and first.get("idAwayTeam"))})
@@ -223,8 +226,13 @@ def run_forever(stop):
     while not stop.is_set():
         wait = 600
         try:
-            if job := due(int(time.time())):
-                fetch(*job, int(time.time()))
+            now = int(time.time())
+            if crests.ask(now, True):                    # 0.76: someone has a league's teams open
+                wait = GAP
+            elif job := due(now):
+                fetch(*job, now)
+                wait = GAP
+            elif crests.ask(now):
                 wait = GAP
         except (OSError, ValueError, AttributeError) as e:          # no internet, or asked too often
             log.info("sport pictures: %s, trying again later", type(e).__name__)
@@ -290,7 +298,7 @@ def slides(follows, events, now=None):
                     continue
                 e = next((e for e in mine if _same(x["name"], e)), None)
                 pic = livepics.want(c, x["pic"], now, True) if x["pic"] and show else None
-                got.append({"title": x["name"], "sub": "", "start": e["start"] if e else x["start"], "stop": e["stop"] if e else 0, "timed": bool(e) or x["timed"], "live": bool(e and e["live"]),
+                got.append({"title": x["name"], "sub": "", "start": e["start"] if e else x["start"], "stop": e["stop"] if e else 0, "sides": crests.sides(x["name"], x.get("ids")), "timed": bool(e) or x["timed"], "live": bool(e and e["live"]),
                             "channels": e["channels"] if e else [], "pic": pic, "poster": bool(pic)})
                 seen.add(_plain(x["name"]))
             for e in sorted(mine, key=lambda e: (not e["live"], e["start"] > now, not VERSUS.search(f"{e['name']} {e['sub']}"), e["start"])):
@@ -299,10 +307,13 @@ def slides(follows, events, now=None):
                 if len(got) >= 3 or _plain(title) in seen or any(_same(x["name"], e) for x in coming):
                     continue
                 seen.add(_plain(title))
-                got.append({"title": title, "sub": "" if bare else e["sub"], "start": e["start"], "stop": e["stop"], "timed": True, "live": e["live"], "channels": e["channels"], "pic": None, "poster": False})
+                got.append({"title": title, "sides": crests.sides(title, kind=e["kind"]), "sub": "" if bare else e["sub"], "start": e["start"], "stop": e["stop"], "timed": True, "live": e["live"], "channels": e["channels"], "pic": None, "poster": False})
             got = got or [{"title": f["name"], "sub": "", "start": 0, "stop": 0, "timed": False, "live": False, "channels": [], "pic": None, "poster": False}]
             for i, g in enumerate(got):
                 g["pic"] = f"/api/live/pic/{p}" if (p := g["pic"] or (photos[i % len(photos)] if photos else None)) else None
             sets.append([g | {"league": ", ".join(f["teams"][:2]) if f["teams"] else f["name"], "badge": f["badge"]} for g in got])
     out = [s[i] for i in range(3) for s in sets if i < len(s)]           # every league once, before any comes round again
     return out[:MOST]
+
+
+from . import crests          # noqa: E402  (it needs this file first)

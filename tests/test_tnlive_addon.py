@@ -264,3 +264,28 @@ def test_no_channels_on_yet_is_not_a_fault(keyed, monkeypatch, caplog):
     assert "No channels are switched on yet" in live.state["error"] and not caplog.records
     monkeypatch.setattr(live, "builtin", lambda: False); live.refresh(); assert "Tunerkit" in live.state["error"]
     live.state["error"] = None
+
+
+def test_free_guides_come_from_our_list_only(keyed, monkeypatch):
+    from fastapi import HTTPException as E
+    from tnlive import admin as tadmin, guides
+    from tellynest import db as mdb, live
+    who = {"admin": True}
+
+    def gate(request):
+        if not who["admin"]:
+            raise E(403, "admins only")
+    a = FastAPI(); a.include_router(tadmin.make_router(gate)); w = TestClient(a)
+    monkeypatch.setattr(live, "builtin", lambda: False); monkeypatch.setattr(mdb, "DATA", str(keyed))
+    addon.state.update(started=True, loop=None)
+    try:
+        free = w.get("/api/tuner").json()["free"]; uk = next(x for x in free if x["country"] == "United Kingdom")["guides"][0]
+        assert len(free) == 32 and len(guides.KNOWN) == sum(len(x["guides"]) for x in free) and not uk["have"]
+        assert w.post("/api/tuner/guides/free", json={"url": "http://192.168.0.1/secret.xml"}).status_code == 400
+        r = w.post("/api/tuner/guides/free", json={"url": uk["url"]}); assert r.status_code == 200 and r.json()["name"] == "United Kingdom: EPGShare01"
+        assert w.post("/api/tuner/guides/free", json={"url": uk["url"]}).status_code == 400            # not twice
+        d = w.get("/api/tuner").json(); assert [g["name"] for g in d["guides"]] == ["United Kingdom: EPGShare01"]
+        assert next(x for x in d["free"] if x["country"] == "United Kingdom")["guides"][0]["have"]
+        who["admin"] = False; assert w.post("/api/tuner/guides/free", json={"url": uk["url"]}).status_code == 403
+    finally:
+        addon.state.update(started=False, loop=None)
