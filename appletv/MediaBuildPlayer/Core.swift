@@ -729,6 +729,39 @@ struct Because: Decodable, Identifiable, Sendable { let id: Int; let title: Stri
 struct PairCode: Decodable, Sendable { let code: String; let secret: String; let expires: Int; let every: Int }
 struct PairResult: Decodable, Sendable { let ready: Bool; let key: String?; let user: String? }
 
+/// 0.77: what this Apple TV's connection is good for, from its speed in Mbit/s
+struct Speed: Sendable {
+    let mbit: Double, low: Double
+    static func text(_ n: Double) -> String { n < 10 ? String(format: "%.1f Mbit/s", n) : "\(Int(n.rounded())) Mbit/s" }
+    var good: Bool { mbit >= 40 && steady }
+    var steady: Bool { low == 0 || low >= 40 || low >= mbit / 3 }       // a dip that leaves enough for 4K stops nothing
+    var says: String {
+        let what = mbit >= 100 ? "Fast enough for anything, even the biggest 4K films." : mbit >= 40 ? "Enough for 4K. The very biggest 4K films may still pause now and then."
+            : mbit >= 12 ? "Enough for 1080p, but not for big 4K films." : mbit >= 5 ? "Enough for 720p." : mbit >= 2 ? "Only enough for 480p." : "Too slow to watch on."
+        return what + (steady ? "" : " It wasn't steady: at one point it fell to \(Speed.text(low)).") + (good ? "" : " Moving closer to the router often helps, and a network cable helps most.")
+    }
+    /// Pieces that get bigger while they arrive quickly. The first one is only the connection warming up. [(megabytes, seconds)]
+    static func from(_ pieces: [(mb: Double, secs: Double)]) -> Speed? {
+        let l = pieces.count > 1 ? Array(pieces.dropFirst()) : pieces
+        let secs = l.reduce(0) { $0 + $1.secs }
+        guard secs > 0 else { return nil }
+        let bits = 8 * 1.048576
+        return Speed(mbit: l.reduce(0) { $0 + $1.mb } * bits / secs, low: pieces.count > 2 ? l.map { $0.mb * bits / max($0.secs, 0.001) }.min() ?? 0 : 0)
+    }
+}
+/// The server's test of one channel from the TV provider. Everything but the name is missing until it's done.
+struct ProviderTest: Decodable, Sendable {
+    let channel: Int?
+    let name: String?
+    let running: Bool?
+    let left: Int?
+    let mark: String?
+    let title: String?
+    let text: String?
+    let mbit: Double?
+    let height: Int?
+}
+
 struct APIError: LocalizedError, Sendable {
     let status: Int
     let message: String
@@ -788,6 +821,17 @@ struct API: Sendable {
         c.queryItems = [URLQueryItem(name: "name", value: name)]
         return try await decode(request((c.string ?? "").replacingOccurrences(of: "+", with: "%2B")))
     }
+    /// How long a piece of this many megabytes takes to arrive
+    func speedPiece(_ mb: Int) async throws -> Double {
+        var r = request("/api/speed?mb=\(mb)")
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        r.timeoutInterval = 30
+        let began = ProcessInfo.processInfo.systemUptime
+        _ = try await send(r)
+        return ProcessInfo.processInfo.systemUptime - began
+    }
+    func providerTest() async throws -> ProviderTest { try await decode(request("/api/speed/live")) }
+    func testProvider(_ channel: Int) async throws -> ProviderTest { try await decode(request("/api/speed/live", ["channel": channel])) }
     func channels() async throws -> [Channel] {
         struct List: Decodable { let channels: [Channel] }
         let l: List = try await decode(request("/api/live"))

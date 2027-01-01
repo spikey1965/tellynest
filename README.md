@@ -36,6 +36,7 @@ The films are Blender's free ones and the family is made up. The guide and chann
 - **Pack for a trip**: say how many hours you need, and it makes smaller copies of the next episodes to download.
 - **People pages**: press an actor or director to see what else they've made. Needs your own free TMDB key.
 - **Subtitles from Bazarr**, if you run it, and a list of what's missing them.
+- **Check my connection**: how fast a phone, computer or Apple TV is connected to Tellynest and what that's enough for, and for admins, whether a live channel arrives steadily from your provider. It doesn't use an outside speed test.
 - **Connected Devices**: see what's signed in, rename it, or sign it out.
 - **Accounts for the family**, each with their own libraries, watch history, watchlist and number of screens. You invite people with a link.
 - **Forgotten passwords**: with an email account set up, people get a link to choose a new one. There's a command for when you're locked out yourself (see below).

@@ -2402,7 +2402,7 @@ const ICONS = {key: '<circle cx="8" cy="15" r="4.500"/><path d="m11.500 11.500 8
   cc: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 14.5h4M14 14.5h3M7 10.5h2M12 10.5h5"/>',
   paint: '<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.5-.8 1.5-1.5 0-1.2-1-1.5-1-2.5s.8-1.5 1.8-1.5H17a4 4 0 0 0 4-4c0-4.7-4-8.5-9-8.5z"/><path d="M7.5 11.5h.01M10 7.5h.01M15 7.5h.01"/>'};
 // each menu square's colour
-const TINT = {profile: "#ff8a7a", profiles: "#a594ff", appearance: "#f0a63a", playback: "#3fd0b6", home: "#6cb4ff", menu: "#ff8fc8", devices: "#7bd88f", security: "#ffd27a", about: "#a3adbb",
+const TINT = {profile: "#ff8a7a", profiles: "#a594ff", appearance: "#f0a63a", playback: "#3fd0b6", home: "#6cb4ff", menu: "#ff8fc8", devices: "#7bd88f", security: "#ffd27a", connection: "#7bd88f", about: "#a3adbb",
   dashboard: "#6cb4ff", libraries: "#f0a63a", video: "#ff8fc8", audio: "#3fd0b6", transcoding: "#a594ff", live: "#ff8a7a", users: "#a594ff", connected: "#3fd0b6", remote: "#6cb4ff", plex: "#ffd27a",
   activity: "#3fd0b6", health: "#7bd88f", reports: "#ff8a7a", subtitles: "#6cb4ff", connections: "#7bd88f", requests: "#f0a63a", backups: "#3fd0b6"};
 const icon = name => { const e = document.createElementNS("http://www.w3.org/2000/svg", "svg"); e.setAttribute("viewBox", "0 0 24 24"); e.setAttribute("aria-hidden", "true"); e.innerHTML = ICONS[name] || ""; return e; };
@@ -2414,7 +2414,7 @@ const SETTINGS = {dashboard: {name: "Dashboard", icon: "dash", make: setDashboar
   recovery: {name: "Recovery", icon: "key", make: setRecovery}, backups: {name: "Backups", icon: "backup", make: setBackups}};
 const ACCOUNT = {profile: {name: "Profile", icon: "me", make: accProfile}, profiles: {name: "Who's watching", icon: "users", make: () => profilesPart(), when: isMain},
   appearance: {name: "Appearance", icon: "paint", make: accLook}, playback: {name: "Playback", icon: "play", make: accPlayback}, plex: {name: "Import from Plex", icon: "plex", make: accPlex, when: () => LIB.plex}, home: {name: "Home page", icon: "dash", make: () => homePart()},
-  devices: {name: "Devices", icon: "devices", make: accDevices}, security: {name: "Password", icon: "lock", make: accPassword, when: isMain}, about: {name: "About", icon: "about", make: accAbout}};
+  devices: {name: "Devices", icon: "devices", make: accDevices}, security: {name: "Password", icon: "lock", make: accPassword, when: isMain}, connection: {name: "Connection", icon: "health", make: accConnection}, about: {name: "About", icon: "about", make: accAbout}};
 const PAGES = {settings: ["Settings", SETTINGS], account: ["Account", ACCOUNT]};
 let setTimer;
 // 0.76: Settings has the whole window, like Plex (what was there goes at once, so neither is ever seen beside the other's menu): its own menu takes the main one's place, and Back goes to where you were
@@ -2435,6 +2435,7 @@ const advanced = (names, changed, kids) => LIB.menu.advanced ? kids : [h("div.fr
 const FIND = [["account/profile", "Profile", "name picture photo avatar"], ["account/profiles", "Who's watching", "profiles children kids pin age limit bedtime screen time"], ["account/appearance", "Appearance", "theme dark light colour text size posters logo icons menu calm"],
   ["account/playback", "Languages", "subtitles audio language sound"], ["account/playback", "Trailers", "previews video"], ["account/plex", "Import from Plex", "watch history"], ["account/home", "Home page", "rows order shelves"],
   ["account/devices", "Sign in a TV", "television code apple tv"], ["account/devices", "Phones and browsers", "sign out sessions"], ["account/devices", "Put it on your home screen", "install app phone"], ["account/security", "Change password", "login"], ["account/security", "Change username", "login name rename"], ["account/security", "Email address", "forgotten password reset"], ["account/security", "Two-step sign-in", "2fa code authenticator security"],
+  ["account/connection", "This device", "speed test connection wifi internet slow buffering stops starts live tv provider"],
   ["account/about", "What's new", "version update news"], ["account/about", "Film and TV information", "credits tmdb licence"],
   ["settings/dashboard", "Watching now", "who is streaming stop"], ["settings/dashboard", "Recent problems", "errors log"], ["settings/dashboard", "Library Doctor", "health score results"], ["settings/dashboard", "Your server", "storage space free disk processor graphics card temperature"], ["settings/dashboard", "Your library", "how many films shows size"],
   ["settings/libraries", "Libraries", "hide rename films tv 4k folders"], ["settings/libraries", "Scan", "refresh new files update"], ["settings/libraries", "Preview pictures and Skip Intro", "thumbnails credits next episode"], ["settings/libraries", "Posters and descriptions", "artwork metadata"],
@@ -2604,6 +2605,50 @@ async function twoStepPart(again) {
     step1.hidden = true; code.focus();
   });
   return [...head, step1, box];
+}
+// ---------- 0.77: Check my connection ----------
+const ENOUGH = [[100, "good", "Fast enough for anything, even the biggest 4K films."], [40, "good", "Enough for 4K. The very biggest 4K films may still pause now and then."], [12, "wait", "Enough for 1080p, but not for big 4K films."], [5, "wait", "Enough for 720p."], [2, "bad", "Only enough for 480p."], [0, "bad", "Too slow to watch on."]];
+// pieces that get bigger while they arrive quickly, for 8 seconds. tell(Mbit/s so far) while it runs
+async function timeDevice(tell) {
+  const t0 = performance.now(), each = []; let mb = 1, bytes = 0, spent = 0;
+  while (performance.now() - t0 < 8000) {
+    const a = performance.now(); let n = 0;
+    try { const r = await fetch(`/api/speed?mb=${mb}`, {cache: "no-store", signal: AbortSignal.timeout(15000)}); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || "The test didn't work. Try again."); n = (await r.arrayBuffer()).byteLength; }
+    catch (e) { if (e.name !== "TimeoutError") throw e.name === "TypeError" ? new Error("Tellynest didn't answer. Check this device is still connected.") : e; if (!each.length) return {mbit: mb * 8.4 / 15, low: 0}; break; }
+    const s = (performance.now() - a) / 1000; each.push(n * 8 / s / 1e6);
+    if (each.length > 1 || s > 1) { bytes += n; spent += s; }              // the first small piece is only the connection warming up
+    if (spent) tell(bytes * 8 / spent / 1e6);
+    if (s < 0.7) mb = Math.min(32, mb * 2);
+  }
+  return {mbit: bytes * 8 / spent / 1e6, low: each.length > 2 ? Math.min(...each.slice(1)) : 0};
+}
+const mbits = n => `${n < 10 ? n.toFixed(1) : Math.round(n)} Mbit/s`;
+const verdict = (kind, name, what) => h("div.reach." + kind, {}, h("i"), h("div", {}, h("b", {}, name), h("div.sub", {}, what)));
+async function accConnection() {
+  const out = h("div", {"aria-live": "polite"});
+  const go = h("button.main", {type: "button", onclick: async () => { go.disabled = true; go.textContent = "Testing…"; out.replaceChildren(h("p.mut", {}, "This takes about 8 seconds."));
+    try { const r = await timeDevice(n => { if (out.isConnected) out.replaceChildren(h("p.mut", {}, `${mbits(n)} so far…`)); }), [, kind, what] = ENOUGH.find(e => r.mbit >= e[0]), bumpy = r.low && r.low < 40 && r.low < r.mbit / 3;
+      out.replaceChildren(verdict(kind, mbits(r.mbit), what), ...[bumpy ? h("p.mut", {}, `It wasn't steady: at one point it fell to ${mbits(r.low)}. That can make a picture stop, even on a fast connection.`) : null,
+        kind !== "good" || bumpy ? h("p.mut", {}, "Moving closer to the router often helps, and a network cable helps most.") : null].filter(Boolean)); }
+    catch (e) { out.replaceChildren(h("p.err", {role: "alert"}, e.message)); }
+    go.disabled = false; go.textContent = "Test again"; }}, "Test this device");
+  return [h("h2", {}, "This device"), h("p.mut", {}, "How fast this device gets things from Tellynest. Use it when a film or channel keeps stopping, in the place where you watch."), h("div.acts", {}, go), out,
+    ...LIB.role === "admin" && LIB.live ? await providerPart() : []];
+}
+async function providerPart() {
+  const l = (await api("live").catch(() => ({channels: []}))).channels; if (!l.length) return [];
+  const last = l.filter(c => c.seen).sort((a, b) => b.seen - a.seen).slice(0, 12), ids = new Set(last.map(c => c.id)), opt = c => h("option", {value: c.id}, `${c.num ? c.num + "  " : ""}${c.name}`);
+  const pick = h("select", {"aria-label": "Channel to test"}, last.length ? h("optgroup", {label: "Watched lately"}, last.map(opt)) : null, h("optgroup", {label: "All channels"}, l.filter(c => !ids.has(c.id)).map(opt))), out = h("div", {"aria-live": "polite"});
+  const draw = j => {
+    go.disabled = !!j.running; go.textContent = j.running ? "Testing…" : "Test this channel"; if (!j.channel) return out.replaceChildren();
+    if (j.running) return out.replaceChildren(h("p.mut", {}, j.left ? `Watching ${j.name}. About ${plural(j.left, "second")} to go…` : `Looking at what came from ${j.name}…`));
+    const top = Math.max(...j.bars, 0.1), bars = h("div.spbars", {role: "img", "aria-label": `How much arrived every 2 seconds, ${mbits(j.mbit)} on average`}, j.bars.map(b => { const e = h("i" + (b < 0.05 ? ".dry" : "")); e.style.height = Math.max(4, b / top * 100) + "%"; return e; }));
+    out.replaceChildren(verdict({good: "good", mid: "wait", bad: "bad"}[j.mark], j.title, j.text), ...j.bars.some(b => b) ? [bars, h("p.sub", {}, [`${j.name}, ${ago(j.at)}`, j.height ? j.height + "p" : "", mbits(j.mbit) + " on average", "each bar is 2 seconds"].filter(Boolean).join(" · "))] : [h("p.sub", {}, `${j.name}, ${ago(j.at)}`)]);
+  };
+  const follow = async () => { for (;;) { await new Promise(r => setTimeout(r, 1000)); if (!out.isConnected) return; try { const j = await api("speed/live"); draw(j); if (!j.running) return; } catch { /* next time */ } } };
+  const go = h("button", {type: "button", onclick: async () => { try { const j = await api("speed/live", {channel: +pick.value}); draw(j); follow(); } catch (e) { toast(e.message); } }}, "Test this channel");
+  const j = await api("speed/live").catch(() => ({})); draw(j); if (j.running) setTimeout(follow);
+  return [h("h2", {}, "Live TV provider"), h("p.mut", {}, "Reads one channel for 40 seconds and says whether it arrives steadily. It uses one of your TV connections while it runs."), h("div.acts", {}, pick, go), out];
 }
 async function accAbout() {
   const news = await api("news").catch(() => []), list = l => h("ul.news", {}, l.map(x => h("li", {}, x)));

@@ -21,18 +21,19 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote, urlparse
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import discmore, sportauto, alerts, arrs, auth, bazarr, subfix, chansearch, livepics, mail, sportart, backup, db, discover, downloads, ldoctor, qr, library, live, media, plex, previews, mysports, nights, recorder, reports, screen, settings, setup
 from . import titleinfo, ldread
 from . import chancheck, fixtures, sportarr          # 0.61
 from . import anywhere, converting
+from . import speed          # 0.77
 from . import people as peoplepages, pack          # 0.70
 from . import seasons as seasonal
 from . import asks, crests, discfill, filmography, petitions          # 0.76: Discover and requests without a server job
 
-VERSION = "0.76.0"
+VERSION = "0.77.0"
 URL = os.environ.get("TELLYNEST_URL", "").rstrip("/")          # the https address, for invite links and phones
 # What a Chromecast is sent to. It asks Google's DNS, not the home one, so it needs an address the whole internet knows.
 CAST_URL = os.environ.get("TELLYNEST_CAST_URL", "").rstrip("/")
@@ -151,7 +152,7 @@ if tuner:
     app.include_router(tuner_admin.make_router(lambda request: admin(request)))
 OPEN = {"/", "/health", "/api/setup", "/api/setup/admin", "/api/login", "/api/invite/check", "/api/invite/accept", "/api/forgot", "/api/reset", "/api/reset/check", "/sw.js", "/api/tv/start", "/api/tv/collect"}
 # What a TV's key is good for: browsing and playing. Never accounts, invites, passwords or approving another TV.
-TV_MAY = re.compile(r"/hls/.+|/api/(boxset|screen|report|library|person|logout|live|recordings|languages|discover|calendar|profiles|profiles/switch|lists|home/because|home/season|sports/calendar|sports/where|sports/logo/[a-z0-9.-]+)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover|lists)/.+")
+TV_MAY = re.compile(r"/hls/.+|/api/speed/live|/api/(boxset|speed|screen|report|library|person|logout|live|recordings|languages|discover|calendar|profiles|profiles/switch|lists|home/because|home/season|sports/calendar|sports/where|sports/logo/[a-z0-9.-]+)|/api/(title|watchlist|art|play|live|recordings|rules|beat|stop|progress|watched|subs|continue|discover|lists)/.+")
 
 
 OUTSIDE = "x-tellynest-outside"         # the entrance for visitors from the internet always adds this, so it can't be left off
@@ -1136,6 +1137,42 @@ def live_allowed(request):
 def live_list(request: Request, list: int | None = None):
     live_allowed(request)
     return live.channels(request.state.user, list)
+
+
+# ---------- 0.77: Check my connection ----------
+@app.get("/api/speed")
+async def speed_piece(mb: int = Query(1, ge=1, le=speed.MOST)):
+    """A piece to time, for this device's own test"""
+    if speed._busy["n"] >= 3:
+        raise HTTPException(429, "Other devices are testing. Try again in a few seconds.")
+
+    async def send():
+        speed._busy["n"] += 1
+        try:
+            async for b in speed.piece(mb):
+                yield b
+        finally:
+            speed._busy["n"] -= 1
+    return StreamingResponse(send(), media_type="application/octet-stream", headers={"Content-Length": str(mb << 20), "Cache-Control": "no-store, no-transform"})
+
+
+def _may_test(request):
+    """An admin, on their Apple TV as well: it only looks, and changes nothing"""
+    live_allowed(request)
+    if request.state.role != "admin" or request.state.acct.get("maxage") is not None:
+        raise HTTPException(403, "Only an admin can do this.")
+
+
+@app.get("/api/speed/live")
+def speed_live(request: Request):
+    _may_test(request)
+    return speed.now()
+
+
+@app.post("/api/speed/live")
+def speed_live_start(request: Request, channel: int = Body(embed=True)):
+    _may_test(request)
+    return _try(speed.start, channel)
 
 
 @app.get("/api/live/search")

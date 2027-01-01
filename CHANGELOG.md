@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.77.0 (beta), 1 January 2027
+
+Changes since 0.76.0:
+
+- **Check my connection**, for when a picture keeps stopping. It's in your account under Connection, and on the Account page of the Apple TV app.
+  - **This device** takes about 8 seconds and tells you how fast it gets things from Tellynest, and what that's enough for.
+  - **Live TV provider** is for admins. It reads one channel for 40 seconds and says if it's steady, comes in bursts or stops, and if its sound is broken. It uses one of your TV connections while it runs, and waits its turn if they're needed for something else.
+- The Apple TV app needs building again from `appletv/` to get it.
+
 ## 0.76.0 (beta), 1 January 2027
 
 Changes since 0.75.7:

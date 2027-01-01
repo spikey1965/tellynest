@@ -1,7 +1,7 @@
 import Security
 import SwiftUI
 
-let appUpdate = 36                   // goes up with every AppleTV-update zip; shown on the Account page
+let appUpdate = 37                   // goes up with every AppleTV-update zip; shown on the Account page
 // Your Tellynest address, as the Apple TV reaches it at home. Change this before building.
 let playerAddress = URL(string: "http://192.168.1.10:8799")!
 
@@ -252,6 +252,7 @@ struct AccountView: View {
                     Text("Picture").font(Look.heading).padding(.top, 20)
                     ForEach(Display.summary, id: \.self) { Text($0).foregroundStyle(Look.quiet) }
                 }
+                ConnectionCheck()
                 Button("Sign out") { asking = true }.buttonStyle(Pill()).focusSection()
                 Text("Film and TV information").font(Look.heading).padding(.top, 20)
                 Text("This product uses the TMDB API but is not endorsed or certified by TMDB.").foregroundStyle(Look.quiet)
@@ -331,5 +332,92 @@ enum Keychain {
         guard let key else { return }
         let q = item.merging([kSecValueData: Data(key.utf8), kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]) { a, _ in a }
         SecItemAdd(q as CFDictionary, nil)
+    }
+}
+
+/// 0.77: Check my connection. This Apple TV's own speed to Tellynest and, for an admin, how steadily the TV provider sends a channel.
+struct ConnectionCheck: View {
+    @Environment(AppModel.self) private var model
+    @State private var testing = false
+    @State private var speed: Speed?
+    @State private var said = ""
+    @State private var channels: [Channel] = []
+    @State private var provider: ProviderTest?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Check my connection").font(Look.heading).padding(.top, 20)
+            Text("How fast this Apple TV gets things from Tellynest. Use it when a film or channel keeps stopping.").foregroundStyle(Look.quiet)
+            Button(testing ? "Testing…" : speed == nil ? "Test this Apple TV" : "Test again") { if !testing { Task { await test() } } }.buttonStyle(Pill()).focusSection()
+            if let s = speed {
+                Text(Speed.text(s.mbit)).font(.system(size: 44, weight: .bold)).foregroundStyle(s.good ? Look.text : Look.amber)
+                Text(s.says).foregroundStyle(Look.quiet)
+            }
+            if !said.isEmpty { Text(said).foregroundStyle(Look.amber) }
+            if !channels.isEmpty { live }
+        }
+        .task { await begin() }
+    }
+
+    @ViewBuilder private var live: some View {
+        Text("Your TV provider").font(Look.heading).padding(.top, 20)
+        Text("Pick a channel you watched lately. It's read for 40 seconds, using one of your TV connections.").foregroundStyle(Look.quiet)
+        HStack(spacing: 22) {
+            ForEach(channels) { c in
+                Button(c.name) { if provider?.running != true { Task { await test(c) } } }.buttonStyle(Pill(main: provider?.channel == c.id))
+            }
+        }
+        .focusSection()
+        if let p = provider, let name = p.name {
+            if p.running == true {
+                Text((p.left ?? 0) > 0 ? "Watching \(name). About \(p.left ?? 0) seconds to go…" : "Looking at what came from \(name)…").foregroundStyle(Look.quiet)
+            } else if let title = p.title {
+                Text(title).font(.system(size: 36, weight: .bold)).foregroundStyle(p.mark == "good" ? Look.text : Look.amber)
+                Text(p.text ?? "").foregroundStyle(Look.quiet)
+                Text(facts(p, name)).foregroundStyle(Look.quiet)
+            }
+        }
+    }
+
+    private func facts(_ p: ProviderTest, _ name: String) -> String {
+        var l = [name]
+        if let h = p.height, h > 0 { l.append("\(h)p") }
+        if let m = p.mbit, m > 0 { l.append(Speed.text(m) + " on average") }
+        return l.joined(separator: "  ·  ")
+    }
+
+    private func begin() async {
+        guard model.library.role == "admin", model.library.live, let l = try? await model.api.channels() else { return }
+        channels = Array(l.filter { ($0.seen ?? 0) > 0 }.sorted { ($0.seen ?? 0) > ($1.seen ?? 0) }.prefix(4))
+        provider = try? await model.api.providerTest()
+        if provider?.running == true { await follow() }
+    }
+
+    private func test() async {
+        testing = true; said = ""; speed = nil
+        var pieces: [(mb: Double, secs: Double)] = [], mb = 1
+        let began = ProcessInfo.processInfo.systemUptime
+        do {
+            while ProcessInfo.processInfo.systemUptime - began < 8 {
+                let secs = try await model.api.speedPiece(mb)
+                pieces.append((Double(mb), secs))
+                speed = Speed.from(pieces)
+                if secs < 0.7 { mb = min(32, mb * 2) }
+            }
+        } catch { if !Task.isCancelled { said = AppModel.why(error) } }
+        testing = false
+    }
+
+    private func test(_ c: Channel) async {
+        said = ""
+        do { provider = try await model.api.testProvider(c.id) } catch { said = AppModel.why(error); return }
+        await follow()
+    }
+
+    private func follow() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            if let p = try? await model.api.providerTest() { provider = p; if p.running != true { return } }
+        }
     }
 }
